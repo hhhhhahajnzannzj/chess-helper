@@ -257,6 +257,15 @@ jobs:
             cd "$GITHUB_WORKSPACE/ShashChess/src"
             cp "$GITHUB_WORKSPACE"/Stockfish/src/*.nnue . 2>/dev/null || true
             make net || true
+            # ShashChess's Makefile turns on its internet "livebook" (needs libcurl) for every non-Android build.
+            # A practice helper must not call out to the internet, so the livebook is switched off (only this build line changes).
+            python3 - <<'PY'
+          import re
+          s = open("Makefile").read()
+          n = s.replace("ifneq ($(OS),Android)\n\tCXXFLAGS += -DUSE_LIVEBOOK", "ifeq (1,0)\n\tCXXFLAGS += -DUSE_LIVEBOOK", 1)
+          assert n != s, "livebook block not found"
+          open("Makefile", "w").write(n)
+          PY
             make clean || true
             make -j4 build ARCH=x86-64-avx2 COMP=mingw EXE=agent_shashchess.exe
             file agent_shashchess.exe
