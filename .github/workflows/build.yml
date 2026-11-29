@@ -144,6 +144,17 @@ jobs:
           "$BIN/llvm-strip" shashchess_bin
           ls -la shashchess_bin
           cp shashchess_bin "$OUT/libengdp_shashchess.so"
+          # the same engine for 32-bit phones (goes into the arm32 allengines APK; a failure here changes nothing else)
+          OUT32="$GITHUB_WORKSPACE/extra-engines-out32"; mkdir -p "$OUT32"
+          make clean || true
+          if make -j4 build ARCH=armv7-neon COMP=ndk CXX=armv7a-linux-androideabi26-clang++ EXE=shashchess_bin32; then
+            file shashchess_bin32
+            "$BIN/llvm-strip" shashchess_bin32
+            ls -la shashchess_bin32
+            cp shashchess_bin32 "$OUT32/libeng_shashchess.so"
+          else
+            echo "::warning::ShashChess for 32-bit phones could not be built; the arm32 allengines APK is skipped"
+          fi
 
       - name: Extra engine Triumviratus (optional - only goes into the allengines APK)
         continue-on-error: true
@@ -235,6 +246,40 @@ jobs:
           done
           ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
 
+      - name: Companion engines for Windows PCs (optional - ShashChess and Reckless; goes only into the allengines zip)
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/desk-pack/agents"
+          # ShashChess (the engine files must be called agent_*.exe: the PC app loads every such file as a second engine)
+          (
+            set -e
+            cd "$GITHUB_WORKSPACE/ShashChess/src"
+            cp "$GITHUB_WORKSPACE"/Stockfish/src/*.nnue . 2>/dev/null || true
+            make net || true
+            make clean || true
+            make -j4 build ARCH=x86-64-avx2 COMP=mingw EXE=agent_shashchess.exe
+            file agent_shashchess.exe
+            x86_64-w64-mingw32-strip agent_shashchess.exe
+            ls -la agent_shashchess.exe
+            cp agent_shashchess.exe "$GITHUB_WORKSPACE/desk-pack/agents/agent_shashchess.exe"
+          ) || echo "::warning::ShashChess for Windows could not be built"
+          # Reckless (AVX2 PCs)
+          (
+            set -e
+            cd "$GITHUB_WORKSPACE/Reckless"
+            rustup target add x86_64-pc-windows-gnu
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+            export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+            RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --no-default-features --bin reckless --target x86_64-pc-windows-gnu
+            OUT=target/x86_64-pc-windows-gnu/release/reckless.exe
+            x86_64-w64-mingw32-strip "$OUT" || true
+            file "$OUT"
+            ls -la "$OUT"
+            cp "$OUT" "$GITHUB_WORKSPACE/desk-pack/agents/agent_reckless.exe"
+          ) || echo "::warning::Reckless for Windows could not be built"
+          ls -la "$GITHUB_WORKSPACE/desk-pack/agents"
+
       - name: Collect the PC app sources
         shell: bash
         run: |
@@ -295,6 +340,17 @@ jobs:
             ls -la "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk
             for f in "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk; do echo "---- $f"; unzip -l "$f" | grep -E "lib/" || true; done
           fi
+          # the 32-bit APK with the companion engines that exist for 32-bit phones
+          echo "---- 32-bit extra engines built:"; ls -la "$GITHUB_WORKSPACE"/extra-engines-out32 2>/dev/null || echo "none"
+          if ls "$GITHUB_WORKSPACE"/extra-engines-out32/* > /dev/null 2>&1; then
+            mkdir -p app/src/main/jniLibs/armeabi-v7a
+            cp "$GITHUB_WORKSPACE"/extra-engines-out32/* app/src/main/jniLibs/armeabi-v7a/
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk"
+            ls -la "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk"
+            unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -E "lib/" || true
+            unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit allengines APK"; exit 1; }
+          fi
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           for f in "$GITHUB_WORKSPACE"/ChessHelper-*.apk; do
@@ -315,10 +371,12 @@ jobs:
             - **ChessHelper-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
             - **ChessHelper-arm64-allengines-lite.apk** - optional, 64-bit phones only, large (about 350 MB): SuperChess with the companion engines Reckless, PlentyChess and ShashChess (only the ones that could be built). Try this one first if you want more engines.
             - **ChessHelper-arm64-allengines.apk** - optional, 64-bit phones only, HUGE (about 550 MB): the same plus Triumviratus. Some phones refuse to install such a big file ("package appears to be invalid"). If yours does, use the lite one.
+            - **ChessHelper-arm32-allengines.apk** - optional, 32-bit phones: SuperChess plus ShashChess (the other companion engines only exist for 64-bit phones). Only there when it could be built.
 
             For Windows PCs (64-bit):
             - **ChessHelper-Windows-portable.zip** - unzip it and run ChessHelper.exe (nothing to install, Java is inside).
             - **ChessHelper-Setup.exe** - the same app as a normal installer (only there when the installer could be built).
+            - **ChessHelper-Windows-allengines.zip** - optional, the portable app plus the companion engines that could be built for Windows (ShashChess, Reckless; they need an AVX2 processor, almost every PC since 2015). Same keys and typed board moves ("d5 to g6", press M) as the normal one; press Ctrl+K for the keybind window.
 
             Every app uses SuperChess: the official, unmodified Stockfish 19 plus companion engines. It is a practice helper, not a promise of a win. Using an engine against people is cheating.
 
@@ -332,6 +390,7 @@ jobs:
             ChessHelper-arm32.apk
             ChessHelper-arm64-allengines-lite.apk
             ChessHelper-arm64-allengines.apk
+            ChessHelper-arm32-allengines.apk
 
   windows:
     needs: build
@@ -365,6 +424,21 @@ jobs:
           powershell -NoProfile -Command "Compress-Archive -Path out/ChessHelper -DestinationPath ChessHelper-Windows-portable.zip"
           ls -la ChessHelper-Windows-portable.zip
 
+      - name: Build the Windows allengines zip (optional)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          ls -la pack/agents || true
+          ls pack/agents/agent_*.exe > /dev/null 2>&1 || { echo "no companion engines were built for Windows: no allengines zip"; exit 0; }
+          cp pack/agents/agent_*.exe input/engines/
+          ls -la input/engines
+          jpackage --type app-image --name ChessHelper --input input --main-jar chesshelper.jar \
+            --main-class com.chesshelper.desktop.DesktopApp --dest out-all --java-options "-Xmx1024m"
+          powershell -NoProfile -Command "Compress-Archive -Path out-all/ChessHelper -DestinationPath ChessHelper-Windows-allengines.zip"
+          ls -la ChessHelper-Windows-allengines.zip
+          rm -f input/engines/agent_*.exe      # the installer below stays the normal one
+
       - name: Build the Windows installer (optional)
         continue-on-error: true
         shell: bash
@@ -382,4 +456,5 @@ jobs:
           tag_name: apk-${{ github.run_number }}
           files: |
             ChessHelper-Windows-portable.zip
+            ChessHelper-Windows-allengines.zip
             ChessHelper-Setup.exe

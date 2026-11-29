@@ -1,23 +1,28 @@
-# Chess Helper (Android, PC/Laptop and IOS)
+# Chess Helper (Android, Windows PC and iPhone/iPad)
 
-A floating chess board. You tap the moves (yours and the opponent's) on it, and on your turn it shows the best
-move on its own board with a BLUE box on the piece, a BLUE box on the target square and an ARROW.
-It reads nothing from the screen (no screen capture). It has no internet permission, no accounts and no keys.
+A chess practice helper with a board you move by hand. You tap (or, on the PC, type) the moves of both sides; on your turn it
+shows the best move with a BLUE box on the piece, a BLUE box on the target square and an arrow. It reads nothing from the screen.
+Use it for practice and for games against the computer: most chess sites forbid engine help in games against people.
 
-Window controls: Done (plays the shown move for you), Undo move, New game, Choose your mode (Bullet / Blitz
-(Lightning) / Rapid / Daily), Think (Instant by default, 1-30 s, no cap), Automatic Done (Off, 1-5 s), Auto Save (the game
-survives closing), Unpredictable, With Brilliant (!!) (strict: real, deeply verified piece sacrifice), Use best
-Gambit/Trap (~420 book lines incl. 38 extra traps/gambits/tricks, move-checked), Counter Gambit/Trap (recognises a gambit/trap from the
-opponent's moves), Fast Checkmate 100% (complete mate search; shown mates are always real; deep quiet mates can be
-missed within the time limit), Worst move (red box + arrow), Mid move (yellow box + arrow), My pieces, Board size.
-The gear in the title bar hides/shows all feature buttons (long-press: choose which); the X asks "Are you sure to close?".
+**Engine: SuperChess** = the official, unmodified Stockfish 19 plus companion engines (Reckless, ShashChess, PlentyChess, Triumviratus; only the ones that could be built for the version you install).
 
-Pondering: while you wait, the engine predicts the opponent's likely replies (shown as "Likely reply") and prepares its
-answers, so the next hint can be instant.
+## Downloads (Releases, newest `apk-<number>`)
+| File | For |
+|---|---|
+| `ChessHelper-arm64.apk` | almost every phone (choose this if unsure) |
+| `ChessHelper-arm32.apk` | old / 32-bit phones |
+| `ChessHelper-arm64-allengines-lite.apk` | 64-bit phones, more engines (~330 MB) |
+| `ChessHelper-arm64-allengines.apk` | 64-bit phones, all engines (~600 MB; some phones refuse such a big file) |
+| `ChessHelper-arm32-allengines.apk` | 32-bit phones, SuperChess + ShashChess |
+| `ChessHelper-Windows-portable.zip` / `ChessHelper-Setup.exe` | Windows PC (Java inside) |
+| `ChessHelper-Windows-allengines.zip` | Windows PC with ShashChess and Reckless (AVX2) |
 
-Engine: the real Stockfish 19 (built from the official source in the GitHub workflow, shipped as libstockfish.so,
-run through UCI). Fallback when it cannot start: a built-in Java engine, iterative deepening with transposition table, null-move and late-move reductions, killer/history ordering,
-repetition awareness and an evaluation with pawn structure, king shelter, mobility and endgame mop-up.
+iPhone/iPad: built by the `iOS` workflow as an unsigned IPA (workflow artifact, not in Releases; own board with picture-in-picture, Stockfish 17).
 
-Build: upload the zip to a GitHub repo; the Actions workflow builds `ChessHelper.apk` and publishes it under Releases.
-Use for practice and games against the computer; most chess sites forbid engine help in games against people.
+## Features
+No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (checks first, then mate; adds no thinking time) · Counter Gambit/Trap · Worst / Mid move · Think time (Instant to 30 s) · pondering · My pieces · Board size.
+
+Android: floating window, **Fix: board missing** button, daily update check (can be turned off), one fixed signing key so updates install over the old app.
+PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M).
+
+More detail: `README.md` inside the source zip (`ZChessHelper-*.zip`). Android builds, Windows builds and the release are made by `.github/workflows/build.yml`.
