@@ -265,9 +265,9 @@ jobs:
         shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace -PabiTarget=arm64-v8a
+          ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64.apk"
-          ./gradlew assembleDebug --no-daemon --stacktrace -PabiTarget=armeabi-v7a
+          ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
           ls -la "$GITHUB_WORKSPACE"/ChessHelper-*.apk
           echo "---- 64-bit APK"; unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm64.apk" | grep -E "lib/" || true
@@ -286,11 +286,11 @@ jobs:
             cp "$GITHUB_WORKSPACE"/extra-engines-out/* app/src/main/jniLibs/arm64-v8a/
             # the lighter one first: everything except Triumviratus (its network alone is ~250 MB)
             rm -f app/src/main/jniLibs/arm64-v8a/*triumviratus*
-            ./gradlew assembleDebug --no-daemon --stacktrace -PabiTarget=arm64-v8a
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64-allengines-lite.apk"
             # then the full one
             cp "$GITHUB_WORKSPACE"/extra-engines-out/* app/src/main/jniLibs/arm64-v8a/
-            ./gradlew assembleDebug --no-daemon --stacktrace -PabiTarget=arm64-v8a
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
             cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64-allengines.apk"
             ls -la "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk
             for f in "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk; do echo "---- $f"; unzip -l "$f" | grep -E "lib/" || true; done
@@ -326,6 +326,7 @@ jobs:
 
             If Android says the app cannot be installed because of the processor type, take the other file.
             If it says the app conflicts with an existing one, uninstall the old Chess Helper first.
+            From this build on, every build uses ONE signing key, so later builds install over this one and keep your settings. Builds from before this one used a different key: uninstall those once. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
           files: |
             ChessHelper-arm64.apk
             ChessHelper-arm32.apk
