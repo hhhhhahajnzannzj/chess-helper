@@ -4,6 +4,8 @@ A chess practice helper with a board you move by hand. You tap (or, on the PC, t
 shows the best move with a BLUE box on the piece, a BLUE box on the target square and an arrow. It reads nothing from the screen.
 Use it for practice and for games against the computer: most chess sites forbid engine help in games against people.
 
+Third-party: Patricia (Adam Kulju, MIT license, `licenses/Patricia-MIT.txt`) for Aggressive mode.
+
 **Engine: SuperChess** = the official, unmodified Stockfish 19 plus companion engines (Reckless, ShashChess, PlentyChess, Triumviratus; only the ones that could be built for the version you install).
 
 ## Downloads (Releases, newest `apk-<number>`)
@@ -20,7 +22,7 @@ Use it for practice and for games against the computer: most chess sites forbid 
 iPhone/iPad: built by the `iOS` workflow as an unsigned IPA (workflow artifact, not in Releases; own board with picture-in-picture, Stockfish 17).
 
 ## Features
-No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (checks first, then mate; adds no thinking time) · Counter Gambit/Trap · Worst / Mid move · Think time (Instant to 30 s) · pondering · **Eco mode** (Stockfish only, fewer threads, cooler) · automatic cooling pause when the phone is hot or the battery low · thinking time/speed shown in every hint · My pieces · Board size.
+No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (Patricia 5.1, an attacking engine, plus checks, then mate; adds no thinking time) · Counter Gambit/Trap · Worst / Mid move · Think time (Instant to 30 s) · pondering · **Eco mode** (Stockfish only, fewer threads, cooler) · automatic cooling pause when the phone is hot or the battery low · thinking time/speed shown in every hint · My pieces · Board size.
 
 Android: floating window, **Fix: board missing** button, daily update check (can be turned off), one fixed signing key so updates install over the old app.
 PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco.

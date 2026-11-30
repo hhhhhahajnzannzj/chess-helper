@@ -122,6 +122,46 @@ jobs:
           cp "$OUT" "$PROJ/app/src/main/jniLibs/arm64-v8a/libengdp_reckless.so"
           ls -la "$PROJ/app/src/main/jniLibs/arm64-v8a"
 
+      - name: Patricia 5.1 for the Aggressive switch (attacking engine, MIT license, small - goes into EVERY APK; optional)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
+          git clone --depth 1 --branch 5.1 https://github.com/Adam-Kulju/Patricia.git
+          git -C Patricia log -1 --format='Patricia %h %cd (tag 5.1)'
+          head -3 Patricia/LICENSE
+          cd Patricia/engine
+          # 1. a plain build for this computer (no vector extensions: the same code path as the phones), only to check it speaks UCI the way the app expects
+          g++ -O2 -std=c++20 -ffast-math -pthread -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_check -lm
+          (printf 'uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value 3\nisready\nposition startpos\ngo movetime 1500\n'; sleep 3; printf 'quit\n') \
+            | ./patricia_check > ../../patricia_uci.txt || true
+          grep -E "^id name|^uciok|^readyok" ../../patricia_uci.txt || true
+          grep -E "^bestmove" ../../patricia_uci.txt
+          grep -q "multipv 3" ../../patricia_uci.txt || { echo "::error::Patricia did not report 3 lines"; exit 1; }
+          # 2. the 64-bit phone build (the network is built into the program, so it must be compiled from this folder)
+          "$BIN/aarch64-linux-android26-clang++" -O3 -std=c++20 -ffast-math -march=armv8-a -pthread -static-libstdc++ \
+            -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a64
+          "$BIN/llvm-strip" patricia_a64
+          file patricia_a64
+          "$BIN/llvm-readelf" -d patricia_a64 | grep -E "NEEDED" || true
+          ls -la patricia_a64
+          mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
+          cp patricia_a64 "$PROJ/app/src/main/jniLibs/arm64-v8a/libeng_patricia.so"
+          # 3. the 32-bit phone build (if this one fails only the 32-bit phones go without Patricia)
+          if "$BIN/armv7a-linux-androideabi26-clang++" -O3 -std=c++20 -ffast-math -march=armv7-a -mfpu=neon -mfloat-abi=softfp -pthread -static-libstdc++ \
+               -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a32; then
+            "$BIN/llvm-strip" patricia_a32
+            file patricia_a32
+            ls -la patricia_a32
+            mkdir -p "$PROJ/app/src/main/jniLibs/armeabi-v7a"
+            cp patricia_a32 "$PROJ/app/src/main/jniLibs/armeabi-v7a/libeng_patricia.so"
+          else
+            echo "::warning::Patricia for 32-bit phones could not be built"
+          fi
+
       - name: Extra engine ShashChess (optional - only goes into the allengines APK)
         continue-on-error: true
         shell: bash
@@ -246,6 +286,29 @@ jobs:
           done
           ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
 
+      - name: Patricia 5.1 for Windows PCs (optional - goes into every Windows zip)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/desk-pack/engines"
+          cd "$GITHUB_WORKSPACE/Patricia/engine"
+          CXXW=x86_64-w64-mingw32-g++-posix
+          which "$CXXW"
+          # AVX2 build (almost every PC since 2015) and a plain one for older PCs; the app uses the first one that starts
+          $CXXW -O3 -std=c++20 -ffast-math -march=x86-64-v3 -pthread -static -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia.exe
+          x86_64-w64-mingw32-strip patricia.exe
+          file patricia.exe
+          ls -la patricia.exe
+          cp patricia.exe "$GITHUB_WORKSPACE/desk-pack/engines/patricia.exe"
+          $CXXW -O3 -std=c++20 -ffast-math -march=x86-64-v2 -pthread -static -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia-sse.exe \
+            || echo "::warning::the plain Patricia for older PCs could not be built"
+          if [ -f patricia-sse.exe ]; then
+            x86_64-w64-mingw32-strip patricia-sse.exe
+            cp patricia-sse.exe "$GITHUB_WORKSPACE/desk-pack/engines/patricia-sse.exe"
+          fi
+          ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
+
       - name: Companion engines for Windows PCs (optional - ShashChess and Reckless; goes only into the allengines zip)
         continue-on-error: true
         shell: bash
@@ -332,6 +395,9 @@ jobs:
           unzip -l "$A64" | grep -q "lib/armeabi-v7a/" && { echo "::error::32-bit files are inside the 64-bit APK"; exit 1; }
           unzip -l "$A32" | grep -q "lib/armeabi-v7a/libstockfish.so" || { echo "::error::Stockfish is missing from the 32-bit APK"; exit 1; }
           unzip -l "$A32" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit APK"; exit 1; }
+          for A in "$A64" "$A32"; do
+            if unzip -l "$A" | grep -q "libeng_patricia.so"; then echo "Patricia is in $(basename "$A")"; else echo "::warning::Patricia is NOT in $(basename "$A")"; fi
+          done
           if unzip -l "$A64" | grep -q "libengdp_reckless.so"; then echo "Engine Agent (Reckless) is in the 64-bit APK"; else echo "Engine Agent: no second engine in this build"; fi
           # the 64-bit APK with every second engine that could be built
           echo "---- extra engines built:"; ls -la "$GITHUB_WORKSPACE"/extra-engines-out 2>/dev/null || echo "none"
@@ -386,6 +452,8 @@ jobs:
             - **ChessHelper-Windows-portable.zip** - unzip it and run ChessHelper.exe (nothing to install, Java is inside).
             - **ChessHelper-Setup.exe** - the same app as a normal installer (only there when the installer could be built).
             - **ChessHelper-Windows-allengines.zip** - optional, the portable app plus the companion engines that could be built for Windows (ShashChess, Reckless; they need an AVX2 processor, almost every PC since 2015). Same keys and typed board moves ("d5 to g6", press M) as the normal one; press Ctrl+K for the keybind window.
+
+            Aggressive mode: Patricia 5.1 (MIT license, by Adam Kulju), an attacking engine, thinks beside Stockfish and her move is played when Stockfish also rates it safe. She is built into every APK and Windows zip (when her build worked).
 
             Every app uses SuperChess: the official, unmodified Stockfish 19 plus companion engines. It is a practice helper, not a promise of a win. Using an engine against people is cheating.
 
