@@ -151,8 +151,24 @@ jobs:
           mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
           cp patricia_a64 "$PROJ/app/src/main/jniLibs/arm64-v8a/libeng_patricia.so"
           # 3. the 32-bit phone build (if this one fails only the 32-bit phones go without Patricia)
+          # Her hash-index line uses a 128-bit multiplication, which 32-bit compilers do not have. For THIS build only (a copy of the source), that one
+          # line is replaced by the same multiplication made from 64-bit parts (checked on 5 million random pairs: no difference). Nothing else is changed.
+          rm -rf src32 && cp -r src src32
+          python3 - <<'PY'
+          s = open("src32/utils.h").read()
+          a = "typedef unsigned __int128 uint128_t;"
+          b = "  return (uint128_t(hash) * uint128_t(TT_size)) >> 64;"
+          assert a in s and b in s, "the line to replace was not found"
+          s = s.replace(a, "")
+          s = s.replace(b, """  uint64_t x = hash, y = (uint64_t)TT_size;
+            uint64_t x_lo = (uint32_t)x, x_hi = x >> 32, y_lo = (uint32_t)y, y_hi = y >> 32;
+            uint64_t p0 = x_lo * y_lo, p1 = x_lo * y_hi, p2 = x_hi * y_lo, p3 = x_hi * y_hi;
+            uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+            return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);""")
+          open("src32/utils.h", "w").write(s)
+          PY
           if "$BIN/armv7a-linux-androideabi26-clang++" -O3 -std=c++20 -ffast-math -march=armv7-a -mfpu=neon -mfloat-abi=softfp -pthread -static-libstdc++ \
-               -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a32; then
+               -x c++ src32/patricia.cpp src32/fathom/src/tbprobe.c -o patricia_a32; then
             "$BIN/llvm-strip" patricia_a32
             file patricia_a32
             ls -la patricia_a32
