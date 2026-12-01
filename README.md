@@ -24,7 +24,7 @@ iPhone/iPad: built by the `iOS` workflow as an unsigned IPA (workflow artifact, 
 ## Features
 No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (Patricia 5.1, an attacking engine, plus checks, then mate; adds no thinking time) · Counter Gambit/Trap · Worst / Mid move · Think time (Instant to 30 s) · pondering · **Eco mode** (Stockfish only, fewer threads, cooler) · automatic cooling pause when the phone is hot or the battery low · thinking time/speed shown in every hint · My pieces · Board size.
 
-Android: floating window, **Fix: board missing** button, daily update check (can be turned off), one fixed signing key so updates install over the old app.
+Android: floating window, **Fix: board missing** button, **Copy diagnostics** button (a report to paste to support), daily update check (can be turned off), one fixed signing key so updates install over the old app.
 PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco.
 
 More detail: `README.md` inside the source zip (`ZChessHelper-*.zip`). Android builds, Windows builds and the release are made by `.github/workflows/build.yml`.
