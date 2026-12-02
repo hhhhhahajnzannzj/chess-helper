@@ -24,7 +24,9 @@ iPhone/iPad: built by the `iOS` workflow as an unsigned IPA (workflow artifact, 
 ## Features
 No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (Patricia 5.1, an attacking engine, plus checks, then mate; adds no thinking time) · Counter Gambit/Trap · Worst / Mid move · Think time (Instant to 30 s) · pondering · **Eco mode** (Stockfish only, fewer threads, cooler) · automatic cooling pause when the phone is hot or the battery low · thinking time/speed shown in every hint · My pieces · Board size.
 
+**Tryna once lose** (Yes/No pop-up; the helper shows ~100 elo weak moves for one game and never wins, then returns to normal; **Cancel Lose** stops it) · **Copy game (PGN)** (paste into Lichess/Chess.com). Android and PC, not iPhone.
+
 Android: floating window, **Fix: board missing** button, **Copy diagnostics** button (a report to paste to support), daily update check (can be turned off), one fixed signing key so updates install over the old app.
-PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco.
+PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco, Ctrl+L = Tryna once lose, Ctrl+P = Copy PGN.
 
 More detail: `README.md` inside the source zip (`ZChessHelper-*.zip`). Android builds, Windows builds and the release are made by `.github/workflows/build.yml`.
