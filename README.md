@@ -26,6 +26,8 @@ No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gam
 
 **Tryna once lose** (Yes/No pop-up; the helper shows ~100 elo weak moves for one game and never wins, then returns to normal; **Cancel Lose** stops it) · **Copy game (PGN)** (paste into Lichess/Chess.com). Android and PC, not iPhone.
 
+**Review game** (Stockfish rates every position; accuracy %, blunders/mistakes/inaccuracies, the biggest mistakes with the better move; Android and PC) · PC **Copy diagnostics**.
+
 Android: floating window, **Fix: board missing** button, **Copy diagnostics** button (a report to paste to support), daily update check (can be turned off), one fixed signing key so updates install over the old app.
 PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco, Ctrl+L = Tryna once lose, Ctrl+P = Copy PGN.
 
