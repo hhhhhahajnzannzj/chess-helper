@@ -31,4 +31,6 @@ No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gam
 Android: floating window, **Fix: board missing** button, **Copy diagnostics** button (a report to paste to support), daily update check (can be turned off), one fixed signing key so updates install over the old app.
 PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco, Ctrl+L = Tryna once lose, Ctrl+P = Copy PGN.
 
+**Full tutorial with pictures: [`docs/TUTORIAL.md`](docs/TUTORIAL.md)** (download, install, every button and switch, Tryna once lose, Review game, PC keys, troubleshooting).
+
 More detail: `README.md` inside the source zip (`ZChessHelper-*.zip`). Android builds, Windows builds and the release are made by `.github/workflows/build.yml`.
