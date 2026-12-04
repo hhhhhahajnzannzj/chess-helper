@@ -473,7 +473,6 @@ jobs:
 
             Every app uses SuperChess: the official, unmodified Stockfish 19 plus companion engines. It is a practice helper, not a promise of a win. Using an engine against people is cheating.
 
-            There is no iPhone/iPad download here: iOS does not allow a floating helper window.
 
             If Android says the app cannot be installed because of the processor type, take the other file.
             If it says the app conflicts with an existing one, uninstall the old Chess Helper first.
@@ -505,6 +504,8 @@ jobs:
           set -e
           mkdir -p classes input
           javac -encoding UTF-8 -d classes $(find pack/src -name '*.java')
+          # pictures of the app (logo, tutorial) go into the jar too
+          (cd pack/src && find com -type f \( -name '*.png' -o -name '*.ico' \) -exec cp --parents {} ../../classes/ \;)
           printf 'Main-Class: com.chesshelper.desktop.DesktopApp\n' > manifest.txt
           jar cfm input/chesshelper.jar manifest.txt -C classes .
           mkdir -p input/engines
@@ -512,7 +513,7 @@ jobs:
           ls -la input input/engines
           # a portable folder with its own Java inside: unzip it and run ChessHelper.exe
           jpackage --type app-image --name ChessHelper --input input --main-jar chesshelper.jar \
-            --main-class com.chesshelper.desktop.DesktopApp --dest out --java-options "-Xmx768m"
+            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest out --java-options "-Xmx768m"
           ls -la out/ChessHelper out/ChessHelper/app
           powershell -NoProfile -Command "Compress-Archive -Path out/ChessHelper -DestinationPath ChessHelper-Windows-portable.zip"
           ls -la ChessHelper-Windows-portable.zip
@@ -527,7 +528,7 @@ jobs:
           cp pack/agents/agent_*.exe input/engines/
           ls -la input/engines
           jpackage --type app-image --name ChessHelper --input input --main-jar chesshelper.jar \
-            --main-class com.chesshelper.desktop.DesktopApp --dest out-all --java-options "-Xmx1024m"
+            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest out-all --java-options "-Xmx1024m"
           powershell -NoProfile -Command "Compress-Archive -Path out-all/ChessHelper -DestinationPath ChessHelper-Windows-allengines.zip"
           ls -la ChessHelper-Windows-allengines.zip
           rm -f input/engines/agent_*.exe      # the installer below stays the normal one
@@ -538,7 +539,7 @@ jobs:
         run: |
           set -e
           jpackage --type exe --name ChessHelper-Setup --app-version 1.0 --input input --main-jar chesshelper.jar \
-            --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
+            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
             --win-menu --win-shortcut --win-dir-chooser
           ls -la installer
           mv installer/*.exe ChessHelper-Setup.exe
