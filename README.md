@@ -1,36 +1,99 @@
-# Chess Helper (Android and Windows PC)
+# Chess Helper (Android)
 
-A chess practice helper with a board you move by hand. You tap (or, on the PC, type) the moves of both sides; on your turn it
-shows the best move with a BLUE box on the piece, a BLUE box on the target square and an arrow. It reads nothing from the screen.
-Use it for practice and for games against the computer: most chess sites forbid engine help in games against people.
+A floating chess board. You tap the moves (yours and the opponent's) on it, and on your turn it shows the best
+move on its own board with a BLUE box on the piece, a BLUE box on the target square and an ARROW.
+It reads nothing from the screen (no screen capture). It has no accounts and no keys. The only internet use is the optional daily
+"is there a newer build?" check against this GitHub repository (can be turned off); nothing about your games is ever sent.
 
-Third-party: Patricia (Adam Kulju, MIT license, `licenses/Patricia-MIT.txt`) for Aggressive mode.
+Window controls: Done (plays the shown move for you), Undo move, New game, Think (Instant or 1-30 s, 3 s at the start, no cap), Automatic Done (Off, 1-5 s), Auto Save (the game
+survives closing), a risk check that is always on (every shown move is checked
+against the best move; there is no switch), Aggressive (plays a check whenever one is rated near the best move, then the mate; off by default), Alien Gambit (the line from the "5 Alien Gambit traps" video, 3.Nd2 ... 6.Nxf7 Kxf7 7.Nf3; when on it always comes first: as White it plays the Caro-Kann knight sacrifice on f7, and when the opponent leaves that line it plays another real gambit; as Black it meets it with 4...Bf5; off by default),
+Use best Gambit/Trap (~420 book lines incl. 38 extra traps/gambits/tricks, move-checked), Counter Gambit/Trap (recognises a gambit/trap from the
+opponent's moves), Fast Checkmate 100% (complete mate search; shown mates are always real; deep quiet mates can be
+missed within the time limit), SuperChess (the one engine: Stockfish 19 plus companion engines, always on), Brilliant ideas (forks, skewers and sound sacrifices found by simple geometry on a few candidate moves, shown in cyan only when the engine rates them about as good as its best move), Hide debug (hides the status TEXT only; the box and the arrow always stay; mate, Brilliant, Review and the checkmate message are still written), Edit board (spawn/delete/change/move pieces with no limit on how many, choose who moves, Apply starts the game from that position), Review browser (Previous/Next through every mistake, red arrow = played, blue arrow = better; the same game always gives the same review, and moves the helper showed as Brilliant are Brilliant there too), opponent-mistake alert, Request (Bug/Feature/Idea/Other saved on the device and sent on as a ready-filled GitHub issue to the project owner), in-app tutorial (English + Bahasa Indonesia, with pictures you can tap to zoom), "Use the board inside this app" for phones that block Display over other apps, My pieces, Board size.
+The gear in the title bar hides/shows all feature buttons (long-press: choose which); the X asks "Are you sure to close?".
 
-**Engine: SuperChess** = the official, unmodified Stockfish 19 plus companion engines (Reckless, ShashChess, PlentyChess, Triumviratus; only the ones that could be built for the version you install).
+Pondering: while you wait, the engine predicts the opponent's likely replies (shown as "Likely reply") and prepares its
+answers, so the next hint can be instant.
 
-## Downloads (Releases, newest `apk-<number>`)
-| File | For |
-|---|---|
-| `ChessHelper-arm64.apk` | almost every phone (choose this if unsure) |
-| `ChessHelper-arm32.apk` | old / 32-bit phones |
-| `ChessHelper-arm64-allengines-lite.apk` | 64-bit phones, more engines (~330 MB) |
-| `ChessHelper-arm64-allengines.apk` | 64-bit phones, all engines (~600 MB; some phones refuse such a big file) |
-| `ChessHelper-arm32-allengines.apk` | 32-bit phones, SuperChess + ShashChess |
-| `ChessHelper-Windows-portable.zip` / `ChessHelper-Setup.exe` | Windows PC (Java inside) |
-| `ChessHelper-Windows-allengines.zip` | Windows PC with ShashChess and Reckless (AVX2) |
+Engine: the real Stockfish 19 (built from the official source in the GitHub workflow, shipped as libstockfish.so,
+run through UCI). Fallback when it cannot start: a built-in Java engine, iterative deepening with transposition table, null-move and late-move reductions, killer/history ordering,
+repetition awareness and an evaluation with pawn structure, king shelter, mobility and endgame mop-up.
 
-The iPhone/iPad version is no longer supported (removed).
+SuperChess: the one engine of the app. Its core is the official, unmodified Stockfish 19 (the workflow checks that no source file
+was changed and prints the commit). The companion UCI engines run next to it at low priority: Reckless and Triumviratus compare,
+PlentyChess and ShashChess add analysis (the `allengines` APK has all four; the standard APK has Reckless). There is no switch:
+it is always on. How many run at once depends on the phone's memory. The engines' own source code is not patched; the improvements
+are in the app's own layer (repetition rule, tolerances, mate preference, time use).
+New game and My pieces ask before they clear the game.
+The agents take a faster forced mate when one finds it and break near-ties; none overrules a clearly better move. The workflow builds Reckless for it (64-bit phones with the
+dot-product instructions only; if that build fails the APK is simply made without it). To add your own engine: put an
+Android build of it (a UCI program built for Android, not a .so library) in `engines/arm64/` or `engines/arm32/` in the
+repository; the workflow packs it as `libeng_<name>.so` and the app uses it as the second engine. Programs that were
+not built for Android will not start, and the app then goes on without them.
 
-## Features
-No blunder (risk check) · Use best Gambit/Trap (~420 book lines) · **Alien Gambit** (the line from the "5 Alien Gambit traps" video, always a gambit) · Fast Checkmate · **Aggressive** (Patricia 5.1, an attacking engine, plus checks, then mate; adds no thinking time) · Counter Gambit/Trap · **Brilliant ideas** (forks and sound sacrifices, shown only when about as good as the best move) · **Hide debug** (hides the move; mate and Brilliant still show) · Think time (Instant to 30 s) · pondering · **Eco mode** (Stockfish only, fewer threads, cooler) · automatic cooling pause when the phone is hot or the battery low · thinking time/speed shown in every hint · My pieces · Board size.
+Two standard APKs, because 64-bit and 32-bit phones need different native engines: `ChessHelper-arm64.apk` (almost every phone since
+2017, choose this if unsure) and `ChessHelper-arm32.apk` (older/low-end phones or 32-bit Android). The start screen says which
+one is installed. Optional bigger ones: `ChessHelper-arm64-allengines-lite.apk` (Reckless, PlentyChess, ShashChess), `ChessHelper-arm64-allengines.apk`
+(plus Triumviratus; huge, some phones refuse to install it) and `ChessHelper-arm32-allengines.apk` (32-bit phones: ShashChess; the other engines only
+exist for 64-bit). An optional engine is simply left out when its build fails.
 
-**Tryna once lose** (Yes/No pop-up; the helper shows ~100 elo weak moves for one game and never wins, then returns to normal; **Cancel Lose** stops it) · **Copy game (PGN)** (paste into Lichess/Chess.com). Android and PC.
+Build: upload the zip to a GitHub repo; the Actions workflow builds both APKs and publishes them under Releases.
+Use for practice and games against the computer; most chess sites forbid engine help in games against people.
 
-**Review game** (Stockfish rates every position; a browser with Previous/Next through every mistake and brilliant move, a red arrow for your move and a blue arrow for the better one, symbols ?? ? ?! !!, accuracy % per side; Android and PC) · **Edit board** (spawn, delete, change and move pieces, choose who moves, then continue from that position) · **opponent-mistake alert** · **Request** (bug / feature / idea / other, delivered to the project as a ready-filled GitHub issue) · PC **Copy diagnostics**.
+PC version (Windows): the `desktop/` folder holds the same helper as a normal window (Java Swing, the same engine core). The
+workflow builds Stockfish for Windows, bundles a Java runtime and publishes `ChessHelper-Windows-portable.zip` (unzip, run
+ChessHelper.exe) and, when it can be built, `ChessHelper-Setup.exe`. To add another engine on PC, drop its .exe into the
+`engines` folder next to the program, named `agent_<name>.exe`. `ChessHelper-Windows-allengines.zip` already has the companion engines that
+could be built for Windows (ShashChess, Reckless; AVX2 processors).
 
-Android: floating window, **Fix: board missing** button, **Copy diagnostics** button (a report to paste to support), daily update check (can be turned off), one fixed signing key so updates install over the old app.
-PC: **keybinds** (Ctrl+K, "tap your key") and **typed moves** (`d5 to g6`, press M); Ctrl+9 = Eco, Ctrl+7 = Brilliant, Ctrl+8 = Hide debug, Ctrl+L = Tryna once lose, Ctrl+P = Copy PGN, Ctrl+E = Edit board, Ctrl+R = Review, Ctrl+H = tutorial.
+PC keybinds and typed moves: press **Ctrl+K** (or the "Keybinds…" button) to see every action with its key. "Set" opens a small window
+that says "Tap your key"; press the key (or a combination such as Ctrl+Shift+A), Esc cancels. A key belongs to one action, so giving it
+to another action takes it away from the first (the window tells you). "Reset all to default" restores the defaults. Defaults: Enter = Done,
+Backspace = Undo, Ctrl+N = New game, M = type a board move, Ctrl+2..8 = the switches (Gambit, Alien, Fast Checkmate, Aggressive,
+Counter, Brilliant, Hide debug), Ctrl+9 = Eco mode, Ctrl+E = Edit board, Ctrl+R = Review, Ctrl+H = tutorial, Ctrl+L = Tryna once lose / Cancel Lose, Ctrl+Up/Down = think time, Ctrl+T = always on top, Ctrl+K = this window. The keys work while the Chess Helper window is the active
+window (a program cannot see keys pressed in other windows without a system-wide keyboard hook, and this one installs none).
+The "Board:" box takes a move as text instead of a click: `d5 g6`, `d5 to g6`, `Board: d5 (move to) g6`, a promotion as `e7 e8 q`. It works for
+either side (type the opponent's move too) and refuses illegal moves. While you type in the box, letters, Enter and Backspace are normal typing keys.
 
-**The tutorial is inside the app** (English and Bahasa Indonesia, with pictures; shown on the first start, and under **How to use** on the start screen). The same text with the pictures: [`docs/TUTORIAL.md`](docs/TUTORIAL.md).
 
-More detail: `README.md` inside the source zip (`ZChessHelper-*.zip`). Android builds, Windows builds and the release are made by `.github/workflows/build.yml`.
+## Aggressive and Patricia
+Aggressive uses **Patricia 5.1** (https://github.com/Adam-Kulju/Patricia, MIT license, copyright Adam Kulju; the license text is in `licenses/Patricia-MIT.txt`),
+an engine built to attack (sacrifices, initiative). She is built into every APK and Windows zip (`libeng_patricia.so` on Android, `patricia.exe` and `patricia-sse.exe` for
+older PCs) and she is NOT one of the companion engines: she only thinks while the Aggressive switch is on, beside Stockfish at the same moment, so Aggressive adds no
+waiting time. The choice, in this order: a forced mate; Patricia's move when Stockfish's own list also contains it within about 1 pawn of its best move (30 centipawns less when
+you are already clearly winning: 60 instead of 100); a safe check; otherwise the best move. The hint says which of these happened. Stockfish keeps the last word, so Patricia
+cannot make you blunder; the price is that you play a little less than the most accurate move. Not used on a hot phone (see Cooling) or if her build failed.
+
+## Tryna once lose
+- **Tryna once lose** (Android window button; PC button or Ctrl+L): the pop-up says "The engine refuses to win and plays like a 100 elo player (once). Are you sure? Yes / No".
+  Yes starts a new game, and from then on the helper shows weak moves on purpose: every legal move is rated, and the move is drawn from the weakest 40% (the worse, the
+  likelier). It never plays a checkmate or a stalemate, so the game is not won or drawn by accident. When the game has been lost (the helper's side is checkmated) the mode
+  switches itself off and everything is normal again. If the game ends some other way (a draw, or the opponent resigns) it stays on for the next game. **Cancel Lose**
+  (the same button while it is on, no question asked) stops it at once and the helper plays for the win again. Simulated games: 26 of 26 lost, no accidental mate.
+  All other switches (Aggressive, Alien, ...) are paused while it is on.
+
+## Game review (Android and PC) and PC diagnostics
+- **Review game (find mistakes)** (Android window button; PC button): after a game (or in the middle of one) Stockfish rates every position and compares each move with its best
+  move (Android 0.12 s, PC 0.15 s per position; about 5-10 s for a normal game). Moves that lose 0.7 / 1.5 / 3 pawns are graded Inaccuracy / Mistake / Blunder (a mate counts as 10 pawns;
+  positions that are already clearly won or lost are not counted). You get, for each side, an accuracy percentage (Lichess win-percentage formula), the average loss in centipawns, the
+  number of blunders, mistakes and inaccuracies, and the biggest mistakes with the move that was better ("12... Qf4 blunder, loses 5.8 pawns, better was Qxd6"). Android shows the short
+  version in the helper window (nothing is copied by itself; Copy report copies it); the PC opens a window with a Copy button. Every rated position is remembered, so the same game gives the same review again. Tap/press again while it runs to cancel. Needs the game from the
+  start (not a game joined in the middle) and a running Stockfish. Tested with real Stockfish (the 1.f3 e5 2.g4 Qh4# game: g4 = blunder, Black perfect; a Ruy Lopez: no mistakes; cancel;
+  illegal game refused). The hint engine waits a moment while the review runs.
+- **Copy diagnostics** (PC button): a report for support: system, Java, screen, whether Stockfish / companions / Patricia started, the engine folder and file sizes, switches. No game moves.
+
+## Eco mode, cooling and thinking time
+- **Eco mode (one engine, cooler)** (Android and PC): only the real Stockfish thinks, with half the threads; the companion engines are closed (they hold their
+  networks in memory and take processor time) and the background guessing of your next move only looks at the single most likely reply. Stockfish itself is not
+  made weaker; turning Eco off brings the companion engines back. On the PC, Ctrl+9 toggles it.
+- **Cooling (Android, automatic)**: when the battery reports 42 C or more (or Android's thermal status is "moderate"), or the battery is at 15% or less and not
+  charging, the companion engines and the background guessing pause by themselves and the hint says so. Stockfish keeps thinking.
+- **Thinking time**: the last line of every hint shows how long the move took, the depth and, when Stockfish reported it, the speed in million positions per second.
+  That speed is set by the processor of the phone or PC; it cannot be raised by the app.
+
+## Fix & update (Android)
+* The start screen has "Fix: board missing" (puts the floating window back at the top-left, small board, board shown), a shortcut to the phone's app settings, and "Check for updates" (GitHub, once a day, can be turned off; it opens the release page and never installs anything by itself).
+* "Copy diagnostics" copies a plain-text report to the clipboard for support (phone model, Android version, the CPU types it can run, whether "Display over other apps" is on, which engine files are in the app and which engines started, the cooling state and the saved switches/window position). It holds no account, no location and no game moves (`saved_moves` is left out). When a fan says "the board is gone", ask for this text: it shows at once if the permission is off, the engine files are missing or the window position is off-screen.
+* The window can no longer be dragged out of reach, it follows the phone when it is turned, and the "–" button shows ▢ while the board is hidden.
+* Every build uses one fixed signing key (`app/chesshelper.keystore`, the password is in `app/build.gradle`). Anyone can read it, which is fine for a sideloaded practice app but it means these builds are not protected against a look-alike update: only install updates from your own GitHub release page. Builds from before this one used a different key and must be uninstalled once.
