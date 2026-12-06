@@ -13,7 +13,7 @@ This tutorial takes about 3 minutes. Tap Next. Tap any picture to zoom it.
 ## 1. Download and install
 
 1. Open the Releases page of the project and take the newest apk-number.  
-2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32.  
+2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32. If it says "App not installed as package appears to be invalid", or you do not know your phone, take ChessHelper-any-phone.apk (works on every phone with Android 5 or newer; ChessHelper-small.apk is the small version).  
 3. Open the downloaded file and allow "install unknown apps" if Android asks.  
 4. New versions install over the old one, your settings stay.
 
@@ -70,18 +70,18 @@ If you are f*cking dumb, don't use this sh*t. My patience is f*cking low. End.
 ## 5. The colours
 
 BLUE = the move to play.  
-CYAN = a Brilliant idea (a fork, a skewer or a sound sacrifice), only when you switch Brilliant ideas on.  
+CYAN = a Brilliant move (a real piece sacrifice that the engine confirms), only when you switch Brilliant ideas on. Brilliant Rain draws every Brilliant move it finds in cyan, and sound tactics (forks, skewers) in a lighter blue.  
 RED = the move you played, shown only in the Review.  
   
-The status line under the board says the move in words, the evaluation (plus = White is better), the thinking time and depth. Hide debug can hide that line.
+The status line under the board says the move in words, the evaluation (plus = White is better), the thinking time and depth. Hide debug hides all of that text, except "Checkmate in N moves!" and the checkmate alert.
 
 ![5. The colours](img/05-colours.svg)
 
 ## 6. The switches
 
 Tap a switch to turn it on or off. The most useful:  
-? Brilliant ideas: forks, skewers and sound sacrifices.  
-? Hide debug: hides the text, never the box or the arrow.  
+? Brilliant ideas: real sacrifices that are sound.  
+? Hide debug: hides all the text, except a mate and the checkmate alert; never the box or the arrow.  
 ? Fast Checkmate: only real mates.  
 ? Aggressive: attacks with checks.  
 ? Eco mode: cooler phone.  
@@ -93,11 +93,11 @@ The gear at the top hides or shows buttons. Long-press the gear to choose which 
 
 ## 7. Brilliant and Hide debug
 
-Brilliant ideas: when a FORK (one piece attacks two things at once), a SKEWER (a strong piece must move and the piece behind it is lost) or a sound sacrifice is about as good as the engine's best move, the helper shows it in cyan and says what the idea is. It never shows a risky idea. When you play it, the Review marks that move Brilliant too.  
+Brilliant ideas: a Brilliant move is a REAL sacrifice (you give up a piece or more, and it is not forced) that the engine still rates about as good as its best move, in a position that was not already won. It is shown in cyan with the idea. A fork or a skewer is a good tactic but not a sacrifice, so it is shown as "Tactic", never as Brilliant. When you play a Brilliant move, the Review marks it Brilliant too.  
   
-Hide debug: hides the status text only (the line under the board). The blue box and the arrow always stay on the board. These are still written: a forced mate, a Brilliant move, game over, the Review.  
+Hide debug: hides all the status text. Only "Checkmate in N moves!" and the checkmate / game-over alert are still written (and real errors). The blue box and the arrow always stay on the board.  
   
-Opponent mistake alert: when the opponent's last move gave you a big advantage, the status says MISTAKE or BLUNDER by the opponent.
+Opponent mistake alert: when the opponent's last move gave you a big advantage, the status says MISTAKE or BLUNDER by the opponent (hidden by Hide debug).
 
 ## 8. Edit board
 
@@ -113,12 +113,13 @@ Use it to continue from any position (a puzzle, or a game you joined in the midd
 
 ## 9. Review game
 
-Tap Review game. Stockfish rates every move of your game, then you can browse it:  
-? Next / Previous jump to every mistake and every brilliant move.  
+Tap Review game. Stockfish rates every move of your game deeply (about a second a move), then you can browse it:  
+? The big number at the top is the ACCURACY of White and of Black (names are White and Black).  
+? Nine grades are counted for each side: Brilliant, Very Good, Best, Excellent, Good, Theoretical (opening book), Inaccuracy, Mistake, Blunder.  
+? Next / Previous jump to every mistake and every Brilliant move.  
 ? RED arrow = the move that was played. BLUE arrow = the better move.  
-? Symbols: !! brilliant, ?! inaccuracy, ? mistake, ?? blunder.  
-? Summary shows accuracy and the counts for both sides.  
-? The same game always gives the same review, however many times you open it. A move the helper showed you as Brilliant is Brilliant here too.  
+? The same game always gives the same review. A move the helper showed you as Brilliant is Brilliant here too.  
+? If Any move was used in the game, the review is not possible (it only understands real chess).  
 ? Nothing is copied by itself. Copy report copies the text if you want it. Close review goes back to your game.
 
 ![9. Review game](img/08-review.svg)
@@ -141,8 +142,8 @@ The PC version has the same switches. You can type moves: press M, write d5 to g
 
 Found a bug, want a new feature, or have an idea? Tap "Request" on the start screen (PC: the Request button).  
 1. Choose Bug, Feature, Idea or Other.  
-2. Write your message and tap Send. It is saved on your device.  
-3. Tap "Deliver to the admin": a page opens with your message already filled in. Press its green Create button (a GitHub account is needed). That is how the admin receives it, and the request is then visible on the project's GitHub page.  
+2. Write your message and tap Send. It is saved on your device and sent to the admin automatically when the admin has set up a request server.  
+3. If it could not be sent, tap "Deliver to the admin": a page opens with your message already filled in. Press its green Create button (a GitHub account is needed).  
 The app version and device model are added so a bug can be fixed. No name, no account data.
 
 ## 13. Something is wrong?
@@ -156,4 +157,12 @@ The app version and device model are added so a bug can be fixed. No name, no ac
 You can open this tutorial again from the start screen: "How to use".
 
 ![13. Something is wrong?](img/11-troubleshooting.svg)
+
+## 14. Brilliant Rain, Any move, Type your elo
+
+Brilliant Rain: needs Brilliant ideas (turning Rain on turns Brilliant ideas on). It looks at EVERY legal move in the position (not only a few) and draws every real Brilliant move it finds in cyan, with sound tactics in lighter blue. In most positions there is NO Brilliant move, and then it says so: it never invents one.  
+  
+Any move: any piece can move to any square (not onto your own piece, and a king can never be captured). Turning it on asks "This will make any piece can move any square, are you sure to enable this?" (Yes / No). A jump that would leave your own king in check is refused. After such a move the game is not real chess any more, so the Review is not available for that game.  
+  
+Type your elo: opens a text box. Type a number from 100 to 3000 and tap Done. The helper then shows moves like a player of that elo: 400 plays like a first-week beginner (it hangs pieces), 1200 like a club player, 2000 like a strong player. It can still win at any elo (it always takes a mate in one). It is an approximation, not an official rating. Every other feature keeps working with it. Tap it again and choose Turn off for full strength.
 

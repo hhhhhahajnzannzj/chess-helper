@@ -58,13 +58,17 @@ jobs:
           [ "$ok" = 1 ] || { echo "::error::could not download the Stockfish network files"; exit 1; }
           ls -la *.nnue
           # build_sf <ARCH> <compiler prefix> <file name in the app> <app ABI folder>
-          # Built for Android 8 (API 26) like the app; if that fails the engine's own default (API 29) is used.
+          # Built for Android 5 (API 21) so that the engine also runs on old phones; if that fails API 26, then the engine's own default (API 29).
           build_sf() {
             make clean
-            if ! make -j4 build ARCH="$1" COMP=ndk CXX="$2"26-clang++; then
-              echo "::warning::API 26 build of $1 failed, using the default API"
+            if ! make -j4 build ARCH="$1" COMP=ndk CXX="$2"21-clang++; then
+              echo "::warning::API 21 build of $1 failed, trying API 26"
               make clean
-              make -j4 build ARCH="$1" COMP=ndk
+              if ! make -j4 build ARCH="$1" COMP=ndk CXX="$2"26-clang++; then
+                echo "::warning::API 26 build of $1 failed, using the default API"
+                make clean
+                make -j4 build ARCH="$1" COMP=ndk
+              fi
             fi
             file stockfish
             "$BIN/llvm-readelf" -d stockfish | grep -E "NEEDED|Shared" || true
@@ -142,8 +146,12 @@ jobs:
           grep -E "^bestmove" ../../patricia_uci.txt
           grep -q "multipv 3" ../../patricia_uci.txt || { echo "::error::Patricia did not report 3 lines"; exit 1; }
           # 2. the 64-bit phone build (the network is built into the program, so it must be compiled from this folder)
-          "$BIN/aarch64-linux-android26-clang++" -O3 -std=c++20 -ffast-math -march=armv8-a -pthread -static-libstdc++ \
-            -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a64
+          # Android 5 (API 21) first so that it also runs on old phones; API 26 if that does not build
+          for API in 21 26; do
+            if "$BIN/aarch64-linux-android${API}-clang++" -O3 -std=c++20 -ffast-math -march=armv8-a -pthread -static-libstdc++ \
+                 -x c++ src/patricia.cpp src/fathom/src/tbprobe.c -o patricia_a64; then break; fi
+            echo "::warning::API $API build of Patricia (64-bit) failed"; rm -f patricia_a64
+          done
           "$BIN/llvm-strip" patricia_a64
           file patricia_a64
           "$BIN/llvm-readelf" -d patricia_a64 | grep -E "NEEDED" || true
@@ -167,8 +175,13 @@ jobs:
             return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);""")
           open("src32/utils.h", "w").write(s)
           PY
-          if "$BIN/armv7a-linux-androideabi26-clang++" -O3 -std=c++20 -ffast-math -march=armv7-a -mfpu=neon -mfloat-abi=softfp -pthread -static-libstdc++ \
-               -x c++ src32/patricia.cpp src32/fathom/src/tbprobe.c -o patricia_a32; then
+          built32=0
+          for API in 21 26; do
+            if "$BIN/armv7a-linux-androideabi${API}-clang++" -O3 -std=c++20 -ffast-math -march=armv7-a -mfpu=neon -mfloat-abi=softfp -pthread -static-libstdc++ \
+                 -x c++ src32/patricia.cpp src32/fathom/src/tbprobe.c -o patricia_a32; then built32=1; break; fi
+            rm -f patricia_a32
+          done
+          if [ "$built32" = 1 ]; then
             "$BIN/llvm-strip" patricia_a32
             file patricia_a32
             ls -la patricia_a32
@@ -442,6 +455,36 @@ jobs:
             unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -E "lib/" || true
             unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit allengines APK"; exit 1; }
           fi
+          # two more APKs for picky or unusual phones, each built from a hand-picked folder of engines (-PjniDir)
+          #   small     : Patricia only, 64-bit + 32-bit in one file (about 10 MB, installs on any ARM phone)
+          #   any-phone : Stockfish on 64-bit phones, Patricia on 32-bit phones, one file for both kinds of phone
+          JL="$PWD/app/src/main/jniLibs"
+          VAR="$GITHUB_WORKSPACE/jni-variants"
+          rm -rf "$VAR"; mkdir -p "$VAR"
+          if [ -f "$JL/arm64-v8a/libeng_patricia.so" ] && [ -f "$JL/armeabi-v7a/libeng_patricia.so" ]; then
+            mkdir -p "$VAR/small/arm64-v8a" "$VAR/small/armeabi-v7a" "$VAR/any/arm64-v8a" "$VAR/any/armeabi-v7a"
+            cp "$JL/arm64-v8a/libeng_patricia.so" "$VAR/small/arm64-v8a/"
+            cp "$JL/armeabi-v7a/libeng_patricia.so" "$VAR/small/armeabi-v7a/"
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a,armeabi-v7a -PjniDir="$VAR/small"
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-small.apk"
+            cp "$JL/arm64-v8a/libeng_patricia.so" "$VAR/any/arm64-v8a/"
+            cp "$JL/arm64-v8a/libstockfish.so" "$VAR/any/arm64-v8a/"
+            cp "$JL/armeabi-v7a/libeng_patricia.so" "$VAR/any/armeabi-v7a/"
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a,armeabi-v7a -PjniDir="$VAR/any"
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
+            ls -la "$GITHUB_WORKSPACE/ChessHelper-small.apk" "$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
+            S="$GITHUB_WORKSPACE/ChessHelper-small.apk"; AP="$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
+            echo "---- small"; unzip -l "$S" | grep -E "lib/" || true
+            echo "---- any-phone"; unzip -l "$AP" | grep -E "lib/" || true
+            unzip -l "$S" | grep -q "lib/arm64-v8a/libeng_patricia.so" || { echo "::error::Patricia (64-bit) is missing from the small APK"; exit 1; }
+            unzip -l "$S" | grep -q "lib/armeabi-v7a/libeng_patricia.so" || { echo "::error::Patricia (32-bit) is missing from the small APK"; exit 1; }
+            unzip -l "$S" | grep -q "libstockfish" && { echo "::error::Stockfish is inside the small APK"; exit 1; }
+            unzip -l "$AP" | grep -q "lib/arm64-v8a/libstockfish.so" || { echo "::error::Stockfish (64-bit) is missing from the any-phone APK"; exit 1; }
+            unzip -l "$AP" | grep -q "lib/armeabi-v7a/libeng_patricia.so" || { echo "::error::Patricia (32-bit) is missing from the any-phone APK"; exit 1; }
+            unzip -l "$AP" | grep -q "lib/armeabi-v7a/libstockfish" && { echo "::error::32-bit Stockfish is inside the any-phone APK"; exit 1; }
+          else
+            echo "::warning::Patricia was not built for both kinds of phone, so the small and any-phone APKs are skipped"
+          fi
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           for f in "$GITHUB_WORKSPACE"/ChessHelper-*.apk; do
@@ -460,6 +503,8 @@ jobs:
             Pick the file for your phone:
             - **ChessHelper-arm64.apk** - phones with a 64-bit processor (almost every phone made since 2017). Choose this one if unsure.
             - **ChessHelper-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
+            - **ChessHelper-any-phone.apk** - about 90 MB, ONE file for every ARM phone (64-bit and 32-bit; the phone picks the right part). 64-bit phones get Stockfish, 32-bit phones get Patricia. Use it when the arm64 file will not install, or when you do not know your phone.
+            - **ChessHelper-small.apk** - about 10 MB, also for every ARM phone, with Patricia only (a strong small engine, no Stockfish). Installs even on phones that refuse big files or have little space.
             - **ChessHelper-arm64-allengines-lite.apk** - optional, 64-bit phones only, large (about 350 MB): SuperChess with the companion engines Reckless, PlentyChess and ShashChess (only the ones that could be built). Try this one first if you want more engines.
             - **ChessHelper-arm64-allengines.apk** - optional, 64-bit phones only, HUGE (about 550 MB): the same plus Triumviratus. Some phones refuse to install such a big file ("package appears to be invalid"). If yours does, use the lite one.
             - **ChessHelper-arm32-allengines.apk** - optional, 32-bit phones: SuperChess plus ShashChess (the other companion engines only exist for 64-bit phones). Only there when it could be built.
@@ -474,6 +519,7 @@ jobs:
             Every app uses SuperChess: the official, unmodified Stockfish 19 plus companion engines. It is a practice helper, not a promise of a win. Using an engine against people is cheating.
 
 
+            "App not installed as package appears to be invalid": the file is complete and signed, so the phone's installer refused it (very often because the file is big). Take ChessHelper-any-phone.apk, or ChessHelper-small.apk. Also: download it again (a cut-off download is invalid too), keep a few GB free, allow "Install unknown apps" for your browser/file manager, and uninstall an older Chess Helper first.
             If Android says the app cannot be installed because of the processor type, take the other file.
             If it says the app conflicts with an existing one, uninstall the old Chess Helper first.
             From this build on, every build uses ONE signing key, so later builds install over this one and keep your settings. Builds from before this one used a different key: uninstall those once. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
@@ -483,6 +529,8 @@ jobs:
             ChessHelper-arm64-allengines-lite.apk
             ChessHelper-arm64-allengines.apk
             ChessHelper-arm32-allengines.apk
+            ChessHelper-any-phone.apk
+            ChessHelper-small.apk
 
   windows:
     needs: build
