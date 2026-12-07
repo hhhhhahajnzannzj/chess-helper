@@ -93,7 +93,7 @@ The gear at the top hides or shows buttons. Long-press the gear to choose which 
 
 ## 7. Brilliant and Hide debug
 
-Brilliant ideas: a Brilliant move is a REAL sacrifice (you give up a piece or more, and it is not forced) that the engine still rates about as good as its best move, in a position that was not already won. It is shown in cyan with the idea. A fork or a skewer is a good tactic but not a sacrifice, so it is shown as "Tactic", never as Brilliant. When you play a Brilliant move, the Review marks it Brilliant too.  
+Brilliant ideas: a Brilliant move is a REAL sacrifice (you give up a piece or more, and it is not forced) that the engine still rates about as good as its best move, in a position that was not already won. The piece must really stay lost: after the opponent's best reply and your best follow-up you are still a piece down (or it leads to a mate). It is shown in cyan with the idea. A fork or a skewer is a good tactic but not a sacrifice, so it is shown as "Tactic", never as Brilliant. When you play a Brilliant move, the Review marks it Brilliant too.  
   
 Hide debug: hides all the status text. Only "Checkmate in N moves!" and the checkmate / game-over alert are still written (and real errors). The blue box and the arrow always stay on the board.  
   
@@ -142,9 +142,9 @@ The PC version has the same switches. You can type moves: press M, write d5 to g
 
 Found a bug, want a new feature, or have an idea? Tap "Request" on the start screen (PC: the Request button).  
 1. Choose Bug, Feature, Idea or Other.  
-2. Write your message and tap Send. It is saved on your device and sent to the admin automatically when the admin has set up a request server.  
-3. If it could not be sent, tap "Deliver to the admin": a page opens with your message already filled in. Press its green Create button (a GitHub account is needed).  
-The app version and device model are added so a bug can be fixed. No name, no account data.
+2. Write your message and tap Done.  
+3. The app asks "Send to GitHub?" Tap Yes: a GitHub page opens with your message already filled in. Press its green Create button (a GitHub account is needed). Tap No to go back and keep editing.  
+Nothing is saved on your device. The app version and device model are added so a bug can be fixed. No name, no account data.
 
 ## 13. Something is wrong?
 
@@ -160,9 +160,9 @@ You can open this tutorial again from the start screen: "How to use".
 
 ## 14. Brilliant Rain, Any move, Type your elo
 
-Brilliant Rain: needs Brilliant ideas (turning Rain on turns Brilliant ideas on). It looks at EVERY legal move in the position (not only a few) and draws every real Brilliant move it finds in cyan, with sound tactics in lighter blue. In most positions there is NO Brilliant move, and then it says so: it never invents one.  
+Brilliant Rain: needs Brilliant ideas (turning Rain on turns Brilliant ideas on). It looks at EVERY legal move in the position (not only a few) and draws every real Brilliant move it finds in cyan, with sound tactics in lighter blue. In most positions there is NO Brilliant move, and then it says so: it never invents one. Because it rates every move, it thinks longer, so turning it on asks "This will make longer think, because is calculate many Briliant move. Are you sure to enable this?" (Yes / No).  
   
 Any move: any piece can move to any square (not onto your own piece, and a king can never be captured). Turning it on asks "This will make any piece can move any square, are you sure to enable this?" (Yes / No). A jump that would leave your own king in check is refused. After such a move the game is not real chess any more, so the Review is not available for that game.  
   
-Type your elo: opens a text box. Type a number from 100 to 3000 and tap Done. The helper then shows moves like a player of that elo: 400 plays like a first-week beginner (it hangs pieces), 1200 like a club player, 2000 like a strong player. It can still win at any elo (it always takes a mate in one). It is an approximation, not an official rating. Every other feature keeps working with it. Tap it again and choose Turn off for full strength.
+Type your elo: a pop-up opens over the board (the app does not open) with a number pad. Type a number from 100 to 3000 and tap Done. The helper then shows moves like a player of that elo: 400 plays like a first-week beginner (it hangs pieces), 1200 like a club player, 2000 like a strong player. It can still win at any elo (it always takes a mate in one). It is an approximation, not an official rating. Every other feature keeps working with it. Tap it again and choose Turn off for full strength.
 
