@@ -495,6 +495,7 @@ jobs:
           true
 
       - name: Publish the APKs to Releases (easy download on your phone)
+        if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
@@ -593,6 +594,7 @@ jobs:
           mv installer/*.exe ChessHelper-Setup.exe
 
       - name: Add the Windows files to the release
+        if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
