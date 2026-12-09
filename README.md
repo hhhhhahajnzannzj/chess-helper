@@ -5,9 +5,11 @@ move on its own board with a BLUE box on the piece, a BLUE box on the target squ
 It does not capture the screen and has no accounts. By default the only internet use is the optional daily
 "is there a newer build?" check against this GitHub repository (can be turned off); nothing about your games is ever sent.
 **Optional AI helper (Android):** if you paste your own Google Gemini API key on the start screen, an "AI helper" switch unlocks. With it on,
-a button in the floating window lets you pick ONE screenshot of your game; the picture is sent to Google Gemini (only then), the AI reads where
-the pieces are, and the board is loaded into Edit board for you to check. Chess Helper's engine then finds the move. The AI only reads the board:
-it does not play and does not make the engine stronger. The key is kept on the phone in its own settings file (it is not part of "Copy diagnostics").
+the floating window has a button "AI: read the screen". Tap it with your chess game on the screen (Android asks once to share the screen; the helper
+window hides for a moment): ONE picture of the screen is sent to Google Gemini (only then), the AI reads where the pieces are, and the engine shows
+the move with the box and the arrow. Long-press the button to read a gallery screenshot instead. The AI only reads the board: it does not play and does
+not make the engine stronger. Screen sharing ends when the helper is closed, with Stop in its notification, or after 10 minutes without use. The key is
+kept on the phone in its own settings file (it is not part of "Copy diagnostics").
 
 Window controls: Done (plays the shown move for you), Undo move, New game, Think (Instant or 1-30 s, 3 s at the start, no cap), Automatic Done (Off, 1-5 s), Auto Save (the game
 survives closing), a risk check that is always on (every shown move is checked

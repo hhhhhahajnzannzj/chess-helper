@@ -6,7 +6,7 @@ This is the same tutorial that is **inside the app** (open it with **How to use*
 
 Chess Helper is a floating chess board. YOU copy the moves of the game onto it, and on your turn it shows the best move: a BLUE box on the piece, a BLUE box on the square it goes to, and an arrow.  
   
-It does not read your screen by itself and it does not play for you (on Android, the optional AI helper reads ONE screenshot that you pick, only when you tap its button; see page 15). Use it for practice and for games against the computer: most chess sites do not allow engine help in games against people.  
+It does not read your screen by itself and it does not play for you (on Android, the optional AI helper reads ONE picture of your screen, only when you tap its button; see page 15). Use it for practice and for games against the computer: most chess sites do not allow engine help in games against people.  
   
 This tutorial takes about 3 minutes. Tap Next. Tap any picture to zoom it.
 
@@ -170,16 +170,18 @@ Avoid draws (on by default): when the move to show would repeat a position, trad
 
 ## 15. AI helper (optional, Android)
 
-The AI helper reads the board from a screenshot, so you do not have to tap every move. It needs your own Google Gemini API key (free at aistudio.google.com/apikey). The AI does NOT play and does not make Stockfish stronger: it only reads where the pieces are. Chess Helper's engine then finds the move.  
+The AI helper reads the board from your screen, so you do not have to tap every move. It needs your own Google Gemini API key (free at aistudio.google.com/apikey). The AI does NOT play and does not make Stockfish stronger: it only reads where the pieces are. Chess Helper's engine then finds the move.  
   
-1. On the start screen, paste your key into the box "Enter Gemini api key (Optional)" and tap "Save key and test it". When Google accepts the key, the "AI helper" switch unlocks. Turn it ON.  
-2. In the floating window a new button appears: "AI: read the board from a screenshot".  
-3. Take a screenshot of your chess game (the whole board must be visible), then tap that button and pick the screenshot.  
-4. The AI reads the board and the pieces appear in Edit board. Look at them. If a piece is wrong, fix it there. Then press Apply: the engine thinks and shows the BLUE boxes and the arrow on the floating board.  
+1. On the start screen, paste your key into the box "Enter Gemini api key (Optional)" and tap "Save key and test it". When Google accepts the key, the "AI helper" switch unlocks. Turn it ON, then tap Start.  
+2. In the floating window a new button appears: "AI: read the screen".  
+3. Open your chess game and tap that button. The first time, Android asks to share your screen: allow it (choose the whole screen, or your chess app). The helper window hides for a moment so it does not cover the board.  
+4. One picture of the screen goes to Gemini, the AI reads the board, and the engine shows the move: the BLUE boxes and the arrow appear on the floating board.  
   
 Good to know:  
-• The picture is sent to Google Gemini only when you tap the button, nothing is sent by itself and nothing is kept by Chess Helper. Your key stays on this phone (Remove key deletes it). Google's free limits apply; when one model is busy the next one is tried.  
-• The AI can make mistakes (it can swap a bishop and a knight). That is why the board opens in Edit board first. If you turn on "Apply the AI's board at once", it skips that check when nothing looks odd.  
-• If the AI cannot tell which side is at the bottom it uses your "My pieces" setting. It says so, and when a king would be in check it changes the side to move for you.  
-• After the first scan, keep playing as usual: tap the moves on the board, or scan again after a few moves.  
+• The picture is sent to Google Gemini only when you tap the button. Nothing is sent by itself and Chess Helper keeps no picture. Your key stays on this phone (Remove key deletes it). Google's free limits apply; when one model is busy the next one is tried.  
+• Screen sharing stays on so you can tap again without the question. It ends when you close the helper, when you tap Stop in its notification, or after 10 minutes without use.  
+• Tap the button on YOUR turn. The helper takes the position from the screen, so you do not need to tap the moves any more. Move history and Undo start again from that position.  
+• The AI can make mistakes (it can swap a bishop and a knight). When the position is illegal or has too many pieces, the board opens in Edit board so you can fix it, then press Apply. In the app you can turn "Apply the AI's board at once" off to always check first.  
+• If the AI cannot tell which side is at the bottom it uses your "My pieces" setting and says so. If a king would be in check it changes the side to move for you.  
+• Long-press the button to read a screenshot from your gallery instead. A game that blocks screenshots cannot be read. With the board inside the app (phones that block floating windows) the button reads a screenshot.  
 • Use it for practice and games against the computer. Most chess sites do not allow engine help in games against people.
