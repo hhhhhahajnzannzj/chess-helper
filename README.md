@@ -1,5 +1,11 @@
 # Chess Helper (Android)
 
+**Cannot install? ("App not installed as package appears to be invalid")** Every build is signed and checked (v1 + v2 signature, same key each time).
+1. Download **ChessHelper-small.apk** (9 MB) first. The big ones (any-phone 88 MB, arm64 210 MB, allengines 340-550 MB) are often cut off or refused by phones.
+2. **Uninstall the old Chess Helper first**, then install. A phone refuses an older build over a newer one (apk-70 over apk-72) and refuses a build signed with another key.
+3. Download again if the file size is smaller than the size on the release page; keep a few GB free; allow "Install unknown apps" for your browser / file manager.
+4. Use the newest release (the number after `apk-` is the version).
+
 A floating chess board. You tap the moves (yours and the opponent's) on it, and on your turn it shows the best
 move on its own board with a BLUE box on the piece, a BLUE box on the target square and an ARROW.
 It does not capture the screen and has no accounts. By default the only internet use is the optional daily
