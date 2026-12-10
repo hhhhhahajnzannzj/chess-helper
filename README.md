@@ -1,7 +1,7 @@
 # Chess Helper (Android)
 
 **Cannot install? ("App not installed as package appears to be invalid")** Every build is signed and checked (v1 + v2 signature, same key each time).
-1. Download **ChessHelper-small.apk** (9 MB) first. The big ones (any-phone 88 MB, arm64 210 MB, allengines 340-550 MB) are often cut off or refused by phones.
+1. Download the file again if it is smaller than the size on the release page (a cut-off download is invalid), and take **ChessHelper-arm64.apk** (64-bit phones) or **ChessHelper-arm32.apk** (older / 32-bit phones).
 2. **Uninstall the old Chess Helper first**, then install. A phone refuses an older build over a newer one (apk-70 over apk-72) and refuses a build signed with another key.
 3. Download again if the file size is smaller than the size on the release page; keep a few GB free; allow "Install unknown apps" for your browser / file manager.
 4. Use the newest release (the number after `apk-` is the version).
@@ -35,8 +35,7 @@ run through UCI). Fallback when it cannot start: a built-in Java engine, iterati
 repetition awareness and an evaluation with pawn structure, king shelter, mobility and endgame mop-up.
 
 SuperChess: the one engine of the app. Its core is the official, unmodified Stockfish 19 (the workflow checks that no source file
-was changed and prints the commit). The companion UCI engines run next to it at low priority: Reckless and Triumviratus compare,
-PlentyChess and ShashChess add analysis (the `allengines` APK has all four; the standard APK has Reckless). There is no switch:
+was changed and prints the commit). The optional companion engine Reckless (64-bit phones, when its build worked) runs next to it at low priority. There is no switch:
 it is always on. How many run at once depends on the phone's memory. The engines' own source code is not patched; the improvements
 are in the app's own layer (repetition rule, tolerances, mate preference, time use).
 New game and My pieces ask before they clear the game.
@@ -46,9 +45,7 @@ Android build of it (a UCI program built for Android, not a .so library) in `eng
 repository; the workflow packs it as `libeng_<name>.so` and the app uses it as the second engine. Programs that were
 not built for Android will not start, and the app then goes on without them.
 
-APKs: `ChessHelper-arm64.apk` (almost every phone since 2017, choose this if unsure) and `ChessHelper-arm32.apk` (older/low-end phones or 32-bit Android). If an APK says "App not installed as package appears to be invalid" (reported on a Redmi 14C), use **`ChessHelper-any-phone.apk`** (one file with both 64-bit and 32-bit engines; works on every Android phone, about 90 MB) or **`ChessHelper-small.apk`** (about 10 MB, only the Patricia engine, works on every Android phone). Android only: **Android 5.0 and newer** (the app also works on Android 5, 6 and 7; the engines are built for Android 5 first, and if an engine cannot start on an old phone the built-in engine plays instead; Android 4 is not possible because the engines need Android 5). There is no iPhone version. The start screen says which one is installed. Optional bigger ones: `ChessHelper-arm64-allengines-lite.apk` (Reckless, PlentyChess, ShashChess), `ChessHelper-arm64-allengines.apk`
-(plus Triumviratus; huge, some phones refuse to install it) and `ChessHelper-arm32-allengines.apk` (32-bit phones: ShashChess; the other engines only
-exist for 64-bit). An optional engine is simply left out when its build fails.
+APKs: `ChessHelper-arm64.apk` (almost every phone since 2017, choose this if unsure) and `ChessHelper-arm32.apk` (older/low-end phones or 32-bit Android). If an APK says "App not installed as package appears to be invalid" (reported on a Redmi 14C), download the file again (a cut-off download is invalid), uninstall the old Chess Helper first and keep a few GB free. Android only: **Android 5.0 and newer** (the app also works on Android 5, 6 and 7; the engines are built for Android 5 first, and if an engine cannot start on an old phone the built-in engine plays instead; Android 4 is not possible because the engines need Android 5). There is no iPhone version. The start screen says which one is installed. Both packages contain the official Stockfish 19 (Normal) and Patricia 5.1 (Aggressive). An optional engine is simply left out when its build fails.
 
 Build: upload the zip to a GitHub repo; the Actions workflow builds both APKs and publishes them under Releases.
 Use for practice and games against the computer; most chess sites forbid engine help in games against people.
@@ -56,8 +53,7 @@ Use for practice and games against the computer; most chess sites forbid engine 
 PC version (Windows): the `desktop/` folder holds the same helper as a normal window (Java Swing, the same engine core). The
 workflow builds Stockfish for Windows, bundles a Java runtime and publishes `ChessHelper-Windows-portable.zip` (unzip, run
 ChessHelper.exe) and, when it can be built, `ChessHelper-Setup.exe`. To add another engine on PC, drop its .exe into the
-`engines` folder next to the program, named `agent_<name>.exe`. `ChessHelper-Windows-allengines.zip` already has the companion engines that
-could be built for Windows (ShashChess, Reckless; AVX2 processors).
+`engines` folder next to the program, named `agent_<name>.exe`. 
 
 PC keybinds and typed moves: press **Ctrl+K** (or the "Keybinds…" button) to see every action with its key. "Set" opens a small window
 that says "Tap your key"; press the key (or a combination such as Ctrl+Shift+A), Esc cancels. A key belongs to one action, so giving it

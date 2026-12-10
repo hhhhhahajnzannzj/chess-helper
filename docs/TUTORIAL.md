@@ -13,7 +13,7 @@ This tutorial takes about 3 minutes. Tap Next. Tap any picture to zoom it.
 ## 1. Download and install
 
 1. Open the Releases page of the project and take the newest apk-number.  
-2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32. If it says "App not installed as package appears to be invalid", or you do not know your phone, take ChessHelper-any-phone.apk (works on every phone with Android 5 or newer; ChessHelper-small.apk is the small version).  
+2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32. If it says "App not installed as package appears to be invalid": download the file again (a cut-off download is invalid), uninstall the old Chess Helper first, and keep a few GB free.  
 3. Open the downloaded file and allow "install unknown apps" if Android asks.  
 4. New versions install over the old one, your settings stay.
 
