@@ -282,7 +282,23 @@ jobs:
         shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+          # The on-phone vision runtime (llama.cpp, a pinned release) is optional: try it for the 64-bit APK; when its native build
+          # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
+          LOCAL=no
+          if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
+            if ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
+              LOCAL=yes
+            else
+              echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
+              tail -25 "$RUNNER_TEMP/native.log" || true
+            fi
+          else
+            echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
+          fi
+          if [ "$LOCAL" = no ]; then
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+          fi
+          echo "Local model runtime in the 64-bit APK: $LOCAL"
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64.apk"
           ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
@@ -298,6 +314,7 @@ jobs:
           for A in "$A64" "$A32"; do
             if unzip -l "$A" | grep -q "libeng_patricia.so"; then echo "Patricia is in $(basename "$A")"; else echo "::error::Patricia is missing from $(basename "$A")"; exit 1; fi
           done
+          if unzip -l "$A64" | grep -q "libchessllama.so"; then echo "Local model runtime is in the 64-bit APK"; else echo "Local model runtime: not in this build"; fi
           if unzip -l "$A64" | grep -q "libengdp_reckless.so"; then echo "Engine Agent (Reckless) is in the 64-bit APK"; else echo "Engine Agent: no second engine in this build"; fi
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
