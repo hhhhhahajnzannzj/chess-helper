@@ -286,11 +286,13 @@ jobs:
           # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
           LOCAL=no
           if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/llama.cpp/.git"              # a plain source copy: no git data that the build could keep touching
             if ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
               LOCAL=yes
             else
               echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
               grep -n -E "CMake Error|error:|error |FAILED:|undefined reference|ld: |fatal" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
+              echo "---- first 70 lines before the first ninja error"; N=$(grep -n "still dirty" "$RUNNER_TEMP/native.log" | head -1 | cut -d: -f1); [ -n "$N" ] && sed -n "$((N>70?N-70:1)),${N}p" "$RUNNER_TEMP/native.log" | cut -c1-300
               echo "---- end of the native build output"; grep -n -B2 -A12 "FAILED:" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -80 || true
             fi
           else
