@@ -28,6 +28,9 @@ jobs:
           for z in ./*.zip; do
             if [ -f "$z" ]; then echo "Unzipping $z"; unzip -q -o "$z" -d _project; fi
           done
+          # A zip stores file times without a time zone, so files zipped on a computer ahead of UTC would look like they come from
+          # the FUTURE and make the native build (ninja) regenerate forever. Give every unzipped file the current time.
+          [ -d _project ] && find _project -type f -exec touch {} +
           G=$(find . -name gradlew -not -path "./.git/*" | head -1)
           if [ -z "$G" ]; then
             echo "::error title=Project not found::No gradlew file found. Upload ChessHelperAndroid.zip (the original, not converted) to the repository, then run again."
