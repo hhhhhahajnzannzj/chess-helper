@@ -28,6 +28,9 @@ jobs:
           for z in ./*.zip; do
             if [ -f "$z" ]; then echo "Unzipping $z"; unzip -q -o "$z" -d _project; fi
           done
+          # A zip stores file times without a time zone, so files zipped on a computer ahead of UTC would look like they come from
+          # the FUTURE and make the native build (ninja) regenerate forever. Give every unzipped file the current time.
+          [ -d _project ] && find _project -type f -exec touch {} +
           G=$(find . -name gradlew -not -path "./.git/*" | head -1)
           if [ -z "$G" ]; then
             echo "::error title=Project not found::No gradlew file found. Upload ChessHelperAndroid.zip (the original, not converted) to the repository, then run again."
@@ -191,92 +194,6 @@ jobs:
             echo "::warning::Patricia for 32-bit phones could not be built"
           fi
 
-      - name: Extra engine ShashChess (optional - only goes into the allengines APK)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -e
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export PATH="$BIN:$PATH"
-          OUT="$GITHUB_WORKSPACE/extra-engines-out"; mkdir -p "$OUT"
-          git clone --depth 1 https://github.com/amchess/ShashChess.git
-          cd ShashChess/src
-          git log -1 --format='ShashChess commit %h %cd %s'
-          grep -n "EvalFileDefaultName" evaluate.h | head -3
-          cp "$GITHUB_WORKSPACE"/Stockfish/src/*.nnue . 2>/dev/null || true
-          make net || true
-          ls -la *.nnue
-          make clean || true
-          make -j4 build ARCH=armv8-dotprod COMP=ndk CXX=aarch64-linux-android26-clang++ EXE=shashchess_bin
-          file shashchess_bin
-          "$BIN/llvm-strip" shashchess_bin
-          ls -la shashchess_bin
-          cp shashchess_bin "$OUT/libengdp_shashchess.so"
-          # the same engine for 32-bit phones (goes into the arm32 allengines APK; a failure here changes nothing else)
-          OUT32="$GITHUB_WORKSPACE/extra-engines-out32"; mkdir -p "$OUT32"
-          make clean || true
-          if make -j4 build ARCH=armv7-neon COMP=ndk CXX=armv7a-linux-androideabi26-clang++ EXE=shashchess_bin32; then
-            file shashchess_bin32
-            "$BIN/llvm-strip" shashchess_bin32
-            ls -la shashchess_bin32
-            cp shashchess_bin32 "$OUT32/libeng_shashchess.so"
-          else
-            echo "::warning::ShashChess for 32-bit phones could not be built; the arm32 allengines APK is skipped"
-          fi
-
-      - name: Extra engine Triumviratus (optional - only goes into the allengines APK)
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
-          OUT="$GITHUB_WORKSPACE/extra-engines-out"; mkdir -p "$OUT"
-          git clone --depth 1 https://github.com/Tors3/Triumviratus.git
-          cd Triumviratus/source
-          git log -1 --format='Triumviratus commit %h %cd %s'
-          URL=$(curl -sL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/Tors3/Triumviratus-Networks/releases/tags/consilium-plebis \
-                | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('.nnue')][0])")
-          echo "network: $URL"
-          curl -fL --retry 3 -o nn-consilium-plebis.nnue "$URL"
-          ls -la nn-consilium-plebis.nnue
-          [ "$(stat -c%s nn-consilium-plebis.nnue)" -gt 1000000 ]
-          make clean || true
-          make android-dotprod NDK="$NDK" -j4
-          file triumviratus_android
-          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" triumviratus_android
-          ls -la triumviratus_android
-          cp triumviratus_android "$OUT/libengdp_triumviratus.so"
-
-      - name: Extra engine PlentyChess (optional - only goes into the allengines APK)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -e
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          OUT="$GITHUB_WORKSPACE/extra-engines-out"; mkdir -p "$OUT"
-          git clone --depth 1 https://github.com/Yoshie2000/PlentyChess.git
-          cd PlentyChess
-          git log -1 --format='PlentyChess commit %h %cd %s'
-          NET="$(cat network.txt)"
-          curl -fsSL --retry 3 -o "$NET.bin" "https://github.com/Yoshie2000/PlentyNetworks/releases/download/$NET/$NET.bin"
-          ls -la "$NET.bin"
-          # The network converter runs on this computer. Build it as a plain program (no x86 vector extensions),
-          # in the layout the ARM build expects (-DARCH_ARM).
-          make -C tools clean
-          make -C tools arch=android CXX=g++ CXXFLAGS_EXTRA="-march=x86-64 -mtune=generic -U__AVX2__ -U__AVX512F__ -U__AVX512BW__"
-          ./tools/process_net false "$NET.bin" ./processed.bin
-          ls -la processed.bin
-          # the engine itself, built with the Android compiler (API 29: it needs aligned_alloc; the program is linked statically)
-          make -j4 _nopgo SKIP_PROCESS_NET=true arch=android EXE=plentychess_bin CXX="$BIN/aarch64-linux-android29-clang++" CC="$BIN/aarch64-linux-android29-clang"
-          file plentychess_bin
-          "$BIN/llvm-strip" plentychess_bin
-          ls -la plentychess_bin
-          cp plentychess_bin "$OUT/libeng_plentychess.so"
-
       - name: Add the engines you put in the engines folder (optional)
         shell: bash
         run: |
@@ -338,49 +255,6 @@ jobs:
           fi
           ls -la "$GITHUB_WORKSPACE/desk-pack/engines"
 
-      - name: Companion engines for Windows PCs (optional - ShashChess and Reckless; goes only into the allengines zip)
-        continue-on-error: true
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/desk-pack/agents"
-          # ShashChess (the engine files must be called agent_*.exe: the PC app loads every such file as a second engine)
-          (
-            set -e
-            cd "$GITHUB_WORKSPACE/ShashChess/src"
-            cp "$GITHUB_WORKSPACE"/Stockfish/src/*.nnue . 2>/dev/null || true
-            make net || true
-            # ShashChess's Makefile turns on its internet "livebook" (needs libcurl) for every non-Android build.
-            # A practice helper must not call out to the internet, so the livebook is switched off (only this build line changes).
-            python3 - <<'PY'
-          import re
-          s = open("Makefile").read()
-          n = s.replace("ifneq ($(OS),Android)\n\tCXXFLAGS += -DUSE_LIVEBOOK", "ifeq (1,0)\n\tCXXFLAGS += -DUSE_LIVEBOOK", 1)
-          assert n != s, "livebook block not found"
-          open("Makefile", "w").write(n)
-          PY
-            make clean || true
-            make -j4 build ARCH=x86-64-avx2 COMP=mingw EXE=agent_shashchess.exe
-            file agent_shashchess.exe
-            x86_64-w64-mingw32-strip agent_shashchess.exe
-            ls -la agent_shashchess.exe
-            cp agent_shashchess.exe "$GITHUB_WORKSPACE/desk-pack/agents/agent_shashchess.exe"
-          ) || echo "::warning::ShashChess for Windows could not be built"
-          # Reckless (AVX2 PCs)
-          (
-            set -e
-            cd "$GITHUB_WORKSPACE/Reckless"
-            rustup target add x86_64-pc-windows-gnu
-            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-            export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
-            RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --no-default-features --bin reckless --target x86_64-pc-windows-gnu
-            OUT=target/x86_64-pc-windows-gnu/release/reckless.exe
-            x86_64-w64-mingw32-strip "$OUT" || true
-            file "$OUT"
-            ls -la "$OUT"
-            cp "$OUT" "$GITHUB_WORKSPACE/desk-pack/agents/agent_reckless.exe"
-          ) || echo "::warning::Reckless for Windows could not be built"
-          ls -la "$GITHUB_WORKSPACE/desk-pack/agents"
-
       - name: Collect the PC app sources
         shell: bash
         run: |
@@ -411,7 +285,26 @@ jobs:
         shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+          # The on-phone vision runtime (llama.cpp, a pinned release) is optional: try it for the 64-bit APK; when its native build
+          # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
+          LOCAL=no
+          if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
+            rm -rf "$RUNNER_TEMP/llama.cpp/.git"              # a plain source copy: no git data that the build could keep touching
+            if ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
+              LOCAL=yes
+            else
+              echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
+              grep -n -E "CMake Error|error:|error |FAILED:|undefined reference|ld: |fatal" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
+              echo "---- first 70 lines before the first ninja error"; N=$(grep -n "still dirty" "$RUNNER_TEMP/native.log" | head -1 | cut -d: -f1); if [ -n "$N" ]; then sed -n "$((N>70?N-70:1)),${N}p" "$RUNNER_TEMP/native.log" | cut -c1-300; fi
+              echo "---- end of the native build output"; grep -n -B2 -A12 "FAILED:" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -80 || true
+            fi
+          else
+            echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
+          fi
+          if [ "$LOCAL" = no ]; then
+            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+          fi
+          echo "Local model runtime in the 64-bit APK: $LOCAL"
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64.apk"
           ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
@@ -425,66 +318,10 @@ jobs:
           unzip -l "$A32" | grep -q "lib/armeabi-v7a/libstockfish.so" || { echo "::error::Stockfish is missing from the 32-bit APK"; exit 1; }
           unzip -l "$A32" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit APK"; exit 1; }
           for A in "$A64" "$A32"; do
-            if unzip -l "$A" | grep -q "libeng_patricia.so"; then echo "Patricia is in $(basename "$A")"; else echo "::warning::Patricia is NOT in $(basename "$A")"; fi
+            if unzip -l "$A" | grep -q "libeng_patricia.so"; then echo "Patricia is in $(basename "$A")"; else echo "::error::Patricia is missing from $(basename "$A")"; exit 1; fi
           done
+          if unzip -l "$A64" | grep -q "libchessllama.so"; then echo "Local model runtime is in the 64-bit APK"; else echo "Local model runtime: not in this build"; fi
           if unzip -l "$A64" | grep -q "libengdp_reckless.so"; then echo "Engine Agent (Reckless) is in the 64-bit APK"; else echo "Engine Agent: no second engine in this build"; fi
-          # the 64-bit APK with every second engine that could be built
-          echo "---- extra engines built:"; ls -la "$GITHUB_WORKSPACE"/extra-engines-out 2>/dev/null || echo "none"
-          if ls "$GITHUB_WORKSPACE"/extra-engines-out/* > /dev/null 2>&1; then
-            mkdir -p app/src/main/jniLibs/arm64-v8a
-            cp "$GITHUB_WORKSPACE"/extra-engines-out/* app/src/main/jniLibs/arm64-v8a/
-            # the lighter one first: everything except Triumviratus (its network alone is ~250 MB)
-            rm -f app/src/main/jniLibs/arm64-v8a/*triumviratus*
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64-allengines-lite.apk"
-            # then the full one
-            cp "$GITHUB_WORKSPACE"/extra-engines-out/* app/src/main/jniLibs/arm64-v8a/
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64-allengines.apk"
-            ls -la "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk
-            for f in "$GITHUB_WORKSPACE"/ChessHelper-arm64-allengines*.apk; do echo "---- $f"; unzip -l "$f" | grep -E "lib/" || true; done
-          fi
-          # the 32-bit APK with the companion engines that exist for 32-bit phones
-          echo "---- 32-bit extra engines built:"; ls -la "$GITHUB_WORKSPACE"/extra-engines-out32 2>/dev/null || echo "none"
-          if ls "$GITHUB_WORKSPACE"/extra-engines-out32/* > /dev/null 2>&1; then
-            mkdir -p app/src/main/jniLibs/armeabi-v7a
-            cp "$GITHUB_WORKSPACE"/extra-engines-out32/* app/src/main/jniLibs/armeabi-v7a/
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk"
-            ls -la "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk"
-            unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -E "lib/" || true
-            unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32-allengines.apk" | grep -q "lib/arm64-v8a/" && { echo "::error::64-bit files are inside the 32-bit allengines APK"; exit 1; }
-          fi
-          # two more APKs for picky or unusual phones, each built from a hand-picked folder of engines (-PjniDir)
-          #   small     : Patricia only, 64-bit + 32-bit in one file (about 10 MB, installs on any ARM phone)
-          #   any-phone : Stockfish on 64-bit phones, Patricia on 32-bit phones, one file for both kinds of phone
-          JL="$PWD/app/src/main/jniLibs"
-          VAR="$GITHUB_WORKSPACE/jni-variants"
-          rm -rf "$VAR"; mkdir -p "$VAR"
-          if [ -f "$JL/arm64-v8a/libeng_patricia.so" ] && [ -f "$JL/armeabi-v7a/libeng_patricia.so" ]; then
-            mkdir -p "$VAR/small/arm64-v8a" "$VAR/small/armeabi-v7a" "$VAR/any/arm64-v8a" "$VAR/any/armeabi-v7a"
-            cp "$JL/arm64-v8a/libeng_patricia.so" "$VAR/small/arm64-v8a/"
-            cp "$JL/armeabi-v7a/libeng_patricia.so" "$VAR/small/armeabi-v7a/"
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a,armeabi-v7a -PjniDir="$VAR/small"
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-small.apk"
-            cp "$JL/arm64-v8a/libeng_patricia.so" "$VAR/any/arm64-v8a/"
-            cp "$JL/arm64-v8a/libstockfish.so" "$VAR/any/arm64-v8a/"
-            cp "$JL/armeabi-v7a/libeng_patricia.so" "$VAR/any/armeabi-v7a/"
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a,armeabi-v7a -PjniDir="$VAR/any"
-            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
-            ls -la "$GITHUB_WORKSPACE/ChessHelper-small.apk" "$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
-            S="$GITHUB_WORKSPACE/ChessHelper-small.apk"; AP="$GITHUB_WORKSPACE/ChessHelper-any-phone.apk"
-            echo "---- small"; unzip -l "$S" | grep -E "lib/" || true
-            echo "---- any-phone"; unzip -l "$AP" | grep -E "lib/" || true
-            unzip -l "$S" | grep -q "lib/arm64-v8a/libeng_patricia.so" || { echo "::error::Patricia (64-bit) is missing from the small APK"; exit 1; }
-            unzip -l "$S" | grep -q "lib/armeabi-v7a/libeng_patricia.so" || { echo "::error::Patricia (32-bit) is missing from the small APK"; exit 1; }
-            unzip -l "$S" | grep -q "libstockfish" && { echo "::error::Stockfish is inside the small APK"; exit 1; }
-            unzip -l "$AP" | grep -q "lib/arm64-v8a/libstockfish.so" || { echo "::error::Stockfish (64-bit) is missing from the any-phone APK"; exit 1; }
-            unzip -l "$AP" | grep -q "lib/armeabi-v7a/libeng_patricia.so" || { echo "::error::Patricia (32-bit) is missing from the any-phone APK"; exit 1; }
-            unzip -l "$AP" | grep -q "lib/armeabi-v7a/libstockfish" && { echo "::error::32-bit Stockfish is inside the any-phone APK"; exit 1; }
-          else
-            echo "::warning::Patricia was not built for both kinds of phone, so the small and any-phone APKs are skipped"
-          fi
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           for f in "$GITHUB_WORKSPACE"/ChessHelper-*.apk; do
@@ -504,34 +341,22 @@ jobs:
             Pick the file for your phone:
             - **ChessHelper-arm64.apk** - phones with a 64-bit processor (almost every phone made since 2017). Choose this one if unsure.
             - **ChessHelper-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
-            - **ChessHelper-any-phone.apk** - about 90 MB, ONE file for every ARM phone (64-bit and 32-bit; the phone picks the right part). 64-bit phones get Stockfish, 32-bit phones get Patricia. Use it when the arm64 file will not install, or when you do not know your phone.
-            - **ChessHelper-small.apk** - about 10 MB, also for every ARM phone, with Patricia only (a strong small engine, no Stockfish). Installs even on phones that refuse big files or have little space.
-            - **ChessHelper-arm64-allengines-lite.apk** - optional, 64-bit phones only, large (about 350 MB): SuperChess with the companion engines Reckless, PlentyChess and ShashChess (only the ones that could be built). Try this one first if you want more engines.
-            - **ChessHelper-arm64-allengines.apk** - optional, 64-bit phones only, HUGE (about 550 MB): the same plus Triumviratus. Some phones refuse to install such a big file ("package appears to be invalid"). If yours does, use the lite one.
-            - **ChessHelper-arm32-allengines.apk** - optional, 32-bit phones: SuperChess plus ShashChess (the other companion engines only exist for 64-bit phones). Only there when it could be built.
 
             For Windows PCs (64-bit):
             - **ChessHelper-Windows-portable.zip** - unzip it and run ChessHelper.exe (nothing to install, Java is inside).
             - **ChessHelper-Setup.exe** - the same app as a normal installer (only there when the installer could be built).
-            - **ChessHelper-Windows-allengines.zip** - optional, the portable app plus the companion engines that could be built for Windows (ShashChess, Reckless; they need an AVX2 processor, almost every PC since 2015). Same keys and typed board moves ("d5 to g6", press M) as the normal one; press Ctrl+K for the keybind window.
 
-            Aggressive mode: Patricia 5.1 (MIT license, by Adam Kulju), an attacking engine, thinks beside Stockfish and her move is played when Stockfish also rates it safe. She is built into every APK and Windows zip (when her build worked).
+            Engines in every package: the official, unmodified Stockfish 19 (Normal) and Patricia 5.1 (MIT license, by Adam Kulju; Aggressive). The 64-bit APK also carries the optional Reckless engine for the Engine Agent when it could be built.
 
-            Every app uses SuperChess: the official, unmodified Stockfish 19 plus companion engines. It is a practice helper, not a promise of a win. Using an engine against people is cheating.
+            It is a practice helper, not a promise of a win. Using an engine against people is cheating.
 
-
-            "App not installed as package appears to be invalid": the file is complete and signed, so the phone's installer refused it (very often because the file is big). Take ChessHelper-any-phone.apk, or ChessHelper-small.apk. Also: download it again (a cut-off download is invalid too), keep a few GB free, allow "Install unknown apps" for your browser/file manager, and uninstall an older Chess Helper first.
+            "App not installed as package appears to be invalid": the file is complete and signed, so the phone's installer refused it. Download it again (a cut-off download is invalid too), keep a few GB free, allow "Install unknown apps" for your browser/file manager, and uninstall an older Chess Helper first.
             If Android says the app cannot be installed because of the processor type, take the other file.
             If it says the app conflicts with an existing one, uninstall the old Chess Helper first.
-            From this build on, every build uses ONE signing key, so later builds install over this one and keep your settings. Builds from before this one used a different key: uninstall those once. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
+            Every build uses ONE signing key, so later builds install over this one and keep your settings. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
           files: |
             ChessHelper-arm64.apk
             ChessHelper-arm32.apk
-            ChessHelper-arm64-allengines-lite.apk
-            ChessHelper-arm64-allengines.apk
-            ChessHelper-arm32-allengines.apk
-            ChessHelper-any-phone.apk
-            ChessHelper-small.apk
 
   windows:
     needs: build
@@ -567,21 +392,6 @@ jobs:
           powershell -NoProfile -Command "Compress-Archive -Path out/ChessHelper -DestinationPath ChessHelper-Windows-portable.zip"
           ls -la ChessHelper-Windows-portable.zip
 
-      - name: Build the Windows allengines zip (optional)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -e
-          ls -la pack/agents || true
-          ls pack/agents/agent_*.exe > /dev/null 2>&1 || { echo "no companion engines were built for Windows: no allengines zip"; exit 0; }
-          cp pack/agents/agent_*.exe input/engines/
-          ls -la input/engines
-          jpackage --type app-image --name ChessHelper --input input --main-jar chesshelper.jar \
-            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest out-all --java-options "-Xmx1024m"
-          powershell -NoProfile -Command "Compress-Archive -Path out-all/ChessHelper -DestinationPath ChessHelper-Windows-allengines.zip"
-          ls -la ChessHelper-Windows-allengines.zip
-          rm -f input/engines/agent_*.exe      # the installer below stays the normal one
-
       - name: Build the Windows installer (optional)
         continue-on-error: true
         shell: bash
@@ -600,5 +410,4 @@ jobs:
           tag_name: apk-${{ github.run_number }}
           files: |
             ChessHelper-Windows-portable.zip
-            ChessHelper-Windows-allengines.zip
             ChessHelper-Setup.exe

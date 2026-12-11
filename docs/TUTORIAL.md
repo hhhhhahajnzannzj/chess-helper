@@ -13,7 +13,7 @@ This tutorial takes about 3 minutes. Tap Next. Tap any picture to zoom it.
 ## 1. Download and install
 
 1. Open the Releases page of the project and take the newest apk-number.  
-2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32. If it says "App not installed as package appears to be invalid", or you do not know your phone, take ChessHelper-any-phone.apk (works on every phone with Android 5 or newer; ChessHelper-small.apk is the small version).  
+2. Not sure which file? Choose ChessHelper-arm64.apk. Old 32-bit phones: arm32. If it says "App not installed as package appears to be invalid": download the file again (a cut-off download is invalid), uninstall the old Chess Helper first, and keep a few GB free.  
 3. Open the downloaded file and allow "install unknown apps" if Android asks.  
 4. New versions install over the old one, your settings stay.
 
@@ -186,4 +186,9 @@ Good to know:
 • The AI can make mistakes (it can swap a bishop and a knight). When the position is illegal or has too many pieces, the board opens in Edit board so you can fix it, then press Apply. In the app you can turn "Apply the AI's board at once" off to always check first.  
 • If the AI cannot tell which side is at the bottom it uses your "My pieces" setting and says so. If a king would be in check it changes the side to move for you.  
 • Long-press the button to read a screenshot from your gallery instead. A game that blocks screenshots cannot be read. With the board inside the app (phones that block floating windows) the button reads a screenshot.  
-• Use it for practice and games against the computer. Most chess sites do not allow engine help in games against people.
+• Use it for practice and games against the computer. Most chess sites do not allow engine help in games against people.  
+  
+**More ways to read the board:**  
+• API Model Hub (start screen, the button under the AI helper): add providers with their own keys: Google Gemini, OpenAI, Anthropic, OpenRouter, Cloudflare Workers AI, Ollama or any compatible service. Pick FREE (only free models), PAID (only paid models you set up) or BOTH (free first). ONE-KEY uses a single key; MULTI-KEY uses several keys and switches by itself when one hits a rate limit, a usage limit or an outage. A key that is wrong, or a provider without billing, is not retried; a busy model rests for a while and the next eligible one answers. The status line names the model that answered. Free limits are the provider's own: nothing here makes them unlimited. Keys are encrypted on the phone and are never shown or logged.  
+• Local model: "Use Local Model (Recommended for offline use, but requires a large download)" asks "Are you sure about downloading a local model?" (Model: Qwen3-VL 2B, with its real size read from the server) and then downloads it in the background with a notification. It continues after the app is closed or the network drops, can be paused, and only a complete, verified file counts as installed. For long downloads set the phone's battery usage for Chess Helper to "Unrestricted" (Phone settings > Apps > Chess Helper > Battery): Chess Helper cannot change that setting itself. The on-phone runtime is optional in a build (64-bit APK); when it is not inside, the setting says so and nothing is downloaded. Reading on the phone is slower than the cloud and may be less accurate. If a cloud provider is also set up and the local model fails, the cloud one answers and the status line says so.  
+• Windows: the PC app has the same API Model Hub (button "API Model Hub..."), "AI: read the screen" and "AI auto-read" (main screen: put the helper window beside the game). Keys are encrypted in your user folder (.chesshelper); Windows' own secure store is not used. For a model on the PC, add Ollama (for example qwen3-vl:2b) as a provider: the PC app has no built-in model download.
