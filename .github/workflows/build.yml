@@ -290,7 +290,8 @@ jobs:
               LOCAL=yes
             else
               echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
-              tail -25 "$RUNNER_TEMP/native.log" || true
+              grep -n -E "CMake Error|error:|error |FAILED:|undefined reference|ld: |fatal" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
+              echo "---- end of the native build output"; grep -n -B2 -A12 "FAILED:" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -80 || true
             fi
           else
             echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
