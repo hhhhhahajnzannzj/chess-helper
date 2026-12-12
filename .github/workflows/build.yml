@@ -285,12 +285,27 @@ jobs:
         shell: bash
         run: |
           chmod +x gradlew
+          # Maven Central sometimes answers "429 Too Many Requests" or times out: only then, try the same build again (up to 4 times).
+          gw() {
+            local log="$RUNNER_TEMP/gw.$$.log" n=0
+            while :; do
+              n=$((n+1))
+              if ./gradlew "$@" > "$log" 2>&1; then cat "$log"; return 0; fi
+              cat "$log"
+              if [ "$n" -lt 4 ] && grep -q -E "Could not (resolve|GET|get resource)|status code 429|Too Many Requests|timed out|Connection reset" "$log"; then
+                echo "::warning title=Download::Gradle could not download a dependency (attempt $n of 4). Trying again in 60 seconds."
+                sleep 60
+                continue
+              fi
+              return 1
+            done
+          }
           # The on-phone vision runtime (llama.cpp, a pinned release) is optional: try it for the 64-bit APK; when its native build
           # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
           LOCAL=no
           if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
             rm -rf "$RUNNER_TEMP/llama.cpp/.git"              # a plain source copy: no git data that the build could keep touching
-            if ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
+            if gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
               LOCAL=yes
             else
               echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
@@ -304,11 +319,11 @@ jobs:
             echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
           fi
           if [ "$LOCAL" = no ]; then
-            ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
+            gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
           fi
           echo "Local model runtime in the 64-bit APK: $LOCAL"
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64.apk"
-          ./gradlew assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
+          gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
           cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
           ls -la "$GITHUB_WORKSPACE"/ChessHelper-*.apk
           echo "---- 64-bit APK"; unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm64.apk" | grep -E "lib/" || true
