@@ -65,9 +65,20 @@ The "Board:" box takes a move as text instead of a click: `d5 g6`, `d5 to g6`, `
 either side (type the opponent's move too) and refuses illegal moves. While you type in the box, letters, Enter and Backspace are normal typing keys.
 
 
+## Website script (Tampermonkey / Violentmonkey, no AI)
+
+`userscript/chess-helper.user.js` works on **chess.com** and **lichess.org**. It reads the pieces straight from the page, so it needs no screenshot and no AI. Stockfish 18 runs in your browser (about 7 MB, downloaded once). The blue boxes and the arrow are drawn on the site's own board, and the "Chess Helper" panel opens by itself.
+
+- Install: open the raw link, press Install: https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
+- On an Android phone use a browser that supports userscript managers, for example Firefox for Android with Tampermonkey or Violentmonkey.
+- The panel has Helper ON/OFF, "my side / both sides", Think time and an elo box (0 = full strength).
+- It shows the move on your turn and waits while the opponent moves.
+- If the browser blocks the engine, it asks the free Lichess cloud eval instead (only positions Lichess already knows).
+- Fair play: use it for analysis, puzzles, practice and games against the computer. The sites forbid engine help in games against people.
+
 ## API Model Hub, local model and Windows AI
 
-• Auto-read (Android): "AI auto-read" (named "Auto Read (Local Model)" when the local model is ON, and then the cloud AI helper is disabled) starts OFF, also after you allow screen sharing; tap it to turn it ON, tap again to pause (the permission stays). It follows the game: a move whose changed squares match exactly one legal move is played at once without an AI call and checked by the AI afterwards; the AI never silently replaces a running game (same board = nothing, new moves are added, only the start position is a new game). The local model runs in its own process (`:vision`), so a crash there cannot close the app.
+• Auto-read (Android): "AI auto-read" (named "Auto Read (Local Model)" when the local model is ON, and then the cloud AI helper is disabled) starts OFF, also after you allow screen sharing; tap it to turn it ON (My pieces White: it reads once at turn-on; My pieces Black: a box "Turn on this if your opponent move the piece!" with Enable / Disable), tap again to pause (the permission stays). It follows the game: a move whose changed squares match exactly one legal move is played at once without an AI call and checked by the AI now and then (the first such move, then every 5th, to keep screenshots few); the AI never silently replaces a running game (same board = nothing, new moves are added, only the start position is a new game). The local model runs in its own process (`:vision`), so a crash there cannot close the app.
 • Human-Like (Android and Windows): plays like a human of the elo typed in "Type your elo", with the whole-game accuracy kept between 75% and 80% (about 77%); needs the elo first.
 
 • API Model Hub (start screen, the button under the AI helper): add providers with their own keys: Google Gemini, OpenAI, Anthropic, OpenRouter, Cloudflare Workers AI, Ollama or any compatible service. Pick FREE (only free models), PAID (only paid models you set up) or BOTH (free first). ONE-KEY uses a single key; MULTI-KEY uses several keys and switches by itself when one hits a rate limit, a usage limit or an outage. A key that is wrong, or a provider without billing, is not retried; a busy model rests for a while and the next eligible one answers. The status line names the model that answered. Free limits are the provider's own: nothing here makes them unlimited. Keys are encrypted on the phone and are never shown or logged.
