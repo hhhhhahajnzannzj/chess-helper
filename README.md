@@ -67,13 +67,17 @@ either side (type the opponent's move too) and refuses illegal moves. While you 
 
 ## Website script (Tampermonkey / Violentmonkey, no AI)
 
-`userscript/chess-helper.user.js` works on **chess.com** and **lichess.org**. It reads the pieces straight from the page, so it needs no screenshot and no AI. Stockfish 18 runs in your browser (about 7 MB, downloaded once). The blue boxes and the arrow are drawn on the site's own board, and the "Chess Helper" panel opens by itself.
+`userscript/chess-helper.user.js` (version 2) shows the best move on **any chess website** whose board is made of HTML or SVG pieces (chess.com and lichess.org have their own exact readers; other sites are read by looking at the pieces on the page). No screenshot and no AI: it reads the board and who has to move from the page itself, so there is no manual board. The helper window opens by itself when a board is on the page, and does nothing on pages without a board.
 
-- Install: open the raw link, press Install: https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
-- On an Android phone use a browser that supports userscript managers, for example Firefox for Android with Tampermonkey or Violentmonkey.
-- The panel has Helper ON/OFF, "my side / both sides", Think time and an elo box (0 = full strength).
-- It shows the move on your turn and waits while the opponent moves.
-- If the browser blocks the engine, it asks the free Lichess cloud eval instead (only positions Lichess already knows).
+- Engines (in your browser, nothing is sent anywhere): **Stockfish 19** (normal) and **Patricia 5.1** (Aggressive). They are downloaded once (about 2 MB and 6 MB) and kept in the browser.
+- On YOUR turn the blue boxes and the arrow are drawn on the site's own board. After you play, it waits for your opponent; when the opponent has moved it thinks again.
+- The window looks like the app's floating window: Engine NORMAL / AGGRESSIVE, Fast Checkmate 100%, Avoid draws, Human-Like, Hide debug, Type your elo, Think time, My piece (Auto / White / Black), Both sides, How to use, and the gear (tap: hide or show the buttons, long-press: choose them). There is no Eco mode.
+- **Human-Like** ON: plays like a person and keeps the accuracy of the whole game between 70 and 85 %. With an elo typed it plays like a person of that elo; with the elo box empty the elo is ignored. OFF: the real engine move. ("Type your elo" alone, with Human-Like OFF, plays a weaker engine at that elo.)
+- Aggressive: Patricia's attacking move when Stockfish rates it safe, otherwise a check that keeps the position healthy, and a forced mate always wins.
+- If the page forbids Web Workers, Patricia runs inside the page (the page can freeze for about a second); if no engine can start, it asks the free Lichess cloud eval (known positions only). The window (Hide debug OFF) says exactly why an engine could not start.
+- Install (needs a userscript manager; on an Android phone use a browser that supports them, for example Firefox for Android with Tampermonkey or Violentmonkey): open the raw link and press Install: https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js (until the pull request is merged use `human-like` in place of `main`).
+- Not in the website script yet: Gambit / Trap, Alien Gambit, Brilliant ideas / rain, Counter, Tryna once lose, Review game (they need the app's opening books and move generator).
+- Limits: boards drawn on a canvas (a picture) cannot be read; it was tested on mock pages, not on the live sites.
 - Fair play: use it for analysis, puzzles, practice and games against the computer. The sites forbid engine help in games against people.
 
 ## API Model Hub, local model and Windows AI
