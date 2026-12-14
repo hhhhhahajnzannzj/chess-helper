@@ -348,6 +348,9 @@ jobs:
           done
           true
 
+      - name: Add the website userscript as a text file (copy and paste it into Tampermonkey / Violentmonkey)
+        run: cp userscript/chess-helper.user.js ChessHelper-userscript.txt
+
       - name: Publish the APKs to Releases (easy download on your phone)
         if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
         uses: softprops/action-gh-release@v2
@@ -355,6 +358,14 @@ jobs:
           tag_name: apk-${{ github.run_number }}
           name: Chess Helper APK ${{ github.run_number }}
           body: |
+            **Website script (Tampermonkey / Violentmonkey, no AI):** works on any chess website and shows the boxes and the arrow on the page's own board.
+            - Link (open it and press Install): https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
+            - Or download **ChessHelper-userscript.txt** from this page, copy all of it and paste it into a new script.
+            - Edge on Android cannot run userscripts as far as we know: use Firefox for Android with Tampermonkey or Violentmonkey.
+            - Human-Like also works with the Aggressive engine, and there is an opt-in **Auto move** button (OFF at the start, asks first; use it only against the computer, for practice or analysis).
+
+            Android app: this build also fixes the "Chess Helper isn't responding" crash while the AI reads the screen.
+
             Pick the file for your phone:
             - **ChessHelper-arm64.apk** - phones with a 64-bit processor (almost every phone made since 2017). Choose this one if unsure.
             - **ChessHelper-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
@@ -374,6 +385,7 @@ jobs:
           files: |
             ChessHelper-arm64.apk
             ChessHelper-arm32.apk
+            ChessHelper-userscript.txt
 
   windows:
     needs: build
