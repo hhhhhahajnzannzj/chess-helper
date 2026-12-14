@@ -1,0 +1,392 @@
+
+    // ====================================================================== the engines (Stockfish 19 and Patricia 5.1 in WebAssembly)
+    const unsafeWin = () => (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    const errText = (e) => String((e && (e.message || e.reason || e.type)) || e || 'unknown error').slice(0, 160);
+
+    function gmGet(url, type, onProgress) {
+        return new Promise((resolve, reject) => {
+            const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+                : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null);
+            if (gm) {
+                try {
+                    gm({
+                        method: 'GET', url, responseType: type === 'text' ? 'text' : 'arraybuffer', timeout: 120000,
+                        onprogress: (p) => { if (onProgress && p && p.lengthComputable) onProgress(p.loaded / p.total); },
+                        onload: (r) => (r.status >= 200 && r.status < 300 && r.response ? resolve(r.response) : reject(new Error('HTTP ' + r.status + ' from ' + new URL(url).host))),
+                        onerror: () => reject(new Error('network error (' + new URL(url).host + ')')),
+                        ontimeout: () => reject(new Error('timeout (' + new URL(url).host + ')'))
+                    });
+                    return;
+                } catch (e) { /* fall through to fetch */ }
+            }
+            fetch(url).then((r) => (r.ok ? (type === 'text' ? r.text() : r.arrayBuffer()) : Promise.reject(new Error('HTTP ' + r.status)))).then(resolve, reject);
+        });
+    }
+
+    // the downloaded engine files are kept in the browser (IndexedDB of this site) so they are fetched only once per site
+    const idbCache = {
+        open() {
+            return new Promise((resolve, reject) => {
+                try {
+                    const rq = indexedDB.open('chess-helper-cache', 1);
+                    rq.onupgradeneeded = () => rq.result.createObjectStore('f');
+                    rq.onsuccess = () => resolve(rq.result);
+                    rq.onerror = () => reject(rq.error);
+                } catch (e) { reject(e); }
+            });
+        },
+        async get(key) {
+            try {
+                const db = await this.open();
+                return await new Promise((resolve) => {
+                    const rq = db.transaction('f').objectStore('f').get(key);
+                    rq.onsuccess = () => resolve(rq.result || null);
+                    rq.onerror = () => resolve(null);
+                });
+            } catch (e) { return null; }
+        },
+        async put(key, val) {
+            try {
+                const db = await this.open();
+                await new Promise((resolve) => {
+                    const tx = db.transaction('f', 'readwrite');
+                    tx.objectStore('f').put(val, key);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                });
+            } catch (e) { /* the cache is optional */ }
+        }
+    };
+
+    /** Downloads one file from the first host that answers (with a cache). */
+    async function fetchFile(key, urls, type, onProgress) {
+        const hit = await idbCache.get(key);
+        if (hit && (type === 'text' ? typeof hit === 'string' && hit.length > 1000 : hit.byteLength > 100000)) return hit;
+        const errors = [];
+        for (const u of urls) {
+            try {
+                const data = await gmGet(u, type, onProgress);
+                if (type !== 'text' && !(data && data.byteLength > 100000)) throw new Error('empty answer from ' + new URL(u).host);
+                idbCache.put(key, data);
+                return data;
+            } catch (e) {
+                errors.push(errText(e));
+            }
+        }
+        throw new Error('download failed: ' + errors.join('; '));
+    }
+
+    /** A UCI engine behind a "transport" {post(line), terminate(), onLine}. Analyses run one after the other. */
+    class UciEngine {
+        constructor(label, transport) {
+            this.label = label;
+            this.t = transport;
+            this.waiters = [];
+            this.cur = null;
+            this.chain = Promise.resolve();
+            this.opts = {};
+            this.t.onLine = (l) => this._line(String(l));
+        }
+
+        _line(l) {
+            if (this.cur) this.cur(l);
+            for (const w of this.waiters.slice()) {
+                if (w.pred(l)) {
+                    this.waiters.splice(this.waiters.indexOf(w), 1);
+                    clearTimeout(w.timer);
+                    w.resolve(l);
+                }
+            }
+        }
+
+        waitFor(pred, ms, what) {
+            return new Promise((resolve, reject) => {
+                const w = {pred, resolve};
+                w.timer = setTimeout(() => {
+                    this.waiters.splice(this.waiters.indexOf(w), 1);
+                    reject(new Error('no answer to "' + what + '" within ' + Math.round(ms / 1000) + ' s'));
+                }, ms);
+                this.waiters.push(w);
+            });
+        }
+
+        async init() {
+            const ok = this.waitFor((l) => l === 'uciok', 20000, 'uci');
+            this.t.post('uci');
+            await ok;
+            await this.setOption('Hash', 32);
+            const ready = this.waitFor((l) => l === 'readyok', 20000, 'isready');
+            this.t.post('isready');
+            await ready;
+        }
+
+        async setOption(name, value) {
+            if (this.opts[name] === value) return;
+            this.opts[name] = value;
+            this.t.post('setoption name ' + name + ' value ' + value);
+        }
+
+        get crashed() {
+            return !!this.t.crashed;
+        }
+
+        abort() {
+            if (this.cur) this.t.post('stop');
+        }
+
+        /** @param req {fen, movetime, multipv, mate} -> {best, lines:[{multipv, cp, mate, pv, depth}], label} */
+        analyze(req) {
+            const run = () => this._analyze(req);
+            this.chain = this.chain.then(run, run);
+            return this.chain;
+        }
+
+        async _analyze(req) {
+            const lines = new Map();
+            let depthSeen = 0;
+            const done = new Promise((resolve) => {
+                this.cur = (l) => {
+                    if (l.indexOf('info ') === 0) {
+                        const info = parseInfo(l);
+                        if (!info || !info.pv.length) return;
+                        const bound = / (lowerbound|upperbound)( |$)/.test(l);
+                        const m = /\bdepth (\d+)/.exec(l);
+                        info.depth = m ? Number(m[1]) : 0;
+                        info.move = info.pv[0];
+                        const old = lines.get(info.multipv);
+                        if (bound && old) return;
+                        lines.set(info.multipv, info);
+                        depthSeen = Math.max(depthSeen, info.depth);
+                    } else if (l.indexOf('bestmove') === 0) {
+                        resolve(l.split(/\s+/)[1]);
+                    }
+                };
+            });
+            try {
+                await this.setOption('MultiPV', Math.max(1, req.multipv || 1));
+                this.t.post('position fen ' + req.fen);
+                this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
+                const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
+                const list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                return {best: best && best !== '(none)' ? best : (list[0] ? list[0].move : null), lines: list, label: this.label, depth: depthSeen};
+            } catch (e) {
+                this.t.post('stop');
+                throw e;
+            } finally {
+                this.cur = null;
+            }
+        }
+
+        terminate() {
+            try { this.t.terminate(); } catch (e) { /* closed */ }
+        }
+    }
+
+    /** A Web Worker as a transport. Plain text messages are engine lines; objects are control messages of our own workers. */
+    function workerTransport(worker, wrapCommand) {
+        const t = {
+            onLine() {},
+            post(cmd) { worker.postMessage(wrapCommand ? wrapCommand(cmd) : cmd); },
+            terminate() { try { worker.terminate(); } catch (e) { /* closed */ } }
+        };
+        worker.addEventListener('message', (e) => {
+            if (typeof e.data === 'string') t.onLine(e.data);
+            else if (e.data && e.data.t === 'error') {                           // the engine crashed (a WebAssembly trap): finish the waiting search at once
+                t.crashed = true;
+                t.onLine('info string error ' + e.data.m);
+                t.onLine('bestmove (none)');
+            }
+        });
+        worker.addEventListener('error', () => {
+            t.crashed = true;
+            t.onLine('bestmove (none)');
+        });
+        return t;
+    }
+
+    /** Waits until a Worker either says something or fails (a page's security policy shows up as an "error" event). */
+    function workerAlive(worker, ms) {
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => resolve(), ms);
+            worker.addEventListener('error', (e) => { clearTimeout(timer); reject(new Error('the page blocked the worker (' + errText(e) + ')')); }, {once: true});
+        });
+    }
+
+    async function makeWorker(url, how) {
+        if (how === 'page') {
+            const W = unsafeWin().Worker;
+            if (!W) throw new Error('no Worker in the page');
+            return new W(url);
+        }
+        return new Worker(url);
+    }
+
+    /** Stockfish 19 (lite, single thread) from jsDelivr/unpkg inside a Web Worker. */
+    async function startStockfish(note) {
+        const errors = [];
+        note('Downloading Stockfish 19 (2 MB)...');
+        let js, wasm;
+        const dl = [];
+        for (const [jsUrl, wasmUrl] of SF_FILES) {
+            try {
+                js = await fetchFile('sf19.js', [jsUrl], 'text');
+                wasm = await fetchFile('sf19.wasm', [wasmUrl], 'bin', (p) => note('Downloading Stockfish 19... ' + Math.round(p * 100) + ' %'));
+                break;
+            } catch (e) { dl.push(errText(e)); }
+        }
+        if (!js || !wasm) throw new Error(dl.join(' | '));
+        const wasmUrl = URL.createObjectURL(new Blob([wasm], {type: 'application/wasm'}));
+        const jsUrl = URL.createObjectURL(new Blob([js], {type: 'text/javascript'})) + '#' + encodeURIComponent(wasmUrl);
+        for (const how of ['script', 'page']) {
+            let w = null;
+            try {
+                note('Starting Stockfish 19 (' + how + ' worker)...');
+                w = await makeWorker(jsUrl, how);
+                const eng = new UciEngine(SF_NAME, workerTransport(w));
+                await Promise.race([workerAlive(w, 25000).then(() => new Promise(() => {})), eng.init()]);
+                eng.mode = how + ' worker';
+                return eng;
+            } catch (e) {
+                errors.push(how + ' worker: ' + errText(e));
+                try { if (w) w.terminate(); } catch (e2) { /* closed */ }
+            }
+        }
+        throw new Error(errors.join(' | '));
+    }
+
+    function patriciaWorkerSource() {
+        return makePatricia.toString() + '\n' +
+            'var P = null;\n' +
+            'self.onmessage = function (e) {\n' +
+            '  var d = e.data;\n' +
+            '  if (d.t === "init") {\n' +
+            '    makePatricia(d.bytes, function (l) { self.postMessage(l); }).then(function (p) { P = p; self.postMessage({t: "ready"}); })\n' +
+            '      .catch(function (err) { self.postMessage({t: "error", m: String((err && err.message) || err)}); });\n' +
+            '  } else if (d.t === "send") {\n' +
+            '    try { P.send(d.lines); } catch (err) { self.postMessage({t: "error", m: String((err && err.message) || err)}); }\n' +
+            '  }\n' +
+            '};\n';
+    }
+
+    /** Patricia 5.1 from this project's repository: first in a Web Worker, and when the page forbids that, straight in the page. */
+    async function startPatricia(note) {
+        note('Downloading Patricia 5.1 (6 MB, once)...');
+        const bytes = await fetchFile('patricia-5.1.wasm', PAT_FILES, 'bin', (p) => note('Downloading Patricia 5.1... ' + Math.round(p * 100) + ' %'));
+        const errors = [];
+        const src = patriciaWorkerSource();
+        for (const how of ['script', 'page']) {
+            let w = null;
+            try {
+                note('Starting Patricia 5.1 (' + how + ' worker)...');
+                const url = URL.createObjectURL(new Blob([src], {type: 'text/javascript'}));
+                w = await makeWorker(url, how);
+                const ready = new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => reject(new Error('no answer within 20 s')), 20000);
+                    w.addEventListener('message', (e) => {
+                        if (e.data && e.data.t === 'ready') { clearTimeout(timer); resolve(); }
+                        else if (e.data && e.data.t === 'error') { clearTimeout(timer); reject(new Error(e.data.m)); }
+                    });
+                    w.addEventListener('error', (e) => { clearTimeout(timer); reject(new Error('the page blocked the worker (' + errText(e) + ')')); });
+                });
+                const copy = bytes.slice(0);
+                w.postMessage({t: 'init', bytes: copy}, [copy]);
+                await ready;
+                const eng = new UciEngine(PAT_NAME, workerTransport(w, (cmd) => ({t: 'send', lines: [cmd]})));
+                await eng.init();
+                eng.mode = how + ' worker';
+                return eng;
+            } catch (e) {
+                errors.push(how + ' worker: ' + errText(e));
+                try { if (w) w.terminate(); } catch (e2) { /* closed */ }
+            }
+        }
+        try {                                                                  // no worker allowed: run it in the page (the page is busy while it thinks)
+            note('Starting Patricia 5.1 (in the page)...');
+            let host = null;
+            const tr = {
+                onLine() {},
+                post(cmd) {
+                    setTimeout(() => {
+                        try {
+                            host.send([cmd]);
+                        } catch (e) {                                          // a WebAssembly trap: the engine is gone, a new one starts next time
+                            tr.crashed = true;
+                            tr.onLine('info string error ' + errText(e));
+                            tr.onLine('bestmove (none)');
+                        }
+                    }, 0);
+                },
+                terminate() {}
+            };
+            host = await makePatricia(bytes, (l) => tr.onLine(l));
+            const eng = new UciEngine(PAT_NAME, tr);
+            await eng.init();
+            eng.mode = 'in the page (it can freeze the page for a second)';
+            eng.mainThread = true;
+            return eng;
+        } catch (e) {
+            errors.push('in the page: ' + errText(e));
+        }
+        throw new Error(errors.join(' | '));
+    }
+
+    /** Lichess cloud evaluation: the last resort. It only knows positions that were analysed before. */
+    class CloudEngine {
+        constructor() {
+            this.label = 'Lichess cloud';
+            this.mode = 'cloud';
+        }
+
+        async analyze(req) {
+            const url = CLOUD_EVAL + '?fen=' + encodeURIComponent(req.fen) + '&multiPv=' + Math.max(1, Math.min(5, req.multipv || 1));
+            const txt = await gmGet(url, 'text');
+            const j = JSON.parse(typeof txt === 'string' ? txt : new TextDecoder().decode(txt));
+            if (!j || !j.pvs || !j.pvs.length) throw new Error('Lichess has no stored evaluation for this position');
+            const lines = j.pvs.map((p, i) => {
+                const mv = String(p.moves || '').split(' ');
+                return {multipv: i + 1, cp: p.mate !== undefined ? null : p.cp, mate: p.mate !== undefined ? p.mate : null, pv: mv, move: mv[0], depth: j.depth || 0};
+            });
+            return {best: lines[0].move, lines, label: this.label, depth: j.depth || 0};
+        }
+
+        abort() {}
+    }
+
+    /** Starts every engine at most once; remembers why one failed (the panel shows it). */
+    const Engines = {
+        sf: {state: 'idle', engine: null, error: '', note: '', promise: null},
+        pat: {state: 'idle', engine: null, error: '', note: '', promise: null},
+        cloud: new CloudEngine(),
+        onChange() {},
+        get(kind) {
+            const slot = this[kind];
+            if (slot.promise) return slot.promise;
+            slot.state = 'loading';
+            const note = (n) => { slot.note = n; this.onChange(); };
+            slot.promise = (kind === 'sf' ? startStockfish(note) : startPatricia(note)).then((eng) => {
+                slot.state = 'ready';
+                slot.engine = eng;
+                slot.note = 'ready (' + eng.mode + ')';
+                this.onChange();
+                return eng;
+            }, (e) => {
+                slot.state = 'failed';
+                slot.error = errText(e);
+                slot.note = 'could not start: ' + slot.error;
+                this.onChange();
+                throw e;
+            });
+            slot.promise.catch(() => {});
+            return slot.promise;
+        },
+        retry(kind) {
+            const slot = this[kind];
+            if (slot.engine) slot.engine.terminate();
+            slot.state = 'idle';
+            slot.engine = null;
+            slot.promise = null;
+            slot.error = '';
+        }
+    };
+

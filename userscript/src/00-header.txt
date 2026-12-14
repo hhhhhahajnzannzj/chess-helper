@@ -1,0 +1,38 @@
+// ==UserScript==
+// @name         Chess Helper - best move on any chess website (no AI)
+// @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
+// @version      2.1.0
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Human-Like mode, elo, fast checkmate, optional Auto move. The helper window opens by itself.
+// @author       Chess Helper
+// @license      GPL-3.0-or-later
+// @match        *://*/*
+// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      cdn.jsdelivr.net
+// @connect      unpkg.com
+// @connect      raw.githubusercontent.com
+// @connect      github.com
+// @connect      lichess.org
+// @downloadURL  https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
+// ==/UserScript==
+
+/*
+ * Chess Helper for websites.
+ *
+ *  - It reads the pieces from the page itself (the web page's own board), so nothing is screenshotted and no AI is used. It works
+ *    on chess.com and lichess.org and on other chess websites whose board is made of HTML/SVG pieces (not a canvas picture).
+ *  - Stockfish 19 (lite, WebAssembly, one thread, the build Chess.com sponsors) and Patricia 5.1 (built for the browser from
+ *    this project's repository) run IN YOUR BROWSER. They are downloaded once and kept in the browser.
+ *  - On YOUR turn the blue boxes and the arrow show the move. After you play it, the helper waits for your opponent.
+ *  - It never moves a piece for you and sends nothing about you anywhere. On a page without a chess board it does nothing.
+ *
+ * Fair play: use it for analysis, puzzles, practice and games against the computer. The big chess sites forbid engine help in
+ * games against other people.  Stockfish.js is GPL-3.0 (c) the Stockfish developers and Chess.com, LLC; Patricia is MIT (c) Adam Kulju.
+ */
+(function () {
+    'use strict';
+
