@@ -127,9 +127,10 @@
      * @param cands  [{move, cp, mate}] best first (the engine's MultiPV lines)
      * @param elo    the typed elo (0 = none typed: the default profile is used)
      * @param meter  accuracy of this game so far (read only here)
+     * @param boost  optional function(move) -> factor that makes a move more likely (Aggressive uses it)
      * @returns {index, accuracy}
      */
-    function humanPick(board, cands, elo, meter, rnd) {
+    function humanPick(board, cands, elo, meter, rnd, boost) {
         const n = cands.length;
         if (n <= 1) return {index: 0, accuracy: 100};
         const e = elo <= 0 ? ACC.DEFAULT_ELO : clampElo(elo);
@@ -137,7 +138,10 @@
         if (sc[0] >= MATE_SCORE - 1) return {index: 0, accuracy: 100};
         const best = winPct(sc[0]);
         const loss = [], acc = [], seen = [], prior = [], ok = [];
-        const cap = lossCap(e), bl = blurOf(e);
+        let cap = lossCap(e);
+        const bl = blurOf(e);
+        const over = meter.n >= 3 ? meter.mean() - ACC.TARGET : 0;
+        if (over > 6) cap = Math.min(85, cap * (1 + over / 20));          // far above the band (a won game): even a strong player has to let some of it go
         let okCount = 0;
         for (let i = 0; i < n; i++) {
             loss[i] = Math.max(0, best - winPct(sc[i]));
@@ -145,7 +149,7 @@
             ok[i] = i === 0 || (loss[i] <= cap && sc[i] > -MATE_SCORE + 200);
             if (ok[i]) okCount++;
             seen[i] = Math.max(0, loss[i] + (i === 0 ? 0 : Rng.gauss(rnd) * bl));
-            prior[i] = naturalness(board, cands[i].move);
+            prior[i] = naturalness(board, cands[i].move) * (boost ? boost(cands[i].move) : 1);
         }
         if (okCount < 2) return {index: 0, accuracy: acc[0]};
         const gain = Math.min(8.0, 0.15 * meter.n);

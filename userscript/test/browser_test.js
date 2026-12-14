@@ -34,7 +34,52 @@ window.setPos = function (fen, last, flipped) {
 };
 </script></body></html>`;
 
-// a page with a different board, for "any chess website"
+// a chess.com-like page whose board REACTS to the mouse / touch (for Auto move). mode: click | drag | touch | deaf; promo: show a chooser on the last rank
+function playableHtml(mode, promo) {
+    return CHESSCOM_HTML.replace('</body>', `<script>
+(function () {
+  const MODE = ${JSON.stringify(mode)}, PROMO = ${JSON.stringify(!!promo)};
+  const orig = window.setPos;
+  window.setPos = function (fen, last, flipped) { window.cur = {fen: fen, flipped: !!flipped}; orig(fen, last, flipped); };
+  const el = document.getElementById('board');
+  const grid = (fen) => fen.split(' ')[0].split('/').map((row) => { const r = []; for (const ch of row) { if (/\\d/.test(ch)) for (let i = 0; i < +ch; i++) r.push('.'); else r.push(ch); } return r; });
+  const toFen = (g, turn) => g.map((r) => { let s = '', n = 0; for (const c of r) { if (c === '.') n++; else { if (n) { s += n; n = 0; } s += c; } } return n ? s + n : s; }).join('/') + ' ' + turn + ' - - 0 1';
+  const xy = (e) => (e.changedTouches && e.changedTouches[0]) || e;
+  const sqAt = (e) => { const p = xy(e), r = el.getBoundingClientRect(); const c = Math.floor((p.clientX - r.left) / 60), row = Math.floor((p.clientY - r.top) / 60); const fl = window.cur.flipped; return {f: fl ? 7 - c : c, rk: fl ? row + 1 : 8 - row}; };
+  const turnOf = () => window.cur.fen.split(' ')[1];
+  const mine = (ch) => ch !== '.' && (turnOf() === 'w') === (ch === ch.toUpperCase());
+  const at = (s) => grid(window.cur.fen)[8 - s.rk][s.f];
+  function doMove(from, to, promoLetter) {
+    const g = grid(window.cur.fen); let p = g[8 - from.rk][from.f]; g[8 - from.rk][from.f] = '.';
+    if (promoLetter) p = turnOf() === 'w' ? promoLetter.toUpperCase() : promoLetter.toLowerCase();
+    g[8 - to.rk][to.f] = p; window.__moves = (window.__moves || 0) + 1; window.__last = [String.fromCharCode(97 + from.f) + from.rk, String.fromCharCode(97 + to.f) + to.rk];
+    window.setPos(toFen(g, turnOf() === 'w' ? 'b' : 'w'), [String(from.f + 1) + from.rk, String(to.f + 1) + to.rk], window.cur.flipped);
+  }
+  function chooser(from, to) {
+    const w = document.createElement('div'); w.className = 'promotion-window'; w.style.cssText = 'position:absolute;left:580px;top:60px;width:70px;background:#fff;padding:4px';
+    for (const l of ['q', 'r', 'b', 'n']) { const d = document.createElement('div'); d.className = 'promotion-piece ' + (turnOf() === 'w' ? 'w' : 'b') + l; d.style.cssText = 'width:56px;height:56px;margin:2px;background:#468'; d.addEventListener('click', () => { w.remove(); window.__promo = l; doMove(from, to, l); }); w.appendChild(d); }
+    document.body.appendChild(w);
+  }
+  function tryMove(from, to) {
+    const p = at(from); if (!mine(p) || (from.f === to.f && from.rk === to.rk)) return;
+    if (PROMO && p.toLowerCase() === 'p' && (to.rk === 8 || to.rk === 1)) { chooser(from, to); return; }
+    doMove(from, to, null);
+  }
+  if (MODE === 'click' || MODE === 'touch') {
+    let sel = null;
+    const handler = (e) => { const s = sqAt(e); if (!sel) { if (mine(at(s))) sel = s; } else { const f = sel; sel = null; tryMove(f, s); } };
+    el.addEventListener(MODE === 'click' ? 'click' : 'touchend', handler);
+  }
+  if (MODE === 'drag') {
+    let d = null;
+    el.addEventListener('mousedown', (e) => { d = sqAt(e); });
+    document.addEventListener('mouseup', (e) => { if (!d) return; const f = d; d = null; const t = sqAt(e); if (f.f !== t.f || f.rk !== t.rk) tryMove(f, t); });
+  }
+})();
+</script></body>`);
+}
+
+// a page with a different board, for "any chess website\"
 function genericHtml(style) {
     return `<!doctype html><html><head><title>My chess club</title></head><body style="margin:0;font-family:sans-serif;background:#eee">
 <h1 style="margin:8px 20px">Play chess online</h1><p style="margin:0 20px">Some text, a menu, a logo <img src="/img/king-size-bed.jpg" width="40" height="40"> and an advert.</p>
@@ -79,7 +124,7 @@ window.setPos = function (fen, flipped, lastSqs) {
 }
 
 async function newPage(browser, host, html, opts = {}) {
-    const ctx = await browser.newContext({viewport: {width: 1000, height: 700}});
+    const ctx = await browser.newContext({viewport: {width: 1000, height: 700}, hasTouch: !!opts.hasTouch});
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
@@ -259,6 +304,112 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, style + ': no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
+        // =============== Auto move
+        if (want('automove')) {
+            const fenOf = (pg) => pg.evaluate(() => window.cur.fen);
+            const movesOf = (pg) => pg.evaluate(() => window.__moves || 0);
+            const turnOnAuto = async (pg) => { pg.once('dialog', (d) => d.accept()); await clickBtn(pg, 'Auto move'); };
+            console.log('Auto move: it is OFF at the start and asks first');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            const dialogs = [];
+            page.on('dialog', async (d) => { dialogs.push(d.message()); await d.dismiss(); });
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            ok(/OFF/.test(await btnText(page, 'Auto move')), 'Auto move button says OFF at the start');
+            await page.waitForTimeout(2500);
+            ok((await movesOf(page)) === 0, 'nothing is played while Auto move is OFF');
+            await clickBtn(page, 'Auto move');
+            ok(dialogs.length === 1 && /against the computer/.test(dialogs[0]) && /OFF/.test(await btnText(page, 'Auto move')), 'turning it on asks first, and saying no keeps it OFF');
+            page.removeAllListeners('dialog');
+            await clickBtn(page, 'Hide debug');
+            await turnOnAuto(page);
+            ok(/ON/.test(await btnText(page, 'Auto move')), 'Auto move is ON after yes');
+            s = await waitStatus(page, /Auto move: played/, 60000);
+            ok(/Auto move: played \(click\)/.test(s), 'click-click plays it: ' + JSON.stringify(s.split('\n').slice(-1)));
+            const after = await fenOf(page), lastMv = await page.evaluate(() => window.__last);
+            ok((await movesOf(page)) === 1 && lastMv && pieceAt(after, lastMv[1]) !== '.' && pieceAt(after, lastMv[0]) === '.', 'the board really has the move ' + (lastMv && lastMv.join('')) + ' (' + after.split(' ')[0] + ')');
+            await page.waitForTimeout(3000);
+            s = await status(page);
+            ok((await movesOf(page)) === 1 && /Waiting for the opponent/.test(s), 'it waits for the opponent and plays nothing on the opponent\'s turn');
+            // the opponent answers, it is my turn again and the next move is played too
+            await page.evaluate(() => setPos('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2', ['57', '55'], false));
+            for (let i = 0; i < 240 && (await movesOf(page)) < 2; i++) await page.waitForTimeout(250);
+            ok((await movesOf(page)) === 2, 'my next turn: played again');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'Auto move: no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('Auto move: a page that only understands dragging');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('drag')));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The page)/, 60000);
+            ok(/Auto move: played \(drag\)/.test(s) && (await movesOf(page)) === 1, 'drag is used when clicking does nothing: ' + JSON.stringify(s.split('\n').slice(-1)));
+            await ctx.close();
+
+            console.log('Auto move: a phone page that only understands touch');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('touch'), {hasTouch: true}));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The page)/, 60000);
+            ok(/Auto move: played \(tap\)/.test(s) && (await movesOf(page)) === 1, 'a touch tap is used last: ' + JSON.stringify(s.split('\n').slice(-1)));
+            await ctx.close();
+
+            console.log('Auto move: a page that ignores everything');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('deaf')));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The page)/, 60000);
+            ok(/Auto move: The page did not accept the clicks/.test(s) && (await movesOf(page)) === 0, 'it says so and does not loop: ' + JSON.stringify(s.split('\n').slice(-1)));
+            await page.waitForTimeout(3000);
+            ok(/did not accept/.test(await status(page)), 'one try for each position');
+            await ctx.close();
+
+            console.log('Auto move: Human-Like waits a human time; the helper window must not cover the board');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Human-Like');
+            s = await waitStatus(page, /Human-Like/, 60000);
+            await mark(page);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: playing in/, 60000);
+            const sec = /playing in ([0-9.]+) s/.exec(s);
+            ok(sec && +sec[1] >= 0.7 && +sec[1] <= 2.3, 'Human-Like waits ' + (sec && sec[1]) + ' s before it plays');
+            s = await waitStatus(page, /Auto move: played/, 60000);
+            ok((await movesOf(page)) === 1, 'and then plays');
+            await ctx.close();
+
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await page.evaluate(() => { const h = [...document.querySelectorAll('div')].find((d) => d.shadowRoot); h.style.left = '70px'; h.style.top = '30px'; });
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The helper window)/, 60000);
+            ok(/covers the board/.test(s) && (await movesOf(page)) === 0, 'a window on top of the board: nothing is clicked, and it says why: ' + JSON.stringify(s.split('\n').slice(-1)));
+            await ctx.close();
+
+            console.log('Auto move: promotion');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click', true)));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate(() => setPos('8/4P1k1/8/8/8/8/8/4K3 w - - 0 1', ['88', '77'], false));
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The promotion|The page)/, 60000);
+            const promoLetter = await page.evaluate(() => window.__promo || null);
+            ok(/Auto move: played/.test(s) && promoLetter, 'the promotion piece is chosen in the chooser (' + promoLetter + '): ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            ok(/[QRBN]/.test((await fenOf(page)).split(' ')[0].split('/')[0]), 'the new piece is on the board: ' + (await fenOf(page)).split(' ')[0]);
+            await ctx.close();
+        }
+
         console.log('a page without a chess board');
         ({ctx, page, errors} = await newPage(browser, 'news.example.org', genericHtml('nobard')));
         await page.evaluate((s) => window.eval(s), SCRIPT);

@@ -1,7 +1,7 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false,
+        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, automove: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
     const THINK_MS = [500, 1200, 3500];

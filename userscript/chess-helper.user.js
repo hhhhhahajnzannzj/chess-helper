@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.0.0
-// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Human-Like mode, elo, fast checkmate. The helper window opens by itself.
+// @version      2.1.0
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Human-Like mode, elo, fast checkmate, optional Auto move. The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
 // @match        *://*/*
@@ -433,9 +433,10 @@
      * @param cands  [{move, cp, mate}] best first (the engine's MultiPV lines)
      * @param elo    the typed elo (0 = none typed: the default profile is used)
      * @param meter  accuracy of this game so far (read only here)
+     * @param boost  optional function(move) -> factor that makes a move more likely (Aggressive uses it)
      * @returns {index, accuracy}
      */
-    function humanPick(board, cands, elo, meter, rnd) {
+    function humanPick(board, cands, elo, meter, rnd, boost) {
         const n = cands.length;
         if (n <= 1) return {index: 0, accuracy: 100};
         const e = elo <= 0 ? ACC.DEFAULT_ELO : clampElo(elo);
@@ -443,7 +444,10 @@
         if (sc[0] >= MATE_SCORE - 1) return {index: 0, accuracy: 100};
         const best = winPct(sc[0]);
         const loss = [], acc = [], seen = [], prior = [], ok = [];
-        const cap = lossCap(e), bl = blurOf(e);
+        let cap = lossCap(e);
+        const bl = blurOf(e);
+        const over = meter.n >= 3 ? meter.mean() - ACC.TARGET : 0;
+        if (over > 6) cap = Math.min(85, cap * (1 + over / 20));          // far above the band (a won game): even a strong player has to let some of it go
         let okCount = 0;
         for (let i = 0; i < n; i++) {
             loss[i] = Math.max(0, best - winPct(sc[i]));
@@ -451,7 +455,7 @@
             ok[i] = i === 0 || (loss[i] <= cap && sc[i] > -MATE_SCORE + 200);
             if (ok[i]) okCount++;
             seen[i] = Math.max(0, loss[i] + (i === 0 ? 0 : Rng.gauss(rnd) * bl));
-            prior[i] = naturalness(board, cands[i].move);
+            prior[i] = naturalness(board, cands[i].move) * (boost ? boost(cands[i].move) : 1);
         }
         if (okCount < 2) return {index: 0, accuracy: acc[0]};
         const gain = Math.min(8.0, 0.15 * meter.n);
@@ -950,7 +954,7 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false,
+        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, automove: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
     const THINK_MS = [500, 1200, 3500];
@@ -1454,7 +1458,8 @@
         const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, accuracy: null, trail}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
-        if (o.aggressive) {
+        const weakened = o.human || elo > 0;
+        if (o.aggressive && !weakened) {
             let pat = null, sf = null;
             try {
                 pat = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}, trail);
@@ -1496,24 +1501,42 @@
 
         // ---- the normal, the elo and the Human-Like paths all start from the same list of candidate moves
         const weak = elo > 0 && elo < 1000;
-        const multipv = o.human || elo > 0 ? (weak ? 24 : 16) : (o.avoidDraws ? 4 : 3);
-        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: o.human || elo > 0 ? Math.round(T * 1.3) : T, multipv}, trail);
+        // Human-Like needs room to play less accurately: when the game so far is above the 70-85 % band it looks at many more moves
+        const above = o.human && ctx.meter.n >= 3 && ctx.meter.mean() > ACC.HIGH - 4;
+        const multipv = weakened ? (above ? 32 : (weak ? 24 : 16)) : (o.avoidDraws ? 4 : 3);
+        let patMove = null;
+        if (o.aggressive) {                                                              // Aggressive + Human-Like / elo: Patricia's attacking idea gets a bigger chance
+            try {
+                const pr = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}, trail);
+                const pm = pr.res.lines.map(toCand).filter((c) => c.mate > 0).sort((x, y) => x.mate - y.mate)[0];
+                if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pr.res.lines[0], {engine: pr.engine});
+                patMove = pr.res.best;
+            } catch (e) {
+                trail.push('Aggressive mode: ' + errText(e));
+            }
+        }
+        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: weakened ? Math.round(T * (above ? 1.6 : 1.3)) : T, multipv}, trail);
         const lines = got.res.lines;
         const cands = lines.map(toCand);
         const mateC = cands.filter((c) => c.mate > 0).sort((a, b) => a.mate - b.mate)[0];
-        if (o.fastMate && mateC) {
+        if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
         if (o.human) {
-            const p = humanPick(board, cands, elo, ctx.meter, rnd);
+            const boost = o.aggressive ? (m) => (m === patMove ? 2.2 : 1) * (givesCheck(board, m) ? 1.3 : 1) : null;
+            const p = humanPick(board, cands, elo, ctx.meter, rnd, boost);
             const l = lines[p.index];
             return done(l.move, p.index === 0 ? 'best' : 'human',
-                'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
-                l, {engine: got.engine, accuracy: p.accuracy});
+                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
+                l, {engine: got.engine + (patMove ? ' + ' + PAT_NAME : ''), accuracy: p.accuracy});
         }
         if (elo > 0) {
-            const i = strengthPick(cands, elo, rnd);
-            return done(lines[i].move, i === 0 ? 'best' : 'human', 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine});
+            let i = strengthPick(cands, elo, rnd);
+            if (o.aggressive && patMove) {                                                // Aggressive: Patricia's attacking move wins ties against the noisy pick
+                const pi = lines.findIndex((l) => l.move === patMove);
+                if (pi >= 0 && lineScore(lines[pi]) >= lineScore(lines[i]) - 40) i = pi;
+            }
+            return done(lines[i].move, i === 0 ? 'best' : 'human', (o.aggressive ? 'Aggressive + ' : '') + 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine + (patMove ? ' + ' + PAT_NAME : '')});
         }
         let pick = 0, note = 'The best move';
         if (o.avoidDraws && lines.length > 1) {                                           // better, and the best move repeats an old position: play on
@@ -1614,11 +1637,170 @@
     })();
 
 
+    // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, OFF by default)
+    // It sends the same mouse / pointer / touch events a finger would: first "click the piece, click the square", then "drag the piece",
+    // then a touch tap. After each try it looks at the board again and only counts it as played when the board really changed.
+    const automove = (() => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        const squareCentre = (rd, idx) => {
+            const rect = rd.el.getBoundingClientRect();
+            const f = fileOf(idx), r = rankOf(idx);
+            const col = rd.flipped ? 7 - f : f, row = rd.flipped ? r : 7 - r;
+            return {x: rect.left + (col + 0.5) * rect.width / 8, y: rect.top + (row + 0.5) * rect.height / 8};
+        };
+
+        /** The element a finger would hit at this point (nothing when the helper window or an overlay covers it). */
+        function targetAt(x, y, avoid) {
+            const e = document.elementFromPoint(x, y);
+            if (!e) return null;
+            if (avoid && (e === avoid || avoid.contains(e))) return null;
+            return e;
+        }
+
+        function mouseInit(x, y, buttons, extra) {
+            return Object.assign({bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons}, extra || {});
+        }
+        function fireMouse(target, type, x, y, buttons) {
+            target.dispatchEvent(new MouseEvent(type, mouseInit(x, y, buttons)));
+        }
+        function firePointer(target, type, x, y, buttons) {
+            if (typeof PointerEvent !== 'function') return;
+            target.dispatchEvent(new PointerEvent(type, mouseInit(x, y, buttons, {pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1, height: 1, pressure: buttons ? 0.5 : 0})));
+        }
+        const down = (t, x, y) => { firePointer(t, 'pointerdown', x, y, 1); fireMouse(t, 'mousedown', x, y, 1); };
+        const up = (t, x, y) => { firePointer(t, 'pointerup', x, y, 0); fireMouse(t, 'mouseup', x, y, 0); };
+        const move = (t, x, y, buttons) => { firePointer(t, 'pointermove', x, y, buttons); fireMouse(t, 'mousemove', x, y, buttons); };
+
+        async function clickAt(pt, avoid) {
+            const t = targetAt(pt.x, pt.y, avoid);
+            if (!t) return false;
+            move(t, pt.x, pt.y, 0);
+            down(t, pt.x, pt.y);
+            await sleep(40 + Math.random() * 40);
+            up(t, pt.x, pt.y);
+            fireMouse(t, 'click', pt.x, pt.y, 0);
+            return true;
+        }
+
+        async function dragAt(a, b, avoid) {
+            const t1 = targetAt(a.x, a.y, avoid);
+            if (!t1) return false;
+            move(t1, a.x, a.y, 0);
+            down(t1, a.x, a.y);
+            await sleep(60);
+            const steps = 6;
+            for (let i = 1; i <= steps; i++) {
+                const x = a.x + (b.x - a.x) * i / steps, y = a.y + (b.y - a.y) * i / steps;
+                const t = targetAt(x, y, avoid) || t1;
+                move(t, x, y, 1);
+                document.dispatchEvent(new MouseEvent('mousemove', mouseInit(x, y, 1)));        // pages that listen on the document (chessground)
+                await sleep(25);
+            }
+            const t2 = targetAt(b.x, b.y, avoid);
+            if (!t2) return false;
+            up(t2, b.x, b.y);
+            document.dispatchEvent(new MouseEvent('mouseup', mouseInit(b.x, b.y, 0)));
+            return true;
+        }
+
+        function touchPoint(t, x, y) {
+            return new Touch({identifier: 7, target: t, clientX: x, clientY: y, pageX: x + window.scrollX, pageY: y + window.scrollY, screenX: x, screenY: y});
+        }
+        async function tapAt(pt, avoid) {
+            if (typeof Touch !== 'function' || typeof TouchEvent !== 'function') return false;
+            const t = targetAt(pt.x, pt.y, avoid);
+            if (!t) return false;
+            const tp = touchPoint(t, pt.x, pt.y);
+            const init = (touches, changed) => ({bubbles: true, cancelable: true, composed: true, view: window, touches, targetTouches: touches, changedTouches: changed});
+            t.dispatchEvent(new TouchEvent('touchstart', init([tp], [tp])));
+            await sleep(50);
+            t.dispatchEvent(new TouchEvent('touchend', init([], [tp])));
+            return true;
+        }
+
+        /** Looks for a visible promotion chooser and clicks the wanted piece. null = no chooser found. */
+        async function choosePromotion(letter, avoid) {
+            const want = letter.toLowerCase();
+            const nodes = Array.from(document.querySelectorAll('[class*="promotion" i] *, [id*="promotion" i] *, [class*="promo" i] *'));
+            for (const n of nodes) {
+                const r = n.getBoundingClientRect();
+                if (r.width < 16 || r.height < 16 || r.bottom < 0 || r.right < 0) continue;
+                const txt = [n.className && n.className.baseVal === undefined ? n.className : '', n.getAttribute('data-role'), n.getAttribute('data-piece'), n.getAttribute('aria-label'), n.getAttribute('alt'), n.getAttribute('title')].filter(Boolean).join(' ');
+                const pc = pieceFromText(txt);
+                if (pc && pc.toLowerCase() === want) {
+                    const pt = {x: r.left + r.width / 2, y: r.top + r.height / 2};
+                    if (await clickAt(pt, avoid)) return true;
+                }
+            }
+            return null;
+        }
+
+        const stringOf = (b) => b.join('');
+        /** Waits until the board shows the expected position (the page animates, so it may take a moment). */
+        async function boardIs(expected, ms) {
+            const want = stringOf(expected);
+            const t0 = Date.now();
+            while (Date.now() - t0 < ms) {
+                await sleep(110);
+                let r = null;
+                try { r = readBoard(); } catch (e) { r = null; }
+                if (r && stringOf(r.board) === want) return true;
+            }
+            return false;
+        }
+
+        /**
+         * Plays from -> to. Returns {ok, how} or {ok:false, reason}.
+         * @param rd        the board as it is now
+         * @param promo     'q' / 'r' / 'b' / 'n' or '' (no promotion)
+         * @param expected  the board after the move
+         * @param avoid     an element that must not be clicked (our own window)
+         */
+        async function play(rd, from, to, promo, expected, avoid) {
+            const a = squareCentre(rd, from), b = squareCentre(rd, to);
+            if (!targetAt(a.x, a.y, avoid) || !targetAt(b.x, b.y, avoid)) {
+                return {ok: false, reason: 'The helper window (or something else) covers the board. Drag the window away from the board.'};
+            }
+            const attempts = [
+                ['click', async () => (await clickAt(a, avoid)) && (await sleep(120 + Math.random() * 120), await clickAt(b, avoid))],
+                ['drag', async () => dragAt(a, b, avoid)],
+                ['tap', async () => (await tapAt(a, avoid)) && (await sleep(150), await tapAt(b, avoid))]
+            ];
+            const before = stringOf(rd.board);
+            let first = true;
+            for (const [name, run] of attempts) {
+                if (!first) {                                                  // a slow page: the board may have changed already, so no more clicks
+                    let now = null;
+                    try { now = readBoard(); } catch (e) { now = null; }
+                    if (now && stringOf(now.board) !== before) return {ok: true, how: 'the board changed'};
+                }
+                first = false;
+                let sent = false;
+                try {
+                    sent = await run();
+                } catch (e) {
+                    sent = false;
+                }
+                if (!sent) continue;
+                if (promo) {
+                    await sleep(260);
+                    const got = await choosePromotion(promo, avoid);
+                    if (got === null && promo !== 'q') return {ok: false, reason: 'The promotion piece could not be chosen on this page. Pick it yourself.'};
+                }
+                if (await boardIs(expected, 1100)) return {ok: true, how: name};
+            }
+            return {ok: false, reason: 'The page did not accept the clicks. Play the move yourself (the arrow shows it).'};
+        }
+
+        return {play, squareCentre, targetAt};
+    })();
+
     // ====================================================================== the helper window (the same look and buttons as the app's floating window)
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['elo', 'Type your elo'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['howto', 'How to use']
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page.\n\n' +
         '• It reads the board and who has to move from the page. On YOUR turn the blue boxes and the arrow show the move; after you play it waits for your opponent.\n' +
@@ -1626,8 +1808,12 @@
         '• Human-Like: plays like a person of the elo you typed (empty = no elo) and keeps the accuracy of the whole game between 70 and 85 %. OFF = the real engine move.\n' +
         '• Type your elo: a weaker, human-like engine at that elo (without Human-Like it makes the slips only).\n' +
         '• My piece: Auto = the colour at the bottom of the board. Use White/Black if the page confuses it.\n' +
+        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). OFF at the start; it asks before it turns on. Only on your own turn. With Human-Like on it waits a random, human time first.\n' +
         '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
         'Fair play: use it for analysis, puzzles, practice and games against the computer.';
+
+    const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
+        'Use it only against the computer, for practice or for analysis. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -1656,7 +1842,7 @@
         };
         const api = {host, onChange() {}, onClose() {}, debugLines: [], engineInfo: () => ''};
         const shown = (k) => settings.shown[k] !== false;
-        let howOpen = false, choosing = false;
+        let howOpen = false, choosing = false, autoArmed = 0;
 
         const btn = (label, on, fn) => {
             const b = el('button', 'b' + (on ? ' on' : ''), label);
@@ -1732,6 +1918,33 @@
                 shown('side') && btn('My piece: ' + sideName[settings.side], false, () => { save('side', settings.side === 'auto' ? 'w' : settings.side === 'w' ? 'b' : 'auto'); changed(); }));
             if (r3) f.appendChild(r3);
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
+            if (shown('auto')) {
+                f.appendChild(btn('Auto move: ' + (settings.automove ? 'ON (plays my moves)' : 'OFF'), settings.automove, () => {
+                    if (settings.automove) {
+                        save('automove', false);
+                        changed();
+                        return;
+                    }
+                    let yes = false, asked = false;
+                    try {
+                        yes = window.confirm(AUTO_NOTICE);
+                        asked = true;
+                    } catch (e) { /* this page does not allow dialogs */ }
+                    if (!asked) {                                              // no dialogs: show the notice and ask for a second tap
+                        if (autoArmed && Date.now() - autoArmed < 8000) {
+                            yes = true;
+                        } else {
+                            autoArmed = Date.now();
+                            api.setStatus(AUTO_NOTICE.replace('Turn Auto move on?', 'Tap "Auto move" again within 8 seconds to turn it on.'), null, true);
+                            return;
+                        }
+                    }
+                    autoArmed = 0;
+                    if (!yes) return;
+                    save('automove', true);
+                    changed();
+                }));
+            }
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));
@@ -1847,12 +2060,70 @@
 
     function say(text, move, warn) {
         S.thinking = false;
+        S.lastText = text;
+        S.lastMove = move;
         panel.setStatus(text, move, warn);
         updateDebug();
+    }
+    /** Adds a line about Auto move under the move that is already shown. */
+    function sayAuto(line, warn) {
+        if (S.lastText && S.lastText.indexOf(line) >= 0) return;
+        S.lastText = (S.lastText ? S.lastText + '\n' : '') + line;
+        panel.setStatus(S.lastText, S.lastMove, warn);
+    }
+    /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
+    const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
+
+    /**
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board is
+     * still the same, then plays the move and checks that the board really changed. One try for each position.
+     */
+    function maybeAutoMove(my, sig, ctx, res, mv, obs) {
+        if (!settings.automove || !settings.enabled || S.closed) return;
+        if (obs.turn !== S.mine) return;                                                       // never for the opponent's turn
+        if (S.guessed) {
+            sayAuto('Auto move waits: I am not sure whose turn it is. Set "My piece" to White or Black.', true);
+            return;
+        }
+        const key = sig + obs.turn;
+        if (S.autoKey === key) return;
+        S.autoKey = key;
+        const wait = settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
+        sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
+        setTimeout(async () => {
+            if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
+            let rd = null;
+            try { rd = readBoard(); } catch (e) { rd = null; }
+            if (!rd || rd.board.join('') !== sig) {
+                sayAuto('Auto move stopped: the board changed.', true);
+                return;
+            }
+            const promo = res.move.length > 4 ? res.move[4] : '';
+            const expected = applyUci(ctx.board, res.move);
+            S.autoBusy = true;
+            let r;
+            try {
+                r = await automove.play(rd, mv.from, mv.to, promo, expected, panel.host);
+            } catch (e) {
+                r = {ok: false, reason: 'Auto move failed: ' + errText(e)};
+            }
+            S.autoBusy = false;
+            if (S.closed) return;
+            if (r.ok) {
+                // the page usually showed the new position already ("Waiting for the opponent"): the line is added under that text
+                const line = 'Auto move: played (' + r.how + ').';
+                S.autoNote = {t: Date.now(), text: line};
+                const cur = S.lastRd;
+                if (my === S.job || (cur && cur.board.join('') === expected.join(''))) sayAuto(line);
+            } else if (my === S.job) {
+                sayAuto('Auto move: ' + r.reason, true);
+            }
+        }, wait);
     }
 
     function analyze(rd, obs) {
         const my = ++S.job;
+        S.autoNote = null;
         S.thinking = true;
         S.thinkMsg = 'Thinking…';
         panel.setStatus(S.thinkMsg);
@@ -1876,6 +2147,7 @@
             S.expectAcc = res.accuracy;
             const evalLine = evalText(res.cp, res.mate, obs.turn);
             say([res.note, evalLine, res.engine ? 'Engine: ' + res.engine : ''].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv));
+            maybeAutoMove(my, sig, ctx, res, mv, obs);
         }).catch((e) => {
             if (my !== S.job || S.closed) return;
             say('No answer: ' + errText(e), null, true);
@@ -1911,7 +2183,7 @@
             return;
         }
         if (!settings.both && obs.turn !== S.mine) {
-            say('Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : ''));
+            say('Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') + autoNoteText());
             return;
         }
         analyze(rd, obs);

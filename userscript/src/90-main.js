@@ -31,12 +31,70 @@
 
     function say(text, move, warn) {
         S.thinking = false;
+        S.lastText = text;
+        S.lastMove = move;
         panel.setStatus(text, move, warn);
         updateDebug();
+    }
+    /** Adds a line about Auto move under the move that is already shown. */
+    function sayAuto(line, warn) {
+        if (S.lastText && S.lastText.indexOf(line) >= 0) return;
+        S.lastText = (S.lastText ? S.lastText + '\n' : '') + line;
+        panel.setStatus(S.lastText, S.lastMove, warn);
+    }
+    /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
+    const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
+
+    /**
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board is
+     * still the same, then plays the move and checks that the board really changed. One try for each position.
+     */
+    function maybeAutoMove(my, sig, ctx, res, mv, obs) {
+        if (!settings.automove || !settings.enabled || S.closed) return;
+        if (obs.turn !== S.mine) return;                                                       // never for the opponent's turn
+        if (S.guessed) {
+            sayAuto('Auto move waits: I am not sure whose turn it is. Set "My piece" to White or Black.', true);
+            return;
+        }
+        const key = sig + obs.turn;
+        if (S.autoKey === key) return;
+        S.autoKey = key;
+        const wait = settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
+        sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
+        setTimeout(async () => {
+            if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
+            let rd = null;
+            try { rd = readBoard(); } catch (e) { rd = null; }
+            if (!rd || rd.board.join('') !== sig) {
+                sayAuto('Auto move stopped: the board changed.', true);
+                return;
+            }
+            const promo = res.move.length > 4 ? res.move[4] : '';
+            const expected = applyUci(ctx.board, res.move);
+            S.autoBusy = true;
+            let r;
+            try {
+                r = await automove.play(rd, mv.from, mv.to, promo, expected, panel.host);
+            } catch (e) {
+                r = {ok: false, reason: 'Auto move failed: ' + errText(e)};
+            }
+            S.autoBusy = false;
+            if (S.closed) return;
+            if (r.ok) {
+                // the page usually showed the new position already ("Waiting for the opponent"): the line is added under that text
+                const line = 'Auto move: played (' + r.how + ').';
+                S.autoNote = {t: Date.now(), text: line};
+                const cur = S.lastRd;
+                if (my === S.job || (cur && cur.board.join('') === expected.join(''))) sayAuto(line);
+            } else if (my === S.job) {
+                sayAuto('Auto move: ' + r.reason, true);
+            }
+        }, wait);
     }
 
     function analyze(rd, obs) {
         const my = ++S.job;
+        S.autoNote = null;
         S.thinking = true;
         S.thinkMsg = 'Thinking…';
         panel.setStatus(S.thinkMsg);
@@ -60,6 +118,7 @@
             S.expectAcc = res.accuracy;
             const evalLine = evalText(res.cp, res.mate, obs.turn);
             say([res.note, evalLine, res.engine ? 'Engine: ' + res.engine : ''].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv));
+            maybeAutoMove(my, sig, ctx, res, mv, obs);
         }).catch((e) => {
             if (my !== S.job || S.closed) return;
             say('No answer: ' + errText(e), null, true);
@@ -95,7 +154,7 @@
             return;
         }
         if (!settings.both && obs.turn !== S.mine) {
-            say('Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : ''));
+            say('Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') + autoNoteText());
             return;
         }
         analyze(rd, obs);

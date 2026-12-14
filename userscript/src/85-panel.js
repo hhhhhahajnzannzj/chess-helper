@@ -3,7 +3,7 @@
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['elo', 'Type your elo'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['howto', 'How to use']
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page.\n\n' +
         '• It reads the board and who has to move from the page. On YOUR turn the blue boxes and the arrow show the move; after you play it waits for your opponent.\n' +
@@ -11,8 +11,12 @@
         '• Human-Like: plays like a person of the elo you typed (empty = no elo) and keeps the accuracy of the whole game between 70 and 85 %. OFF = the real engine move.\n' +
         '• Type your elo: a weaker, human-like engine at that elo (without Human-Like it makes the slips only).\n' +
         '• My piece: Auto = the colour at the bottom of the board. Use White/Black if the page confuses it.\n' +
+        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). OFF at the start; it asks before it turns on. Only on your own turn. With Human-Like on it waits a random, human time first.\n' +
         '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
         'Fair play: use it for analysis, puzzles, practice and games against the computer.';
+
+    const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
+        'Use it only against the computer, for practice or for analysis. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -41,7 +45,7 @@
         };
         const api = {host, onChange() {}, onClose() {}, debugLines: [], engineInfo: () => ''};
         const shown = (k) => settings.shown[k] !== false;
-        let howOpen = false, choosing = false;
+        let howOpen = false, choosing = false, autoArmed = 0;
 
         const btn = (label, on, fn) => {
             const b = el('button', 'b' + (on ? ' on' : ''), label);
@@ -117,6 +121,33 @@
                 shown('side') && btn('My piece: ' + sideName[settings.side], false, () => { save('side', settings.side === 'auto' ? 'w' : settings.side === 'w' ? 'b' : 'auto'); changed(); }));
             if (r3) f.appendChild(r3);
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
+            if (shown('auto')) {
+                f.appendChild(btn('Auto move: ' + (settings.automove ? 'ON (plays my moves)' : 'OFF'), settings.automove, () => {
+                    if (settings.automove) {
+                        save('automove', false);
+                        changed();
+                        return;
+                    }
+                    let yes = false, asked = false;
+                    try {
+                        yes = window.confirm(AUTO_NOTICE);
+                        asked = true;
+                    } catch (e) { /* this page does not allow dialogs */ }
+                    if (!asked) {                                              // no dialogs: show the notice and ask for a second tap
+                        if (autoArmed && Date.now() - autoArmed < 8000) {
+                            yes = true;
+                        } else {
+                            autoArmed = Date.now();
+                            api.setStatus(AUTO_NOTICE.replace('Turn Auto move on?', 'Tap "Auto move" again within 8 seconds to turn it on.'), null, true);
+                            return;
+                        }
+                    }
+                    autoArmed = 0;
+                    if (!yes) return;
+                    save('automove', true);
+                    changed();
+                }));
+            }
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));

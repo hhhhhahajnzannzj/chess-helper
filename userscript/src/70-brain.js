@@ -51,7 +51,8 @@
         const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, accuracy: null, trail}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
-        if (o.aggressive) {
+        const weakened = o.human || elo > 0;
+        if (o.aggressive && !weakened) {
             let pat = null, sf = null;
             try {
                 pat = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}, trail);
@@ -93,24 +94,42 @@
 
         // ---- the normal, the elo and the Human-Like paths all start from the same list of candidate moves
         const weak = elo > 0 && elo < 1000;
-        const multipv = o.human || elo > 0 ? (weak ? 24 : 16) : (o.avoidDraws ? 4 : 3);
-        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: o.human || elo > 0 ? Math.round(T * 1.3) : T, multipv}, trail);
+        // Human-Like needs room to play less accurately: when the game so far is above the 70-85 % band it looks at many more moves
+        const above = o.human && ctx.meter.n >= 3 && ctx.meter.mean() > ACC.HIGH - 4;
+        const multipv = weakened ? (above ? 32 : (weak ? 24 : 16)) : (o.avoidDraws ? 4 : 3);
+        let patMove = null;
+        if (o.aggressive) {                                                              // Aggressive + Human-Like / elo: Patricia's attacking idea gets a bigger chance
+            try {
+                const pr = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}, trail);
+                const pm = pr.res.lines.map(toCand).filter((c) => c.mate > 0).sort((x, y) => x.mate - y.mate)[0];
+                if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pr.res.lines[0], {engine: pr.engine});
+                patMove = pr.res.best;
+            } catch (e) {
+                trail.push('Aggressive mode: ' + errText(e));
+            }
+        }
+        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: weakened ? Math.round(T * (above ? 1.6 : 1.3)) : T, multipv}, trail);
         const lines = got.res.lines;
         const cands = lines.map(toCand);
         const mateC = cands.filter((c) => c.mate > 0).sort((a, b) => a.mate - b.mate)[0];
-        if (o.fastMate && mateC) {
+        if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
         if (o.human) {
-            const p = humanPick(board, cands, elo, ctx.meter, rnd);
+            const boost = o.aggressive ? (m) => (m === patMove ? 2.2 : 1) * (givesCheck(board, m) ? 1.3 : 1) : null;
+            const p = humanPick(board, cands, elo, ctx.meter, rnd, boost);
             const l = lines[p.index];
             return done(l.move, p.index === 0 ? 'best' : 'human',
-                'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
-                l, {engine: got.engine, accuracy: p.accuracy});
+                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
+                l, {engine: got.engine + (patMove ? ' + ' + PAT_NAME : ''), accuracy: p.accuracy});
         }
         if (elo > 0) {
-            const i = strengthPick(cands, elo, rnd);
-            return done(lines[i].move, i === 0 ? 'best' : 'human', 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine});
+            let i = strengthPick(cands, elo, rnd);
+            if (o.aggressive && patMove) {                                                // Aggressive: Patricia's attacking move wins ties against the noisy pick
+                const pi = lines.findIndex((l) => l.move === patMove);
+                if (pi >= 0 && lineScore(lines[pi]) >= lineScore(lines[i]) - 40) i = pi;
+            }
+            return done(lines[i].move, i === 0 ? 'best' : 'human', (o.aggressive ? 'Aggressive + ' : '') + 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine + (patMove ? ' + ' + PAT_NAME : '')});
         }
         let pick = 0, note = 'The best move';
         if (o.avoidDraws && lines.length > 1) {                                           // better, and the best move repeats an old position: play on
