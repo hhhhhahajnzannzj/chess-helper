@@ -145,6 +145,29 @@
         }
 
         /**
+         * The FEN of a position that is predicted (after `uci` was played from `board`): the same castling and en-passant fields that
+         * observe() will produce when the page really shows it. Nothing is changed.
+         */
+        predictFen(board, uci, turn) {
+            const after = applyUci(board, uci);
+            const need = {K: [60, 'K', 63, 'R'], Q: [60, 'K', 56, 'R'], k: [4, 'k', 7, 'r'], q: [4, 'k', 0, 'r']};
+            let rights = '';
+            for (const key of ['K', 'Q', 'k', 'q']) {
+                const [ki, kc, ri, rc] = need[key];
+                if (!this.lost[key] && after[ki] === kc && after[ri] === rc) rights += key;
+            }
+            let ep = '-';
+            const mv = parseUci(uci);
+            if (mv) {
+                const pc = after[mv.to];
+                if ((pc === 'P' || pc === 'p') && fileOf(mv.from) === fileOf(mv.to) && Math.abs(rankOf(mv.from) - rankOf(mv.to)) === 2) {
+                    if ((pc === 'P') === (turn === 'b')) ep = sqName(idx(fileOf(mv.from), (rankOf(mv.from) + rankOf(mv.to)) / 2));
+                }
+            }
+            return {fen: boardToFen(after, turn, rights, ep), board: after};
+        }
+
+        /**
          * @param board  the 64 characters
          * @param last   indexes of the squares the page highlights as the last move (may be empty)
          * @param bottom the colour at the bottom of the screen ('w' or 'b')
@@ -208,6 +231,38 @@
             this.prev = board.slice();
             return {fen: boardToFen(board, this.turn, rights, this.ep), turn: this.turn, turnGuessed: this.turnGuessed};
         }
+    }
+
+    /**
+     * The move (UCI) that turns `prev` into `cur`, or null when it was not exactly one move (a jump, a take-back, another game).
+     */
+    function inferMove(prev, cur) {
+        const mover = moverOf(prev, cur);
+        if (!mover) return null;
+        const froms = [], tos = [];
+        for (let i = 0; i < 64; i++) {
+            if (prev[i] !== '.' && colorOf(prev[i]) === mover && prev[i] !== cur[i]) froms.push(i);
+            if (cur[i] !== '.' && colorOf(cur[i]) === mover && cur[i] !== prev[i]) tos.push(i);
+        }
+        for (const f of froms) {
+            for (const t of tos) {
+                if (f === t) continue;
+                const pc = prev[f];
+                let promo = '';
+                if ((pc === 'P' || pc === 'p') && (rankOf(t) === 7 || rankOf(t) === 0) && cur[t].toLowerCase() !== 'p') promo = cur[t].toLowerCase();
+                const uci = sqName(f) + sqName(t) + promo;
+                if (sameBoard(applyUci(prev, uci), cur)) return uci;
+            }
+        }
+        return null;
+    }
+
+    const PIECE_POINTS = {p: 1, n: 3, b: 3, r: 5, q: 9, k: 0};
+    /** Material of one colour in pawns (for the "brilliant" check of the game review). */
+    function materialOf(board, color) {
+        let m = 0;
+        for (const c of board) if (c !== '.' && colorOf(c) === color) m += PIECE_POINTS[c.toLowerCase()] || 0;
+        return m;
     }
 
     function boardToFen(board, turn, rights, ep) {
@@ -335,6 +390,21 @@
         return Math.max(0, Math.min(100, a));
     }
 
+    /**
+     * How much a Human-Like slip may cost. The accuracy is only given away when the game is already clearly won: in an equal or a worse
+     * position every move is played (almost) as well as it can be, so a piece is never thrown away. Win chances are in percent points.
+     */
+    function safeLimits(elo, bestWin, bestCp) {
+        const k = elo <= 1000 ? 1.0 : elo >= 2400 ? 0.7 : 1.0 - 0.3 * (elo - 1000) / 1400;      // a stronger rating slips a little less
+        let cap, floor;
+        if (bestWin >= 85) { cap = 16; floor = 72; }
+        else if (bestWin >= 75) { cap = 11; floor = 64; }
+        else if (bestWin >= 60) { cap = 7; floor = 0; }
+        else if (bestWin >= 45) { cap = 4.5; floor = 0; }
+        else { cap = 2.5; floor = 0; }
+        return {cap: cap * k, floor, cp: bestCp > 500 ? 250 : 120};
+    }
+
     function clampElo(e) {
         return Math.max(ACC.ELO_MIN, Math.min(ACC.ELO_MAX, e));
     }
@@ -416,11 +486,12 @@
         return best;
     }
 
-    function expectedAcc(ok, seen, prior, acc, t) {
+    /** The expected accuracy when a move is picked with the weight prior * exp(-slip * beta) (a negative beta even prefers the bigger slips). */
+    function expectedAcc(ok, seen, prior, acc, beta) {
         let s = 0, a = 0;
         for (let i = 0; i < ok.length; i++) {
             if (!ok[i]) continue;
-            const w = prior[i] * Math.exp(-seen[i] / t);
+            const w = prior[i] * Math.exp(-seen[i] * beta);
             s += w;
             a += w * acc[i];
         }
@@ -444,15 +515,14 @@
         if (sc[0] >= MATE_SCORE - 1) return {index: 0, accuracy: 100};
         const best = winPct(sc[0]);
         const loss = [], acc = [], seen = [], prior = [], ok = [];
-        let cap = lossCap(e);
         const bl = blurOf(e);
-        const over = meter.n >= 3 ? meter.mean() - ACC.TARGET : 0;
-        if (over > 6) cap = Math.min(85, cap * (1 + over / 20));          // far above the band (a won game): even a strong player has to let some of it go
+        const safe = safeLimits(e, best, sc[0]);
         let okCount = 0;
         for (let i = 0; i < n; i++) {
             loss[i] = Math.max(0, best - winPct(sc[i]));
             acc[i] = moveAccuracy(loss[i]);
-            ok[i] = i === 0 || (loss[i] <= cap && sc[i] > -MATE_SCORE + 200);
+            // a slip is allowed only when it keeps the game: small win-chance loss, no real material loss, never a mate against us
+            ok[i] = i === 0 || (loss[i] <= safe.cap && winPct(sc[i]) >= safe.floor && sc[0] - sc[i] <= safe.cp && sc[i] > -MATE_SCORE + 200);
             if (ok[i]) okCount++;
             seen[i] = Math.max(0, loss[i] + (i === 0 ? 0 : Rng.gauss(rnd) * bl));
             prior[i] = naturalness(board, cands[i].move) * (boost ? boost(cands[i].move) : 1);
@@ -461,23 +531,24 @@
         const gain = Math.min(8.0, 0.15 * meter.n);
         let steer = ACC.TARGET + gain * (ACC.TARGET - meter.mean());          // behind the target: play more accurately
         steer = Math.max(52, Math.min(99.5, steer));
-        let lo = Math.log(0.25), hi = Math.log(600), t;
-        const hiE = expectedAcc(ok, seen, prior, acc, Math.exp(lo));
-        const loE = expectedAcc(ok, seen, prior, acc, Math.exp(hi));
-        if (steer >= hiE) t = Math.exp(lo);
-        else if (steer <= loE) t = Math.exp(hi);
+        // find the weight that gives the wanted accuracy (the accuracy grows with beta)
+        const BMIN = -0.3, BMAX = 4;
+        let beta;
+        if (steer >= expectedAcc(ok, seen, prior, acc, BMAX)) beta = BMAX;
+        else if (steer <= expectedAcc(ok, seen, prior, acc, BMIN)) beta = BMIN;
         else {
-            for (let k = 0; k < 40; k++) {
+            let lo = BMIN, hi = BMAX;
+            for (let k = 0; k < 45; k++) {
                 const mid = (lo + hi) / 2;
-                if (expectedAcc(ok, seen, prior, acc, Math.exp(mid)) > steer) lo = mid;
+                if (expectedAcc(ok, seen, prior, acc, mid) < steer) lo = mid;
                 else hi = mid;
             }
-            t = Math.exp((lo + hi) / 2);
+            beta = (lo + hi) / 2;
         }
         let total = 0;
         const w = [];
         for (let i = 0; i < n; i++) {
-            w[i] = ok[i] ? prior[i] * Math.exp(-seen[i] / t) : 0;
+            w[i] = ok[i] ? prior[i] * Math.exp(-seen[i] * beta) : 0;
             total += w[i];
         }
         let pick = 0;
@@ -880,6 +951,169 @@
         return null;
     }
 
+
+    // ====================================================================== what the page shows besides the board: ratings, clocks, the result of the game
+    /** "8:02" / "0:09.4" / "1:02:03" / "09.4" -> seconds, or null. */
+    function parseClockText(text) {
+        const t = String(text || '').trim();
+        let m = /^(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d))?$/.exec(t);
+        if (m) return +m[1] * 3600 + +m[2] * 60 + +m[3] + (m[4] ? +m[4] / 10 : 0);
+        m = /^(\d{1,3}):(\d{2})(?:[.,](\d{1,2}))?$/.exec(t);
+        if (m) return +m[1] * 60 + +m[2] + (m[3] ? +('0.' + m[3]) : 0);
+        m = /^(\d{1,2})[.,](\d)$/.exec(t);
+        if (m) return +m[1] + +m[2] / 10;
+        return null;
+    }
+
+    /** "(1319)" / "1319" / "1319?" / "1319 ▲" -> 1319, or null (only 100..3500 counts as a rating). */
+    function parseRatingText(text) {
+        const t = String(text || '').trim();
+        if (t.length > 14) return null;
+        const m = /^\(?\s*(\d{3,4})\s*\)?[?+*\s▲▼↑↓+-]*\d{0,3}$/.exec(t);
+        if (!m) return null;
+        const n = +m[1];
+        return n >= 100 && n <= 3500 ? n : null;
+    }
+
+    /**
+     * The result of the game from the text of a "game over" box (English and Indonesian words).
+     * @returns {how, winner} or null. winner: 'me' | 'opp' | 'w' | 'b' | 'draw' | null (unknown); how: checkmate | resign | timeout | draw | abandon | over
+     */
+    function classifyResultText(text) {
+        const t = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!t || t.length > 600) return null;
+        if (/(offer|offered|tawar|tawaran)/.test(t) && !/(drawn|game (is )?a draw|agreed|disepakati|berakhir seri)/.test(t)) return null;
+        let how = null, winner = null;
+        const has = (re) => re.test(t);
+        if (has(/checkmate|skakmat|skak mat|mated/)) how = 'checkmate';
+        if (has(/ran out of time|on time|time ?out|out of time|waktu habis|kehabisan waktu|habis waktu/)) how = how || 'timeout';
+        if (has(/resign|menyerah|gave up/)) how = 'resign';
+        if (has(/abandon|aborted|ditinggalkan|dibatalkan/)) how = how || 'abandon';
+        if (has(/\bdraw(n)?\b|stalemate|repetition|insufficient|\bseri\b|remis|kebuntuan|fifty|50[- ]move/)) {
+            how = how && how !== 'abandon' ? how : 'draw';
+            if (how === 'draw') winner = 'draw';
+        }
+        if (winner !== 'draw') {
+            if (has(/opponent (has )?resigned|lawan (telah )?menyerah|your opponent (has )?(left|abandon)/)) winner = 'me';
+            else if (has(/you (have )?resigned|anda (telah )?menyerah|kamu (telah )?menyerah/)) winner = 'opp';
+            else if (has(/you (won|win)\b|you are victorious|you have won|anda menang|kamu menang|anda memenangkan/)) winner = 'me';
+            else if (has(/you (lost|lose)\b|you were checkmated|anda kalah|kamu kalah|you ran out of time|you have lost/)) winner = 'opp';
+            else if (has(/white (is )?victorious|white (won|wins)|putih menang|1-0/)) winner = 'w';
+            else if (has(/black (is )?victorious|black (won|wins)|hitam menang|0-1/)) winner = 'b';
+            else if (has(/white resigned|putih menyerah|white ran out|white left/)) winner = 'b';
+            else if (has(/black resigned|hitam menyerah|black ran out|black left/)) winner = 'w';
+            else if (has(/\bwon\b|\bwins\b|victor|menang/)) winner = null;
+        }
+        if (!how && !winner) return null;
+        return {how: how || 'over', winner};
+    }
+
+    const _visible = (e) => {
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        try {
+            const cs = getComputedStyle(e);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+        } catch (err) { /* keep it */ }
+        return r;
+    };
+
+    /**
+     * Numbers next to the board. `rd.el` is the board element. Returns the value of the player at the bottom and the one at the top
+     * (null when not found). `pick` turns an element's text into a number or null.
+     */
+    function _pagePair(rd, selector, pick) {
+        const b = rd.el.getBoundingClientRect();
+        const cy = (b.top + b.bottom) / 2;
+        let bottom = null, top = null, bd = 1e9, td = 1e9;
+        let nodes;
+        try { nodes = document.querySelectorAll(selector); } catch (e) { return {bottom: null, top: null}; }
+        for (const e of nodes) {
+            if (e.children.length > 4) continue;
+            const text = e.textContent;
+            if (!text || text.length > 16) continue;
+            const v = pick(text);
+            if (v === null) continue;
+            const r = _visible(e);
+            if (!r) continue;
+            const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+            if (x < b.left - 120 || x > b.right + 520) continue;
+            if (y >= cy) {
+                const d = Math.abs(y - b.bottom);
+                if (y <= b.bottom + 200 && d < bd) { bd = d; bottom = v; }
+            } else {
+                const d = Math.abs(y - b.top);
+                if (y >= b.top - 200 && d < td) { td = d; top = v; }
+            }
+        }
+        return {bottom, top};
+    }
+
+    /** {me, opp}: the ratings of the two players; "me" is the side the helper plays. */
+    function readRatings(rd, meAtBottom) {
+        const p = _pagePair(rd, '[class*="rating" i], [data-cy*="rating" i], rating, [class*="tagline" i] span, [class*="user-link" i] + *', parseRatingText);
+        return meAtBottom ? {me: p.bottom, opp: p.top} : {me: p.top, opp: p.bottom};
+    }
+
+    /** {me, opp}: the seconds left on the two clocks (null when the page shows no clock). */
+    function readClocks(rd, meAtBottom) {
+        const p = _pagePair(rd, '[class*="clock" i], [data-cy*="clock" i], [class*="timer" i], time, [class*="time" i]', parseClockText);
+        return meAtBottom ? {me: p.bottom, opp: p.top} : {me: p.top, opp: p.bottom};
+    }
+
+    /** The result box of the page, when the game is over: {how, winner, text} or null. */
+    function readResult() {
+        let nodes;
+        try {
+            nodes = document.querySelectorAll('[class*="game-over" i], [class*="gameover" i], [class*="game-result" i], [data-cy*="game-over" i], [class*="board-modal" i], [class*="result" i], .status, [role="dialog"], [class*="modal" i]');
+        } catch (e) { return null; }
+        let n = 0;
+        for (const e of nodes) {
+            if (++n > 80) break;
+            const text = e.innerText;
+            if (!text || text.length > 500) continue;
+            if (!_visible(e)) continue;
+            const c = classifyResultText(text);
+            if (c) return Object.assign({text: text.replace(/\s+/g, ' ').trim().slice(0, 120)}, c);
+        }
+        return null;
+    }
+
+    // ====================================================================== where Auto move is allowed
+    /**
+     * Auto move may only play on offline / local boards, against the computer (bots), in puzzles and on analysis boards. Never in a game
+     * against a person: engine help or auto-play there breaks the rules of chess sites. Anything that is not recognised is refused.
+     * @param f {protocol, hostname, pathname, opponent: {name, profileLink, botTitle} | null}
+     * @returns {ok, kind: 'offline'|'bot'|'puzzle'|'analysis'|null, why}
+     */
+    function autoPolicy(f) {
+        const host = String((f && f.hostname) || '').toLowerCase().replace(/^\[|\]$/g, '');
+        const path = String((f && f.pathname) || '/');
+        const yes = (kind, why) => ({ok: true, kind, why});
+        const no = (why) => ({ok: false, kind: null, why});
+        if (f && f.protocol === 'file:') return yes('offline', 'a file on this computer');
+        if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return yes('offline', 'a local page');
+        const on = (d) => host === d || host.endsWith('.' + d);
+        if (on('chess.com')) {
+            if (/^\/play\/computer(\/|$)/i.test(path)) return yes('bot', 'a game against the computer');
+            if (/^\/(puzzles?|lessons?|drills?)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle or lesson page');
+            if (/^\/(practice|analysis|explorer|library|learn)(\/|$)/i.test(path)) return yes('analysis', 'a practice or analysis page');
+            return no('This chess.com page is not a game against the computer (/play/computer), a puzzle, a lesson, practice or analysis.');
+        }
+        if (on('lichess.org')) {
+            if (/^\/(training|streak|storm|racer)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle page');
+            if (/^\/(analysis|editor|practice|study|learn)(\/|$)/i.test(path)) return yes('analysis', 'an analysis, practice or study board');
+            if (/^\/[A-Za-z0-9]{8}([A-Za-z0-9]{4})?(\/(white|black))?\/?$/.test(path)) {            // a game: only when the opponent is the computer or a BOT account
+                const o = f && f.opponent;
+                if (!o) return no('Lichess game: the opponent could not be read, so it is treated as a person.');
+                if (o.botTitle) return yes('bot', 'a game against a BOT account');
+                if (!o.profileLink && /stockfish|fairy|level\s*\d|\bai\b|computer/i.test(o.name || '')) return yes('bot', 'a game against the computer');
+                return no('The opponent on this Lichess game looks like a person.');
+            }
+            return no('This Lichess page is not a game against the computer, a puzzle or an analysis board.');
+        }
+        return no('This website is not recognised as an offline board, a puzzle, an analysis board or a game against the computer.');
+    }
     // ====================================================================== Patricia 5.1 host (WebAssembly "reactor" module)
     /**
      * Runs the Patricia WebAssembly module (built by userscript/engines/build-patricia-wasm.sh). Self-contained on purpose: its text is
@@ -954,11 +1188,12 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, automove: false,
+        enabled: true, side: 'auto', thinkLevel: 2, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
-    const THINK_MS = [500, 1200, 3500];
-    const THINK_NAMES = ['Fast', 'Normal', 'Deep'];
+    const THINK_MS = [150, 500, 1200, 3500];
+    const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
+    const BLOCK_NAMES = ['OFF', 'Dim', 'Black'];
     const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
     const SF_FILES = [
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
@@ -1003,9 +1238,14 @@
         if (typeof v !== typeof DEFAULTS[k] && DEFAULTS[k] !== null) v = DEFAULTS[k];
         settings[k] = v;
     }
+    if (store.get('thinkLevel', null) === null) {                       // from version 2.1 and older: Fast/Normal/Deep were 0/1/2, Instant is new at 0
+        const old = store.get('think', null);
+        if (typeof old === 'number' && old >= 0 && old <= 2) settings.thinkLevel = old + 1;
+    }
+    settings.automove = false;                                         // Auto move starts OFF on every page (it is never remembered)
     const save = (k, v) => {
         settings[k] = v;
-        store.set(k, v);
+        if (k !== 'automove') store.set(k, v);
     };
     /** The typed elo as a number (0 = none typed or off). */
     const eloNumber = () => {
@@ -1183,8 +1423,11 @@
                 this.t.post('position fen ' + req.fen);
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
-                const list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
-                return {best: best && best !== '(none)' ? best : (list[0] ? list[0].move : null), lines: list, label: this.label, depth: depthSeen};
+                let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
+                if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen};       // no legal move: checkmate or stalemate
+                if (!list.length) list = [{multipv: 1, cp: null, mate: null, pv: [mv], move: mv, depth: 0}];   // an engine that sent no info line: the move alone
+                return {best: mv, lines: list, label: this.label, depth: depthSeen};
             } catch (e) {
                 this.t.post('stop');
                 throw e;
@@ -1436,10 +1679,16 @@
                 } finally {
                     if (eng.crashed && Engines[kind] && Engines[kind].engine === eng) Engines.retry(kind);       // a crashed engine is replaced by a fresh one next time
                 }
+                if (res && res.none) {
+                    const g = new Error('the position has no legal move');
+                    g.gameOver = true;
+                    throw g;
+                }
                 if (!res || !res.best) throw new Error('no move came back');
                 if (errors.length) trail.push(errors.join(' | '));
                 return {res, engine: eng.label, kind};
             } catch (e) {
+                if (e && e.gameOver) throw e;
                 errors.push((kind === 'sf' ? SF_NAME : kind === 'pat' ? PAT_NAME : 'Lichess cloud') + ': ' + errText(e));
             }
         }
@@ -1451,15 +1700,31 @@
      * @returns {move, kind, note, cp, mate, engine, accuracy}
      */
     async function decide(ctx) {
+        try {
+            return await decideInner(ctx);
+        } catch (e) {
+            if (e && e.gameOver) return {move: null, gameOver: kingAttacked(ctx.board, ctx.turn) ? 'mate' : 'stalemate', kind: 'over', note: '', cp: null, mate: null, pv: null, accuracy: null, trail: []};
+            throw e;
+        }
+    }
+
+    /** The think time after the clock: the less time is left, the less the engine thinks (null = the clock is not known). */
+    function thinkTime(base, timeLeft) {
+        if (timeLeft === null || timeLeft === undefined || !(timeLeft >= 0)) return base;
+        return Math.max(80, Math.min(base, Math.round(timeLeft * 1000 / 35)));
+    }
+
+    async function decideInner(ctx) {
         const o = ctx.opts, board = ctx.board;
-        const T = THINK_MS[Math.max(0, Math.min(2, o.think))];
-        const elo = o.elo;
+        const low = o.timeLeft !== null && o.timeLeft !== undefined && o.timeLeft < 8;             // almost no time: the best move, as fast as possible
+        const T = thinkTime(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, o.think))], o.timeLeft);
+        const human = o.human && !low;
+        const elo = human ? o.elo : 0;
         const trail = [];
-        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, accuracy: null, trail}, extra || {});
+        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, pv: line && line.pv ? line.pv : null, accuracy: null, trail}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
-        const weakened = o.human || elo > 0;
-        if (o.aggressive && !weakened) {
+        if (o.aggressive && !human) {
             let pat = null, sf = null;
             try {
                 pat = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}, trail);
@@ -1499,44 +1764,45 @@
             return done(pick.move, ck ? 'attack' : 'best', 'Aggressive: Patricia 5.1 alone (Stockfish 19 could not start)', pick, {engine: PAT_NAME});
         }
 
-        // ---- the normal, the elo and the Human-Like paths all start from the same list of candidate moves
-        const weak = elo > 0 && elo < 1000;
-        // Human-Like needs room to play less accurately: when the game so far is above the 70-85 % band it looks at many more moves
-        const above = o.human && ctx.meter.n >= 3 && ctx.meter.mean() > ACC.HIGH - 4;
-        const multipv = weakened ? (above ? 32 : (weak ? 24 : 16)) : (o.avoidDraws ? 4 : 3);
+        // ---- the normal and the Human-Like paths start from the same list of candidate moves
+        const multipv = human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3));
         let patMove = null;
-        if (o.aggressive) {                                                              // Aggressive + Human-Like / elo: Patricia's attacking idea gets a bigger chance
+        if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
                 const pr = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}, trail);
                 const pm = pr.res.lines.map(toCand).filter((c) => c.mate > 0).sort((x, y) => x.mate - y.mate)[0];
                 if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pr.res.lines[0], {engine: pr.engine});
                 patMove = pr.res.best;
             } catch (e) {
+                if (e && e.gameOver) throw e;
                 trail.push('Aggressive mode: ' + errText(e));
             }
         }
-        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: weakened ? Math.round(T * (above ? 1.6 : 1.3)) : T, multipv}, trail);
-        const lines = got.res.lines;
-        const cands = lines.map(toCand);
+        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: human ? Math.round(T * 1.15) : T, multipv}, trail);
+        let lines = got.res.lines;
+        let cands = lines.map(toCand);
+        if (human && lines.length >= 3 && winPct(lineScore(lines[0])) >= 78 && ctx.meter.n >= 2 && ctx.meter.mean() > ACC.HIGH - 3) {
+            try {                                                                      // clearly winning and too accurate so far: a wider list has room for a bigger (still safe) slip
+                const wide = await runEngines(['sf', 'pat'], {fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: 20}, trail);
+                if (wide.res.lines.length > lines.length) {
+                    lines = wide.res.lines;
+                    cands = lines.map(toCand);
+                }
+            } catch (e) {
+                if (e && e.gameOver) throw e;
+            }
+        }
         const mateC = cands.filter((c) => c.mate > 0).sort((a, b) => a.mate - b.mate)[0];
         if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
-        if (o.human) {
+        if (human) {
             const boost = o.aggressive ? (m) => (m === patMove ? 2.2 : 1) * (givesCheck(board, m) ? 1.3 : 1) : null;
             const p = humanPick(board, cands, elo, ctx.meter, rnd, boost);
-            const l = lines[p.index];
+            const l = lines[p.index] || lines[0];
             return done(l.move, p.index === 0 ? 'best' : 'human',
-                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
+                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (rating ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a small slip that does not cost the game'),
                 l, {engine: got.engine + (patMove ? ' + ' + PAT_NAME : ''), accuracy: p.accuracy});
-        }
-        if (elo > 0) {
-            let i = strengthPick(cands, elo, rnd);
-            if (o.aggressive && patMove) {                                                // Aggressive: Patricia's attacking move wins ties against the noisy pick
-                const pi = lines.findIndex((l) => l.move === patMove);
-                if (pi >= 0 && lineScore(lines[pi]) >= lineScore(lines[i]) - 40) i = pi;
-            }
-            return done(lines[i].move, i === 0 ? 'best' : 'human', (o.aggressive ? 'Aggressive + ' : '') + 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine + (patMove ? ' + ' + PAT_NAME : '')});
         }
         let pick = 0, note = 'The best move';
         if (o.avoidDraws && lines.length > 1) {                                           // better, and the best move repeats an old position: play on
@@ -1550,14 +1816,106 @@
                 }
             }
         }
+        if (low && o.human) note = 'Low clock: the best move, as fast as possible';
         return done(lines[pick].move, 'best', note, lines[pick], {engine: got.engine});
     }
 
 
+    // ====================================================================== game review ("Analysis game"): every move rated like chess.com does
+    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'];
+    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
+    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
+
+    /**
+     * Rates one move.
+     * @param i {winBefore, winAfter (both for the side that moved), playedIsBest, secondWin (win chance of the 2nd best move or null), sacrifice (bool)}
+     */
+    function classifyMove(i) {
+        const loss = Math.max(0, i.winBefore - i.winAfter);
+        if (i.playedIsBest || loss <= 0.5) {
+            if (i.sacrifice && i.winAfter >= 45 && i.winBefore < 92) return 'brilliant';
+            if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 15 && i.winBefore < 97) return 'great';
+            return 'best';
+        }
+        if (loss <= 2.5) return 'excellent';
+        if (loss <= 5) return 'good';
+        if (loss <= 10) return 'inaccuracy';
+        if (loss > 20) return 'blunder';
+        return i.winBefore >= 65 ? 'miss' : 'mistake';
+    }
+
+    /** A rough "game rating" from the accuracy (only an estimate: the real sites use their own tables). */
+    function ratingFromAccuracy(acc) {
+        const t = [[100, 3000], [95, 2600], [90, 2300], [85, 2000], [80, 1700], [75, 1450], [70, 1200], [60, 800], [50, 500], [0, 100]];
+        for (let i = 1; i < t.length; i++) {
+            if (acc >= t[i][0]) {
+                const f = (acc - t[i][0]) / (t[i - 1][0] - t[i][0]);
+                return Math.round((t[i][1] + f * (t[i - 1][1] - t[i][1])) / 50) * 50;
+            }
+        }
+        return 100;
+    }
+
+    /**
+     * Reviews a whole game.
+     * @param game       {positions: [{fen, board, turn}], moves: [uci]} (moves[i] leads from positions[i] to positions[i + 1])
+     * @param analyzeFn  async (fen, multipv, movetime) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
+     * @param opts       {movetime, onProgress(done, total), cancel()}
+     */
+    async function reviewGame(game, analyzeFn, opts) {
+        const o = opts || {};
+        const n = game.moves.length;
+        const ev = [];                                                      // evaluation of every position (index 0..n)
+        for (let i = 0; i <= n; i++) {
+            if (o.cancel && o.cancel()) throw new Error('cancelled');
+            const pos = game.positions[i];
+            const r = await analyzeFn(pos.fen, 2, o.movetime || 300);
+            if (r && r.over) {
+                ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: []});
+            } else {
+                const lines = (r && r.lines) || [];
+                const l0 = lines[0], l1 = lines[1];
+                ev.push({
+                    over: null, win: l0 ? winPct(lineScore(l0)) : 50, cp: l0 ? l0.cp : null, mate: l0 ? l0.mate : null,
+                    best: l0 ? l0.move : null, second: l1 ? winPct(lineScore(l1)) : null, pv: l0 && l0.pv ? l0.pv.slice(0, 6) : []
+                });
+            }
+            if (o.onProgress) o.onProgress(i + 1, n + 1);
+        }
+        const plies = [];
+        const sums = {w: 0, b: 0}, cnt = {w: 0, b: 0};
+        const counts = {w: {}, b: {}};
+        for (const c of REVIEW_CLASSES) counts.w[c] = counts.b[c] = 0;
+        for (let i = 0; i < n; i++) {
+            const mover = game.positions[i].turn;
+            const before = ev[i], after = ev[i + 1];
+            const winBefore = before.win;
+            const winAfter = after.over === 'mate' ? 100 : (after.over === 'stalemate' ? 50 : 100 - after.win);       // the next position is scored for the other side
+            const played = game.moves[i];
+            let sacrifice = false;
+            if (i + 2 <= n) {                                                // material of the mover compared with the other side, before and after the reply
+                const b0 = game.positions[i].board, b2 = game.positions[i + 2].board, opp = mover === 'w' ? 'b' : 'w';
+                const d0 = materialOf(b0, mover) - materialOf(b0, opp), d2 = materialOf(b2, mover) - materialOf(b2, opp);
+                sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
+            }
+            const cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
+            const loss = Math.max(0, winBefore - winAfter);
+            const acc = moveAccuracy(loss);
+            sums[mover] += acc;
+            cnt[mover]++;
+            counts[mover][cls]++;
+            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv,
+                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate});
+        }
+        const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
+        const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
+        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over};
+    }
+
     const CORE = {START_BOARD, idx, fileOf, rankOf, sqName, sqFromName, colorOf, other, sameBoard, kingAttacked, moverOf, moverFromLast, boardIsSane,
-        PositionTracker, boardToFen, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
-        winPct, moveAccuracy, lossCap, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
-        pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
+        PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
+        winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
+        autoPolicy, reviewGame, classifyMove, ratingFromAccuracy, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
     if (typeof module !== 'undefined' && module.exports) {           // Node tests
         module.exports = CORE;
@@ -1637,32 +1995,74 @@
     })();
 
 
-    // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, OFF by default)
-    // It sends the same mouse / pointer / touch events a finger would: first "click the piece, click the square", then "drag the piece",
-    // then a touch tap. After each try it looks at the board again and only counts it as played when the board really changed.
+    // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, OFF at every start)
+    // ONLY for offline boards, puzzles, analysis boards and games against the computer (autoPolicy); never against a person.
+    // It sends the same mouse / pointer / touch events a finger would: "click the piece, click the square", then "drag the piece", then a touch tap.
+    // On a Lichess game against the computer it can also send the move through the page's own connection. After every try it looks at the
+    // board again and only counts the move as played when the board really changed. One move is never sent twice.
     const automove = (() => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const T0 = Date.now();
+        const logLines = [];
+        /** One line of the Auto move log (shown in the helper window when "Hide debug" is off, and in the browser console as "debug"). */
+        const alog = (m) => {
+            logLines.push(((Date.now() - T0) / 1000).toFixed(1) + 's ' + m);
+            if (logLines.length > 40) logLines.shift();
+            try { console.debug('[Chess Helper] auto move: ' + m); } catch (e) { /* no console */ }
+        };
+        let busy = false;
+        let lastTry = {key: '', t: 0};
 
+        // ---- is this page one where Auto move may play?
+        function opponentFacts() {
+            const top = document.querySelector('.ruser-top');
+            if (!top) return null;
+            const ut = top.querySelector('.utitle');
+            return {name: (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80), profileLink: !!top.querySelector('a[href*="/@/"]'), botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))};
+        }
+        function policy() {
+            try {
+                const host = location.hostname;
+                return autoPolicy({protocol: location.protocol, hostname: host, pathname: location.pathname, opponent: /(^|\.)lichess\.org$/i.test(host) ? opponentFacts() : null});
+            } catch (e) {
+                return {ok: false, kind: null, why: 'The page could not be checked (' + errText(e) + ').'};
+            }
+        }
+
+        // ---- where the squares are on the screen
         const squareCentre = (rd, idx) => {
             const rect = rd.el.getBoundingClientRect();
             const f = fileOf(idx), r = rankOf(idx);
             const col = rd.flipped ? 7 - f : f, row = rd.flipped ? r : 7 - r;
             return {x: rect.left + (col + 0.5) * rect.width / 8, y: rect.top + (row + 0.5) * rect.height / 8};
         };
+        /** A board that is partly outside the window cannot be clicked: scroll it into view first. */
+        async function ensureVisible(rd) {
+            const r = rd.el.getBoundingClientRect();
+            const vw = window.innerWidth || document.documentElement.clientWidth, vh = window.innerHeight || document.documentElement.clientHeight;
+            if (r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw) return;
+            alog('the board is partly outside the window: scrolling it into view');
+            try { rd.el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) { alog('scroll failed: ' + errText(e)); }
+            await sleep(200);
+        }
 
-        /** The element a finger would hit at this point (nothing when the helper window or an overlay covers it). */
+        /** The element a finger would hit at this point. null when the helper window (or nothing) is there. A "blocker" layer of this script is looked through. */
         function targetAt(x, y, avoid) {
-            const e = document.elementFromPoint(x, y);
-            if (!e) return null;
-            if (avoid && (e === avoid || avoid.contains(e))) return null;
-            return e;
+            let list;
+            try { list = document.elementsFromPoint(x, y); } catch (e) { list = []; }
+            for (const e of list) {
+                if (e.hasAttribute && e.hasAttribute('data-chh-block')) continue;
+                if (avoid && (e === avoid || avoid.contains(e))) return null;
+                return e;
+            }
+            return null;
         }
 
         function mouseInit(x, y, buttons, extra) {
             return Object.assign({bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons}, extra || {});
         }
         function fireMouse(target, type, x, y, buttons) {
-            target.dispatchEvent(new MouseEvent(type, mouseInit(x, y, buttons)));
+            target.dispatchEvent(new MouseEvent(type, mouseInit(x, y, buttons, type === 'click' ? {detail: 1} : {})));
         }
         function firePointer(target, type, x, y, buttons) {
             if (typeof PointerEvent !== 'function') return;
@@ -1719,6 +2119,16 @@
             return true;
         }
 
+        /** Lichess: the move through the page's own connection (the board itself ignores clicks that a script makes). Only used on a game against the computer. */
+        function lichessSocket() {
+            const W = unsafeWin();
+            for (const k of ['site', 'lichess']) {
+                const o = W[k];
+                if (o && o.socket && typeof o.socket.send === 'function') return o.socket;
+            }
+            return null;
+        }
+
         /** Looks for a visible promotion chooser and clicks the wanted piece. null = no chooser found. */
         async function choosePromotion(letter, avoid) {
             const want = letter.toLowerCase();
@@ -1737,17 +2147,40 @@
         }
 
         const stringOf = (b) => b.join('');
-        /** Waits until the board shows the expected position (the page animates, so it may take a moment). */
-        async function boardIs(expected, ms) {
+        const readNow = () => {
+            try { const r = readBoard(); return r ? stringOf(r.board) : null; } catch (e) { return null; }
+        };
+        /** The board as a string once it stands still (the page animates, a read in the middle of a move gives nothing). null = no stable read in time. */
+        async function stableBoard(ms) {
+            const t0 = Date.now();
+            let last = null;
+            while (Date.now() - t0 < ms) {
+                const s = readNow();
+                if (s !== null && s === last) return s;
+                last = s;
+                await sleep(90);
+            }
+            return null;
+        }
+        /** Waits for the board to show the expected position, or any other new position (a computer opponent may answer at once). */
+        async function waitChange(before, expected, ms) {
             const want = stringOf(expected);
             const t0 = Date.now();
+            let other = null, otherCount = 0;
             while (Date.now() - t0 < ms) {
-                await sleep(110);
-                let r = null;
-                try { r = readBoard(); } catch (e) { r = null; }
-                if (r && stringOf(r.board) === want) return true;
+                await sleep(100);
+                const s = readNow();
+                if (s === null) continue;
+                if (s === want) return 'expected';
+                if (s !== before) {
+                    if (s === other) otherCount++; else { other = s; otherCount = 1; }
+                    if (otherCount >= 3) return 'changed';
+                } else {
+                    other = null;
+                    otherCount = 0;
+                }
             }
-            return false;
+            return null;
         }
 
         /**
@@ -1758,49 +2191,119 @@
          * @param avoid     an element that must not be clicked (our own window)
          */
         async function play(rd, from, to, promo, expected, avoid) {
+            const pol = policy();
+            if (!pol.ok) {
+                alog('refused: ' + pol.why);
+                return {ok: false, refused: true, reason: 'Auto move is only for offline boards, puzzles, analysis boards and games against the computer. ' + pol.why};
+            }
+            if (busy) {
+                alog('refused: a move is being played');
+                return {ok: false, busy: true, reason: 'Auto move is busy with another move.'};
+            }
+            const before = stringOf(rd.board);
+            const key = before + '|' + from + '|' + to;
+            if (lastTry.key === key && Date.now() - lastTry.t < 5000) {
+                alog('refused: the same move on the same position was just sent');
+                return {ok: false, duplicate: true, reason: 'This move was just sent; it is not sent twice.'};
+            }
+            busy = true;
+            lastTry = {key, t: Date.now()};
+            try {
+                return await playInner(rd, from, to, promo, expected, avoid, before, pol);
+            } catch (e) {
+                alog('error: ' + errText(e));
+                return {ok: false, reason: 'Auto move failed: ' + errText(e)};
+            } finally {
+                busy = false;
+                lastTry.t = Date.now();
+            }
+        }
+
+        async function playInner(rd, from, to, promo, expected, avoid, before, pol) {
+            await ensureVisible(rd);
             const a = squareCentre(rd, from), b = squareCentre(rd, to);
-            if (!targetAt(a.x, a.y, avoid) || !targetAt(b.x, b.y, avoid)) {
+            alog('plan: ' + sqName(from) + sqName(to) + (promo || '') + ' on a ' + rd.kind + ' board, ' + (rd.flipped ? 'Black' : 'White') + ' at the bottom; centres (' + Math.round(a.x) + ',' + Math.round(a.y) + ') -> (' + Math.round(b.x) + ',' + Math.round(b.y) + '); page kind: ' + pol.kind);
+            const ta = targetAt(a.x, a.y, avoid), tb = targetAt(b.x, b.y, avoid);
+            if (!ta || !tb) {
+                alog('the squares are covered: from=' + (ta ? ta.tagName : 'nothing') + ', to=' + (tb ? tb.tagName : 'nothing'));
                 return {ok: false, reason: 'The helper window (or something else) covers the board. Drag the window away from the board.'};
             }
-            const attempts = [
-                ['click', async () => (await clickAt(a, avoid)) && (await sleep(120 + Math.random() * 120), await clickAt(b, avoid))],
-                ['drag', async () => dragAt(a, b, avoid)],
-                ['tap', async () => (await tapAt(a, avoid)) && (await sleep(150), await tapAt(b, avoid))]
-            ];
-            const before = stringOf(rd.board);
+            alog('targets: from=' + ta.tagName.toLowerCase() + (ta.className && typeof ta.className === 'string' ? '.' + ta.className.split(/\s+/)[0] : '') + ', to=' + tb.tagName.toLowerCase());
+            /** true when the board is no longer the one this move was made for (the opponent or the person moved) */
+            const moved = async () => {
+                const s = readNow();
+                if (s !== null && s !== before) return true;
+                if (s === null) {
+                    const st = await stableBoard(1200);
+                    return st !== null && st !== before;
+                }
+                return false;
+            };
+            const uci = sqName(from) + sqName(to) + (promo || '');
+            const attempts = [];
+            if (rd.kind === 'lichess' && pol.kind === 'bot' && lichessSocket()) {
+                attempts.push(['connection', async () => { lichessSocket().send('move', {u: uci}, {ackable: true}); return true; }]);
+            }
+            attempts.push(['click', async () => {
+                if (!(await clickAt(a, avoid))) return false;
+                await sleep(120 + Math.random() * 120);
+                if (await moved()) return 'moved';
+                return clickAt(b, avoid);
+            }]);
+            attempts.push(['drag', async () => dragAt(a, b, avoid)]);
+            attempts.push(['tap', async () => {
+                if (!(await tapAt(a, avoid))) return false;
+                await sleep(150);
+                if (await moved()) return 'moved';
+                return tapAt(b, avoid);
+            }]);
             let first = true;
             for (const [name, run] of attempts) {
-                if (!first) {                                                  // a slow page: the board may have changed already, so no more clicks
-                    let now = null;
-                    try { now = readBoard(); } catch (e) { now = null; }
-                    if (now && stringOf(now.board) !== before) return {ok: true, how: 'the board changed'};
+                if (!first && (await moved())) {                                // a slow page: the board changed already, so no more clicks
+                    alog('before "' + name + '": the board has changed already');
+                    return {ok: true, how: 'the board changed'};
                 }
                 first = false;
                 let sent = false;
                 try {
                     sent = await run();
                 } catch (e) {
+                    alog(name + ' threw: ' + errText(e));
                     sent = false;
                 }
+                alog(name + ': ' + (sent === 'moved' ? 'the board changed while it was running' : sent ? 'sent' : 'could not be sent'));
+                if (sent === 'moved') return {ok: true, how: 'the board changed'};
                 if (!sent) continue;
                 if (promo) {
                     await sleep(260);
                     const got = await choosePromotion(promo, avoid);
+                    alog('promotion chooser: ' + (got === null ? 'not found' : 'clicked'));
                     if (got === null && promo !== 'q') return {ok: false, reason: 'The promotion piece could not be chosen on this page. Pick it yourself.'};
                 }
-                if (await boardIs(expected, 1100)) return {ok: true, how: name};
+                const res = await waitChange(before, expected, name === 'connection' ? 2500 : 1600);
+                alog(name + ': the board ' + (res === 'expected' ? 'shows the move' : res === 'changed' ? 'changed (the opponent may have answered)' : 'did not change'));
+                if (res === 'expected') return {ok: true, how: name};
+                if (res === 'changed') return {ok: true, how: name + ', the board changed'};
             }
-            return {ok: false, reason: 'The page did not accept the clicks. Play the move yourself (the arrow shows it).'};
+            const last = await stableBoard(1500);                               // the very last look: a slow page may have played it
+            if (last !== null && last !== before) {
+                alog('final look: the board has changed');
+                return {ok: true, how: 'the board changed'};
+            }
+            alog('failed: the board never changed');
+            return {ok: false, reason: rd.kind === 'lichess'
+                ? 'Lichess only accepts real mouse or finger input, so it ignored the clicks made by a script. Play the move yourself (the arrow shows it).'
+                : 'The page did not accept the clicks (it may only accept real mouse or finger input). Play the move yourself (the arrow shows it).'};
         }
 
-        return {play, squareCentre, targetAt};
+        return {play, policy, squareCentre, targetAt, log: logLines, busy: () => busy};
     })();
 
     // ====================================================================== the helper window (the same look and buttons as the app's floating window)
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['elo', 'Type your elo'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['howto', 'How to use']
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'], ['line', 'Show best line'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page.\n\n' +
         '• It reads the board and who has to move from the page. On YOUR turn the blue boxes and the arrow show the move; after you play it waits for your opponent.\n' +
@@ -1808,12 +2311,15 @@
         '• Human-Like: plays like a person of the elo you typed (empty = no elo) and keeps the accuracy of the whole game between 70 and 85 %. OFF = the real engine move.\n' +
         '• Type your elo: a weaker, human-like engine at that elo (without Human-Like it makes the slips only).\n' +
         '• My piece: Auto = the colour at the bottom of the board. Use White/Black if the page confuses it.\n' +
-        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). OFF at the start; it asks before it turns on. Only on your own turn. With Human-Like on it waits a random, human time first.\n' +
+        '• Best / Mid / Worst boxes: three colours on the board like a move quality guide: blue = the move to play, yellow = a middle move, red = the worst move, each with its win chance.\n' +
+        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on. Only on your own turn; Human-Like makes it wait a random, human time first.\n' +
+        '• Think time: Instant (about 0.15 s), Fast, Normal, Deep.\n' +
+        '• Block other squares: while a move is shown, every square except the two box squares is dimmed (Dim) or black (Black) and cannot be clicked, so you cannot misclick. When the board changes it is normal again. Tap the blocked area 4 times quickly, or turn the button OFF, to free it. Alt+H hides or shows the whole helper.\n' +
         '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
         'Fair play: use it for analysis, puzzles, practice and games against the computer.';
 
     const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
-        'Use it only against the computer, for practice or for analysis. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
+        'It works ONLY on offline boards, puzzles, analysis boards and games against the computer. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -1914,7 +2420,7 @@
                 f.appendChild(inp);
             }
             const sideName = {auto: 'Auto', w: 'White', b: 'Black'};
-            const r3 = row(shown('think') && btn('Think time: ' + THINK_NAMES[settings.think], false, () => { save('think', (settings.think + 1) % 3); changed(); }),
+            const r3 = row(shown('think') && btn('Think time: ' + THINK_NAMES[settings.thinkLevel], false, () => { save('thinkLevel', (settings.thinkLevel + 1) % THINK_NAMES.length); changed(); }),
                 shown('side') && btn('My piece: ' + sideName[settings.side], false, () => { save('side', settings.side === 'auto' ? 'w' : settings.side === 'w' ? 'b' : 'auto'); changed(); }));
             if (r3) f.appendChild(r3);
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
@@ -1925,12 +2431,15 @@
                         changed();
                         return;
                     }
-                    let yes = false, asked = false;
+                    const pol = api.autoPolicy ? api.autoPolicy() : {ok: false, why: 'Not available.'};
+                    if (!pol.ok) {                                                       // never against a person
+                        api.setStatus('Auto move stays OFF. It works only on offline boards, puzzles, analysis boards and games against the computer.\n' + pol.why, null, true);
+                        return;
+                    }
+                    let yes = false;
                     try {
                         yes = window.confirm(AUTO_NOTICE);
-                        asked = true;
-                    } catch (e) { /* this page does not allow dialogs */ }
-                    if (!asked) {                                              // no dialogs: show the notice and ask for a second tap
+                    } catch (e) {                                                        // a page that blocks dialogs: tap twice within 8 seconds
                         if (autoArmed && Date.now() - autoArmed < 8000) {
                             yes = true;
                         } else {
@@ -1945,6 +2454,9 @@
                     changed();
                 }));
             }
+            if (shown('three')) f.appendChild(btn('Best / Mid / Worst boxes: ' + (settings.three ? 'ON' : 'OFF'), settings.three, () => { save('three', !settings.three); changed(); }));
+            if (shown('block')) f.appendChild(btn('Block other squares: ' + BLOCK_NAMES[settings.block], settings.block > 0, () => { save('block', (settings.block + 1) % BLOCK_NAMES.length); changed(); }));
+            if (shown('line')) f.appendChild(btn('Show best line: ' + (settings.lineShown ? 'ON' : 'OFF'), settings.lineShown, () => { save('lineShown', !settings.lineShown); changed(); }));
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));
@@ -2045,6 +2557,9 @@
         out.push(SF_NAME + ': ' + (Engines.sf.note || 'not started yet'));
         out.push(PAT_NAME + ': ' + (Engines.pat.note || 'not started yet'));
         out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like keeps it at ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
+        const pol = automove.policy();
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : 'not allowed. ' + pol.why));
+        for (const l of automove.log.slice(-6)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
         return out;
     }
@@ -2060,6 +2575,10 @@
 
     function say(text, move, warn) {
         S.thinking = false;
+        if (S.stopNote && Date.now() - S.stopNote.t < 30000) {                      // Auto move turned itself OFF a moment ago: the reason stays under every new message
+            text = (text ? text + '\n' : '') + S.stopNote.text;
+            warn = true;
+        }
         S.lastText = text;
         S.lastMove = move;
         panel.setStatus(text, move, warn);
@@ -2073,20 +2592,28 @@
     }
     /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
     const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
+    panel.autoPolicy = () => automove.policy();
 
     /**
-     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board is
-     * still the same, then plays the move and checks that the board really changed. One try for each position.
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the page is
+     * still one where Auto move is allowed and that the board is still the same, then plays the move and checks that the board really
+     * changed. One try for each position; never two moves at the same time.
      */
     function maybeAutoMove(my, sig, ctx, res, mv, obs) {
         if (!settings.automove || !settings.enabled || S.closed) return;
         if (obs.turn !== S.mine) return;                                                       // never for the opponent's turn
+        const pol = automove.policy();
+        if (!pol.ok) {
+            stopAuto('Auto move turned itself OFF: ' + pol.why);
+            return;
+        }
         if (S.guessed) {
             sayAuto('Auto move waits: I am not sure whose turn it is. Set "My piece" to White or Black.', true);
             return;
         }
         const key = sig + obs.turn;
         if (S.autoKey === key) return;
+        if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
         const wait = settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
         sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
@@ -2109,7 +2636,9 @@
             }
             S.autoBusy = false;
             if (S.closed) return;
-            if (r.ok) {
+            if (r.refused) {
+                stopAuto('Auto move turned itself OFF. ' + r.reason);
+            } else if (r.ok) {
                 // the page usually showed the new position already ("Waiting for the opponent"): the line is added under that text
                 const line = 'Auto move: played (' + r.how + ').';
                 S.autoNote = {t: Date.now(), text: line};
@@ -2118,7 +2647,18 @@
             } else if (my === S.job) {
                 sayAuto('Auto move: ' + r.reason, true);
             }
+            updateDebug();
         }, wait);
+    }
+    /** Turns Auto move OFF (the page is not one where it may play) and says why. */
+    function stopAuto(text) {
+        if (settings.automove) save('automove', false);
+        S.stopNote = {t: Date.now(), text};
+        S.job++;
+        S.actedSig = '';
+        S.forceAgain = true;
+        panel.refresh();
+        panel.setStatus(text, null, true);
     }
 
     function analyze(rd, obs) {
@@ -2129,7 +2669,7 @@
         panel.setStatus(S.thinkMsg);
         const ctx = {
             fen: obs.fen, board: rd.board.slice(), turn: obs.turn, seen, meter,
-            opts: {think: settings.think, elo: eloNumber(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws}
+            opts: {think: settings.thinkLevel, elo: eloNumber(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws}
         };
         const sig = rd.board.join('');
         decide(ctx).then((res) => {
@@ -2191,6 +2731,10 @@
 
     function tick() {
         if (S.closed) return;
+        if (settings.automove) {
+            const pol = automove.policy();
+            if (!pol.ok) stopAuto('Auto move turned itself OFF: ' + pol.why);
+        }
         S.polls = (S.polls || 0) + 1;
         let delayMs = S.everFound ? 150 : Math.min(8000, 1500 + S.polls * 400);          // a page without a board is looked at less and less often
         try {
@@ -2263,7 +2807,7 @@
     };
 
     try {
-        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') window.__chessHelperDebug.readBoard = readBoard;      // for the tests
+        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; }      // for the tests
     } catch (e) { /* not available */ }
 
     if (window.top !== window.self) {                                // inside a frame: only act when this frame holds a chess board

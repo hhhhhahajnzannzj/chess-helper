@@ -1,11 +1,12 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, automove: false,
+        enabled: true, side: 'auto', thinkLevel: 2, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
-    const THINK_MS = [500, 1200, 3500];
-    const THINK_NAMES = ['Fast', 'Normal', 'Deep'];
+    const THINK_MS = [150, 500, 1200, 3500];
+    const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
+    const BLOCK_NAMES = ['OFF', 'Dim', 'Black'];
     const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
     const SF_FILES = [
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
@@ -50,9 +51,14 @@
         if (typeof v !== typeof DEFAULTS[k] && DEFAULTS[k] !== null) v = DEFAULTS[k];
         settings[k] = v;
     }
+    if (store.get('thinkLevel', null) === null) {                       // from version 2.1 and older: Fast/Normal/Deep were 0/1/2, Instant is new at 0
+        const old = store.get('think', null);
+        if (typeof old === 'number' && old >= 0 && old <= 2) settings.thinkLevel = old + 1;
+    }
+    settings.automove = false;                                         // Auto move starts OFF on every page (it is never remembered)
     const save = (k, v) => {
         settings[k] = v;
-        store.set(k, v);
+        if (k !== 'automove') store.set(k, v);
     };
     /** The typed elo as a number (0 = none typed or off). */
     const eloNumber = () => {

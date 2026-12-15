@@ -16,6 +16,9 @@
         out.push(SF_NAME + ': ' + (Engines.sf.note || 'not started yet'));
         out.push(PAT_NAME + ': ' + (Engines.pat.note || 'not started yet'));
         out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like keeps it at ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
+        const pol = automove.policy();
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : 'not allowed. ' + pol.why));
+        for (const l of automove.log.slice(-6)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
         return out;
     }
@@ -31,6 +34,10 @@
 
     function say(text, move, warn) {
         S.thinking = false;
+        if (S.stopNote && Date.now() - S.stopNote.t < 30000) {                      // Auto move turned itself OFF a moment ago: the reason stays under every new message
+            text = (text ? text + '\n' : '') + S.stopNote.text;
+            warn = true;
+        }
         S.lastText = text;
         S.lastMove = move;
         panel.setStatus(text, move, warn);
@@ -44,20 +51,28 @@
     }
     /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
     const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
+    panel.autoPolicy = () => automove.policy();
 
     /**
-     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board is
-     * still the same, then plays the move and checks that the board really changed. One try for each position.
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the page is
+     * still one where Auto move is allowed and that the board is still the same, then plays the move and checks that the board really
+     * changed. One try for each position; never two moves at the same time.
      */
     function maybeAutoMove(my, sig, ctx, res, mv, obs) {
         if (!settings.automove || !settings.enabled || S.closed) return;
         if (obs.turn !== S.mine) return;                                                       // never for the opponent's turn
+        const pol = automove.policy();
+        if (!pol.ok) {
+            stopAuto('Auto move turned itself OFF: ' + pol.why);
+            return;
+        }
         if (S.guessed) {
             sayAuto('Auto move waits: I am not sure whose turn it is. Set "My piece" to White or Black.', true);
             return;
         }
         const key = sig + obs.turn;
         if (S.autoKey === key) return;
+        if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
         const wait = settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
         sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
@@ -80,7 +95,9 @@
             }
             S.autoBusy = false;
             if (S.closed) return;
-            if (r.ok) {
+            if (r.refused) {
+                stopAuto('Auto move turned itself OFF. ' + r.reason);
+            } else if (r.ok) {
                 // the page usually showed the new position already ("Waiting for the opponent"): the line is added under that text
                 const line = 'Auto move: played (' + r.how + ').';
                 S.autoNote = {t: Date.now(), text: line};
@@ -89,7 +106,18 @@
             } else if (my === S.job) {
                 sayAuto('Auto move: ' + r.reason, true);
             }
+            updateDebug();
         }, wait);
+    }
+    /** Turns Auto move OFF (the page is not one where it may play) and says why. */
+    function stopAuto(text) {
+        if (settings.automove) save('automove', false);
+        S.stopNote = {t: Date.now(), text};
+        S.job++;
+        S.actedSig = '';
+        S.forceAgain = true;
+        panel.refresh();
+        panel.setStatus(text, null, true);
     }
 
     function analyze(rd, obs) {
@@ -100,7 +128,7 @@
         panel.setStatus(S.thinkMsg);
         const ctx = {
             fen: obs.fen, board: rd.board.slice(), turn: obs.turn, seen, meter,
-            opts: {think: settings.think, elo: eloNumber(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws}
+            opts: {think: settings.thinkLevel, elo: eloNumber(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws}
         };
         const sig = rd.board.join('');
         decide(ctx).then((res) => {
@@ -162,6 +190,10 @@
 
     function tick() {
         if (S.closed) return;
+        if (settings.automove) {
+            const pol = automove.policy();
+            if (!pol.ok) stopAuto('Auto move turned itself OFF: ' + pol.why);
+        }
         S.polls = (S.polls || 0) + 1;
         let delayMs = S.everFound ? 150 : Math.min(8000, 1500 + S.polls * 400);          // a page without a board is looked at less and less often
         try {
@@ -234,7 +266,7 @@
     };
 
     try {
-        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') window.__chessHelperDebug.readBoard = readBoard;      // for the tests
+        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; }      // for the tests
     } catch (e) { /* not available */ }
 
     if (window.top !== window.self) {                                // inside a frame: only act when this frame holds a chess board

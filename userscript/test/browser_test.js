@@ -145,7 +145,7 @@ async function newPage(browser, host, html, opts = {}) {
         if (u.hostname === 'lichess.org' && u.pathname.startsWith('/api/cloud-eval')) {
             return route.fulfill({status: 200, headers: {...cors, 'content-type': 'application/json'}, body: JSON.stringify({fen: u.searchParams.get('fen'), depth: 30, pvs: [{moves: 'e2e4 e7e5', cp: 20}]})});
         }
-        if (u.hostname === host && u.pathname === '/') {
+        if (u.hostname === host && u.pathname === (opts.path || '/')) {
             const headers = {'content-type': 'text/html; charset=utf-8'};
             if (opts.csp) headers['content-security-policy'] = opts.csp;
             return route.fulfill({status: 200, headers, body: html});
@@ -154,7 +154,7 @@ async function newPage(browser, host, html, opts = {}) {
         return route.fulfill({status: 404, body: ''});
     });
     await page.addInitScript(SHIM);
-    await page.goto('https://' + host + '/');
+    await page.goto('https://' + host + (opts.path || '/'));
     return {ctx, page, errors};
 }
 
@@ -242,12 +242,12 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
         ok(/Human-Like/.test(s) && MV.test(s), 'Human-Like answers: ' + JSON.stringify(s.split('\n').slice(0, 2)));
         await mark(page);
         await typeElo(page, '1400');
-        s = await waitStatus(page, /elo 1400/, 60000);
-        ok(/elo 1400/.test(s), 'Human-Like uses the typed elo');
+        s = await waitStatus(page, /rating 1400/, 60000);
+        ok(/rating 1400/.test(s), 'Human-Like uses the typed elo (rating 1400)');
         await mark(page);
-        await clickBtn(page, 'Human-Like');                                              // OFF with elo 1400: the elo alone
-        s = await waitStatus(page, /Elo 1400/, 60000);
-        ok(/Elo 1400/.test(s), 'elo alone: ' + JSON.stringify(s.split('\n')[0]));
+        await clickBtn(page, 'Human-Like');                                              // OFF with elo 1400: the elo is ignored, the real engine move
+        s = await waitStatus(page, /The best move/, 60000);
+        ok(/The best move/.test(s) && !/rating/.test(s), 'Human-Like OFF: the typed elo is ignored, the real engine move: ' + JSON.stringify(s.split('\n')[0]));
         await typeElo(page, '');                                                          // elo empty + Human-Like off = the real engine
         await mark(page);
         s = await waitStatus(page, /The best move/, 60000);
@@ -309,8 +309,38 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             const fenOf = (pg) => pg.evaluate(() => window.cur.fen);
             const movesOf = (pg) => pg.evaluate(() => window.__moves || 0);
             const turnOnAuto = async (pg) => { pg.once('dialog', (d) => d.accept()); await clickBtn(pg, 'Auto move'); };
+
+            console.log('Auto move: only against the computer, offline, in puzzles and on analysis boards');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/game/live/123456'}));
+            const dl = [];
+            page.on('dialog', async (d) => { dl.push(d.message()); await d.dismiss(); });
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Auto move');
+            s = await status(page);
+            ok(dl.length === 0 && /Auto move stays OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move')), 'a live game on chess.com: Auto move refuses to turn on and asks nothing: ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            await page.waitForTimeout(1500);
+            ok((await movesOf(page)) === 0, 'and plays nothing');
+            await ctx.close();
+
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            ok(/ON/.test(await btnText(page, 'Auto move')), 'on the computer page it turns on');
+            await page.waitForTimeout(100);
+            await page.evaluate(() => history.pushState(null, '', '/game/live/777'));                 // the site moves to a live game without reloading the page
+            s = await waitStatus(page, /turned itself OFF/, 15000);
+            ok(/turned itself OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move')), 'the page turned into a live game: Auto move turns itself OFF: ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            const mv0 = await movesOf(page);
+            await page.waitForTimeout(2500);
+            ok((await movesOf(page)) === mv0, 'and plays nothing more');
+            await ctx.close();
+
             console.log('Auto move: it is OFF at the start and asks first');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
             const dialogs = [];
             page.on('dialog', async (d) => { dialogs.push(d.message()); await d.dismiss(); });
             await page.evaluate((s) => window.eval(s), SCRIPT);
@@ -336,11 +366,24 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await page.evaluate(() => setPos('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2', ['57', '55'], false));
             for (let i = 0; i < 240 && (await movesOf(page)) < 2; i++) await page.waitForTimeout(250);
             ok((await movesOf(page)) === 2, 'my next turn: played again');
+            const dbgA = await debugText(page);
+            ok(/Auto move: ON · this page: allowed \(a game against the computer\)/.test(dbgA) && /auto: .*plan: [a-h][1-8][a-h][1-8] on a chess\.com board, White at the bottom/.test(dbgA) && /auto: .*click: sent/.test(dbgA), 'the debug lines show the page check and the log: ' + JSON.stringify(dbgA.split('\n').filter((l) => /auto/i.test(l)).slice(0, 3)).slice(0, 200));
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'Auto move: no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
 
+            console.log('Auto move: Black at the bottom (a flipped board)');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', ['52', '54'], true));
+            s = await waitStatus(page, /Move the/, 60000);
+            await turnOnAuto(page);
+            s = await waitStatus(page, /Auto move: (played|The page)/, 60000);
+            const fl = await page.evaluate(() => ({last: window.__last, moves: window.__moves, fen: window.cur.fen}));
+            ok(/Auto move: played \(click\)/.test(s) && fl.moves === 1 && fl.last && /^[a-h][78]$/.test(fl.last[0]) && /^[a-h][3-6]$/.test(fl.last[1]) && fl.fen.split(' ')[1] === 'w', 'Black at the bottom: a Black move ' + (fl.last && fl.last.join('')) + ' was played, the board shows it: ' + fl.fen.split(' ')[0]);
+            await ctx.close();
+
             console.log('Auto move: a page that only understands dragging');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('drag')));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('drag'), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
@@ -350,7 +393,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await ctx.close();
 
             console.log('Auto move: a phone page that only understands touch');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('touch'), {hasTouch: true}));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('touch'), {hasTouch: true, path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
@@ -360,7 +403,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await ctx.close();
 
             console.log('Auto move: a page that ignores everything');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('deaf')));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('deaf'), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
@@ -372,7 +415,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await ctx.close();
 
             console.log('Auto move: Human-Like waits a human time; the helper window must not cover the board');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
@@ -387,7 +430,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             ok((await movesOf(page)) === 1, 'and then plays');
             await ctx.close();
 
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click')));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
@@ -398,7 +441,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await ctx.close();
 
             console.log('Auto move: promotion');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click', true)));
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click', true), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate(() => setPos('8/4P1k1/8/8/8/8/8/4K3 w - - 0 1', ['88', '77'], false));
             s = await waitStatus(page, /Move the/, 60000);

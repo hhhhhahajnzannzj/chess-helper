@@ -29,10 +29,16 @@
                 } finally {
                     if (eng.crashed && Engines[kind] && Engines[kind].engine === eng) Engines.retry(kind);       // a crashed engine is replaced by a fresh one next time
                 }
+                if (res && res.none) {
+                    const g = new Error('the position has no legal move');
+                    g.gameOver = true;
+                    throw g;
+                }
                 if (!res || !res.best) throw new Error('no move came back');
                 if (errors.length) trail.push(errors.join(' | '));
                 return {res, engine: eng.label, kind};
             } catch (e) {
+                if (e && e.gameOver) throw e;
                 errors.push((kind === 'sf' ? SF_NAME : kind === 'pat' ? PAT_NAME : 'Lichess cloud') + ': ' + errText(e));
             }
         }
@@ -44,15 +50,31 @@
      * @returns {move, kind, note, cp, mate, engine, accuracy}
      */
     async function decide(ctx) {
+        try {
+            return await decideInner(ctx);
+        } catch (e) {
+            if (e && e.gameOver) return {move: null, gameOver: kingAttacked(ctx.board, ctx.turn) ? 'mate' : 'stalemate', kind: 'over', note: '', cp: null, mate: null, pv: null, accuracy: null, trail: []};
+            throw e;
+        }
+    }
+
+    /** The think time after the clock: the less time is left, the less the engine thinks (null = the clock is not known). */
+    function thinkTime(base, timeLeft) {
+        if (timeLeft === null || timeLeft === undefined || !(timeLeft >= 0)) return base;
+        return Math.max(80, Math.min(base, Math.round(timeLeft * 1000 / 35)));
+    }
+
+    async function decideInner(ctx) {
         const o = ctx.opts, board = ctx.board;
-        const T = THINK_MS[Math.max(0, Math.min(2, o.think))];
-        const elo = o.elo;
+        const low = o.timeLeft !== null && o.timeLeft !== undefined && o.timeLeft < 8;             // almost no time: the best move, as fast as possible
+        const T = thinkTime(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, o.think))], o.timeLeft);
+        const human = o.human && !low;
+        const elo = human ? o.elo : 0;
         const trail = [];
-        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, accuracy: null, trail}, extra || {});
+        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, pv: line && line.pv ? line.pv : null, accuracy: null, trail}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
-        const weakened = o.human || elo > 0;
-        if (o.aggressive && !weakened) {
+        if (o.aggressive && !human) {
             let pat = null, sf = null;
             try {
                 pat = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}, trail);
@@ -92,44 +114,45 @@
             return done(pick.move, ck ? 'attack' : 'best', 'Aggressive: Patricia 5.1 alone (Stockfish 19 could not start)', pick, {engine: PAT_NAME});
         }
 
-        // ---- the normal, the elo and the Human-Like paths all start from the same list of candidate moves
-        const weak = elo > 0 && elo < 1000;
-        // Human-Like needs room to play less accurately: when the game so far is above the 70-85 % band it looks at many more moves
-        const above = o.human && ctx.meter.n >= 3 && ctx.meter.mean() > ACC.HIGH - 4;
-        const multipv = weakened ? (above ? 32 : (weak ? 24 : 16)) : (o.avoidDraws ? 4 : 3);
+        // ---- the normal and the Human-Like paths start from the same list of candidate moves
+        const multipv = human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3));
         let patMove = null;
-        if (o.aggressive) {                                                              // Aggressive + Human-Like / elo: Patricia's attacking idea gets a bigger chance
+        if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
                 const pr = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}, trail);
                 const pm = pr.res.lines.map(toCand).filter((c) => c.mate > 0).sort((x, y) => x.mate - y.mate)[0];
                 if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pr.res.lines[0], {engine: pr.engine});
                 patMove = pr.res.best;
             } catch (e) {
+                if (e && e.gameOver) throw e;
                 trail.push('Aggressive mode: ' + errText(e));
             }
         }
-        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: weakened ? Math.round(T * (above ? 1.6 : 1.3)) : T, multipv}, trail);
-        const lines = got.res.lines;
-        const cands = lines.map(toCand);
+        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: human ? Math.round(T * 1.15) : T, multipv}, trail);
+        let lines = got.res.lines;
+        let cands = lines.map(toCand);
+        if (human && lines.length >= 3 && winPct(lineScore(lines[0])) >= 78 && ctx.meter.n >= 2 && ctx.meter.mean() > ACC.HIGH - 3) {
+            try {                                                                      // clearly winning and too accurate so far: a wider list has room for a bigger (still safe) slip
+                const wide = await runEngines(['sf', 'pat'], {fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: 20}, trail);
+                if (wide.res.lines.length > lines.length) {
+                    lines = wide.res.lines;
+                    cands = lines.map(toCand);
+                }
+            } catch (e) {
+                if (e && e.gameOver) throw e;
+            }
+        }
         const mateC = cands.filter((c) => c.mate > 0).sort((a, b) => a.mate - b.mate)[0];
         if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
-        if (o.human) {
+        if (human) {
             const boost = o.aggressive ? (m) => (m === patMove ? 2.2 : 1) * (givesCheck(board, m) ? 1.3 : 1) : null;
             const p = humanPick(board, cands, elo, ctx.meter, rnd, boost);
-            const l = lines[p.index];
+            const l = lines[p.index] || lines[0];
             return done(l.move, p.index === 0 ? 'best' : 'human',
-                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (elo ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a move a person could play'),
+                (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (rating ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a small slip that does not cost the game'),
                 l, {engine: got.engine + (patMove ? ' + ' + PAT_NAME : ''), accuracy: p.accuracy});
-        }
-        if (elo > 0) {
-            let i = strengthPick(cands, elo, rnd);
-            if (o.aggressive && patMove) {                                                // Aggressive: Patricia's attacking move wins ties against the noisy pick
-                const pi = lines.findIndex((l) => l.move === patMove);
-                if (pi >= 0 && lineScore(lines[pi]) >= lineScore(lines[i]) - 40) i = pi;
-            }
-            return done(lines[i].move, i === 0 ? 'best' : 'human', (o.aggressive ? 'Aggressive + ' : '') + 'Elo ' + elo + ': ' + (i === 0 ? 'the best move this time' : 'a human-like slip at this elo'), lines[i], {engine: got.engine + (patMove ? ' + ' + PAT_NAME : '')});
         }
         let pick = 0, note = 'The best move';
         if (o.avoidDraws && lines.length > 1) {                                           // better, and the best move repeats an old position: play on
@@ -143,6 +166,7 @@
                 }
             }
         }
+        if (low && o.human) note = 'Low clock: the best move, as fast as possible';
         return done(lines[pick].move, 'best', note, lines[pick], {engine: got.engine});
     }
 

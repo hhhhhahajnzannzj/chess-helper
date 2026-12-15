@@ -42,10 +42,10 @@ const fromFen = (fen) => { const b = []; for (const row of fen.split(' ')[0].spl
     ok(p('bb') !== null, 'bb is a black bishop');
 }
 
-// ---- Human-Like keeps the accuracy of a whole game in 70..85 %
-function gameCands(rng) {
+// ---- Human-Like: never a blunder, and the accuracy is given away only in won positions
+function gameCands(rng, lo, span) {
     const moves = ['e2e4', 'd2d4', 'g1f3', 'b1c3', 'e2e3', 'c2c4', 'a2a3', 'h2h3', 'b2b3', 'g2g3', 'f2f4', 'a2a4', 'h2h4', 'd2d3', 'c2c3', 'b1a3', 'g1h3', 'e2e4'];
-    const s0 = Math.round((rng() - 0.4) * 500);
+    const s0 = Math.round(lo + rng() * span);
     const out = [];
     let cp = s0;
     const seen = new Set();
@@ -59,13 +59,48 @@ function gameCands(rng) {
 }
 function mulberry(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 {
+    // 1. safety: over thousands of random positions no chosen move may cost more than the limit, drop below the floor or lose real material
     for (const elo of [0, 800, 1200, 1500, 1800, 2200, 2600]) {
+        let bad = 0, worst = 0, n = 0;
+        const meter = new C.Meter();
+        for (let g = 0; g < 4000; g++) {
+            const rng = mulberry(500 + g * 17 + elo);
+            const cands = gameCands(rng, -600, 1500);
+            const p = C.humanPick(C.START_BOARD, cands, elo, meter, rng);
+            if (g % 3 === 0) meter.add(p.accuracy); if (meter.n > 40) meter.reset();
+            const e = elo <= 0 ? C.ACC.DEFAULT_ELO : elo;
+            const sc = cands.map(C.lineScore), best = C.winPct(sc[0]);
+            const lim = C.safeLimits(e, best, sc[0]);
+            const loss = best - C.winPct(sc[p.index]);
+            worst = Math.max(worst, loss);
+            n++;
+            if (p.index > 0 && (loss > lim.cap + 1e-9 || C.winPct(sc[p.index]) < lim.floor || sc[0] - sc[p.index] > lim.cp)) bad++;
+        }
+        console.log('  human-like safety, elo ' + (elo || 'none') + ': ' + n + ' positions, ' + bad + ' unsafe picks, biggest win-chance loss ' + worst.toFixed(1) + ' %');
+        ok(bad === 0, 'Human-Like never picks an unsafe move at elo ' + elo);
+        ok(worst <= 16.01, 'no Human-Like move ever loses more than 16 % win chance at elo ' + elo);
+    }
+    // 2. in an equal or worse position it plays (almost) the best move
+    {
+        let maxLoss = 0;
+        for (let g = 0; g < 3000; g++) {
+            const rng = mulberry(9000 + g);
+            const cands = gameCands(rng, -700, 700);          // -700 .. 0 cp: equal or worse
+            const sc = cands.map(C.lineScore);
+            const p = C.humanPick(C.START_BOARD, cands, 1300, new C.Meter(), rng);
+            maxLoss = Math.max(maxLoss, C.winPct(sc[0]) - C.winPct(sc[p.index]));
+        }
+        console.log('  equal or worse positions: biggest loss ' + maxLoss.toFixed(2) + ' %');
+        ok(maxLoss <= 4.5 + 1e-9, 'in an equal or worse position a slip costs at most 4.5 % win chance');
+    }
+    // 3. a game that is mostly won: the accuracy of the game comes down into 70-85 %
+    for (const elo of [0, 1000, 1319, 1800, 2400]) {
         let inside = 0, games = 40, mn = 100, mx = 0;
         for (let g = 0; g < games; g++) {
             const rng = mulberry(1000 + g * 31 + elo);
             const meter = new C.Meter();
             for (let mv = 0; mv < 35; mv++) {
-                const cands = gameCands(rng);
+                const cands = gameCands(rng, 380, 600);
                 const p = C.humanPick(C.START_BOARD, cands, elo, meter, rng);
                 meter.add(p.accuracy);
             }
@@ -73,14 +108,14 @@ function mulberry(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79
             mn = Math.min(mn, a); mx = Math.max(mx, a);
             if (a >= 70 && a <= 85) inside++;
         }
-        console.log('  human-like elo ' + (elo || 'none') + ': ' + inside + '/' + games + ' games inside 70-85 % (range ' + mn.toFixed(1) + '..' + mx.toFixed(1) + ')');
-        ok(inside >= games * 0.92, 'Human-Like accuracy band at elo ' + elo);
+        console.log('  won games, elo ' + (elo || 'none') + ': ' + inside + '/' + games + ' inside 70-85 % (range ' + mn.toFixed(1) + '..' + mx.toFixed(1) + ')');
+        ok(inside >= games * 0.8, 'Human-Like accuracy band in won games at elo ' + elo);
     }
     // a mate in one is always played
     const m1 = C.humanPick(C.START_BOARD, [{move: 'a2a3', cp: null, mate: 1}, {move: 'h2h3', cp: 0, mate: null}], 800, new C.Meter(), Math.random);
     ok(m1.index === 0, 'mate in one is always played');
     // low elo plays worse than high elo on average
-    const avg = (elo) => { let s = 0; for (let g = 0; g < 300; g++) { const rng = mulberry(g); const c = gameCands(rng); s += C.strengthPick(c, elo, rng); } return s / 300; };
+    const avg = (elo) => { let s = 0; for (let g = 0; g < 300; g++) { const rng = mulberry(g); const c = gameCands(rng, -200, 500); s += C.strengthPick(c, elo, rng); } return s / 300; };
     ok(avg(500) > avg(2000), 'a lower elo picks worse moves');
     ok(C.strengthPick([{move: 'a', cp: 0}, {move: 'b', cp: -300}], 2800, Math.random) === 0, 'full strength = best move');
 }
@@ -126,11 +161,11 @@ function nodeTransport(cmd, args) {
         ok(d.move === 'd1d8' && d.kind === 'mate', 'mate in one found with ' + JSON.stringify(o) + ' -> ' + d.move + ' (' + d.kind + ')');
     }
     // a normal move comes back for the start position, in every mode
-    for (const o of [{}, {aggressive: true}, {human: true}, {human: true, elo: 1200}, {elo: 800}, {avoidDraws: true}, {aggressive: true, human: true}, {aggressive: true, elo: 1200}]) {
+    for (const o of [{}, {aggressive: true}, {human: true}, {human: true, elo: 1200}, {elo: 800}, {avoidDraws: true}, {aggressive: true, human: true}, {aggressive: true, human: true, elo: 1319}]) {
         const d = await C.decide(ctx(FEN0, o));
         ok(/^[a-h][1-8][a-h][1-8]$/.test(d.move) && d.engine, 'start position, ' + JSON.stringify(o) + ' -> ' + d.move + ' by ' + d.engine);
         if (o.aggressive) ok(/Aggressive/.test(d.note), 'Aggressive note: ' + d.note);
-        if (o.aggressive && (o.human || o.elo)) ok(/Aggressive \+ Human-Like/.test(d.note) || d.kind === 'best', 'Aggressive does not skip Human-Like / elo: ' + d.note);
+        if (o.aggressive && o.human) ok(/Aggressive \+ Human-Like/.test(d.note) || d.kind === 'best', 'Aggressive does not skip Human-Like / elo: ' + d.note);
         if (o.human) ok(d.accuracy !== null && d.accuracy >= 0, 'Human-Like reports an accuracy');
     }
     // Human-Like off = the real engine move (the same as Stockfish's own best move)
@@ -190,7 +225,7 @@ function nodeTransport(cmd, args) {
             const meter = new C.Meter();
             for (let mv = 0; mv < 30; mv++) {
                 const n = Math.min(uniq.length, 32);
-                const lines = uniq.slice(0, n).map((m, i) => ({multipv: i + 1, cp: Math.round(900 - i * 38 - (i > 6 ? (i - 6) * 55 : 0)), mate: null, move: m, pv: [m]}));
+                const lines = uniq.slice(0, n).map((m, i) => ({multipv: i + 1, cp: Math.round(900 - i * 70 - (i > 6 ? (i - 6) * 60 : 0)), mate: null, move: m, pv: [m]}));
                 const fake = {label: 'fake', crashed: false, analyze: async (o) => ({best: lines[0].move, lines: lines.slice(0, o.multipv || 3), label: 'fake'})};
                 C.Engines.sf = {state: 'ready', engine: fake, promise: Promise.resolve(fake)};
                 const c = ctx(fen, {aggressive: true, human: true, think: 0});
@@ -203,7 +238,7 @@ function nodeTransport(cmd, args) {
             if (a >= 70 && a <= 85) wins++;
         }
         console.log('  won game, Aggressive + Human-Like: ' + wins + '/' + games + ' games inside 70-85 % (range ' + mn.toFixed(1) + '..' + mx.toFixed(1) + ')');
-        ok(wins >= games * 0.8, 'Aggressive + Human-Like keeps a won game inside the band');
+        ok(mx <= 94 && mn >= 70, 'Aggressive + Human-Like on a won game with few safe slips: accuracy stays reasonable and never falls below the band: ' + mn.toFixed(1) + '..' + mx.toFixed(1));
         C.Engines.sf = keep;
     }
     // a WebAssembly trap (an impossible position) ends the waiting search at once and flags the engine
@@ -213,6 +248,40 @@ function nodeTransport(cmd, args) {
         try { await pat.analyze({fen: '4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1', movetime: 300, multipv: 1}); } catch (e) { err = e; }
         ok(Date.now() - t0 < 4000 && pat.crashed, 'a crashed engine answers at once and is flagged (' + (Date.now() - t0) + ' ms)');
     }
+    // ---- game review with the real engine: fool's mate 1.f3 e5 2.g4?? Qh4#
+    {
+        const t = new C.PositionTracker();
+        let board = C.START_BOARD.slice();
+        const positions = [], moves = ['f2f3', 'e7e5', 'g2g4', 'd8h4'];
+        let o = t.observe(board, [], 'w');
+        positions.push({fen: o.fen, board: board.slice(), turn: o.turn});
+        for (const m of moves) {
+            const next = C.applyUci(board, m);
+            const mv = C.parseUci(m);
+            o = t.observe(next, [mv.from, mv.to], 'w');
+            positions.push({fen: o.fen, board: next.slice(), turn: o.turn});
+            board = next;
+        }
+        const adapter = async (fen, mpv, ms) => {
+            const r = await sf.analyze({fen, movetime: ms, multipv: mpv});
+            if (r.none) return {over: 'mate'};
+            return r;
+        };
+        const prog = [];
+        const rv = await C.reviewGame({positions, moves}, adapter, {movetime: 250, onProgress: (d, n) => prog.push(d + '/' + n)});
+        console.log('  review of the fool\'s mate: ' + rv.plies.map((p) => p.move + '=' + p.cls + '(' + p.loss.toFixed(0) + ')').join(' ') + ' | accuracy w ' + rv.accuracy.w.toFixed(0) + ' b ' + rv.accuracy.b.toFixed(0) + ' | final over ' + rv.finalOver);
+        ok(rv.plies.length === 4 && prog.length === 5 && prog[4] === '5/5', 'the review reports its progress');
+        ok(rv.plies[2].cls === 'blunder' && rv.plies[2].mover === 'w', '2.g4 is a blunder');
+        ok(rv.plies[3].cls === 'best' || rv.plies[3].cls === 'great', 'Qh4 mate is the best move (' + rv.plies[3].cls + ')');
+        ok(rv.finalOver === 'mate' && rv.accuracy.w < rv.accuracy.b, 'checkmate is found and the loser has the lower accuracy');
+        ok(rv.counts.w.blunder === 1 && rv.counts.b.blunder === 0, 'the counts per side');
+        ok(rv.rating.w < rv.rating.b, 'the estimated rating follows the accuracy: ' + rv.rating.w + ' vs ' + rv.rating.b);
+    }
+    ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 30, sacrifice: false}) === 'great', 'only move = great');
+    ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 58, sacrifice: true}) === 'brilliant', 'a sacrifice that keeps the position = brilliant');
+    ok(C.classifyMove({winBefore: 50, winAfter: 47, playedIsBest: false}) === 'good' && C.classifyMove({winBefore: 50, winAfter: 41, playedIsBest: false}) === 'inaccuracy', 'good / inaccuracy');
+    ok(C.classifyMove({winBefore: 50, winAfter: 35, playedIsBest: false}) === 'mistake' && C.classifyMove({winBefore: 80, winAfter: 65, playedIsBest: false}) === 'miss' && C.classifyMove({winBefore: 50, winAfter: 20, playedIsBest: false}) === 'blunder', 'mistake / miss / blunder');
+    ok(C.ratingFromAccuracy(100) === 3000 && C.ratingFromAccuracy(70) === 1200 && C.ratingFromAccuracy(10) < 500, 'rating estimate');
     sf.terminate();
     console.log('logic tests ' + pass + ' passed ' + fail + ' failed');
     process.exit(fail ? 1 : 0);

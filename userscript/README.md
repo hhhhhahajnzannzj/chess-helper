@@ -21,16 +21,20 @@ Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This s
 
 Not tried on the live sites or in a real userscript manager.
 
-## Auto move (new in 2.1)
+## Auto move (back in 2.2, with a page check)
 
-* The button "Auto move" is OFF at the start. When you tap it, the script asks first; it turns on only after you say yes.
-* It plays the suggested move on the page by itself, **only on your own turn**: it clicks the piece, then the square. If the page ignores clicks it tries dragging the piece, then a touch tap. After each try it looks at the board again and counts the move as played only when the board really changed.
+* **Only where it is allowed.** Auto move plays only on offline / local boards (`file:` pages, `localhost`), chess.com games against the computer (`/play/computer`), puzzles, lessons, practice and analysis pages, Lichess puzzles and analysis boards, and Lichess games against the computer or a BOT account. On every other page, including every game against a person, it refuses: the button does not turn on, and if the page changes to such a game while it is ON (single-page sites) it turns itself OFF and says why. A page that is not recognised is refused.
+* The button "Auto move" is OFF at the start, and OFF again on every page load (it is never remembered). When you tap it, the script asks first; it turns on only after you say yes.
+* It plays the suggested move by itself, **only on your own turn**: it clicks the piece, then the square. If the page ignores clicks it tries dragging the piece, then a touch tap. After each try it looks at the board again and counts the move as played only when the board really changed (or when the computer has answered already).
+* One move is never sent twice: only one move is played at a time, the same move on the same position is not sent again within 5 seconds, and if the board changes between the two clicks (the opponent or you moved) the second click is not sent.
+* A board that is partly outside the window is scrolled into view first. The helper window must not cover the board squares (drag the window away); the script's own "block" layer is clicked through.
 * With Human-Like ON it waits a random time of 0.7 to 2.2 seconds first. Without it, 0.15 to 0.4 seconds.
-* It makes one try for each position. If the page does not accept the clicks, the window says so and you play the move yourself (the arrow still shows it).
+* Debug log: with "Hide debug" OFF the window shows the page check and the last lines of the Auto move log (the plan, the squares it clicks, which way was tried, what the board did). The same lines go to the browser console as "debug" messages.
 * Promotion: it chooses the piece in the page's promotion box (queen when the engine says queen). If the box cannot be found it says so.
-* It does nothing when it is not sure whose turn it is (set "My piece"), and the helper window must not cover the board squares (drag the window away).
-* Fair play: use Auto move only against the computer, for practice or for analysis. Engine help or auto-play in a game against a person breaks the rules of chess websites and can get the account closed.
-* Not tried on the live sites: sites can check for real touches and refuse clicks made by a script. If that happens the window says "The page did not accept the clicks".
+* It does nothing when it is not sure whose turn it is (set "My piece").
+* **Why clicks failed on Lichess (the exact cause).** The Lichess board (the Chessground library) throws away every mouse or touch event that a script makes: its input code starts with `if (!(s.trustAllEvents || e.isTrusted)) return;` (chessground `drag.ts`), and a script can only make events with `isTrusted = false`. With that check switched off the same clicks play correctly for White and for Black at the bottom, so the coordinates, orientation and timing are right. A userscript cannot create real (trusted) input. On a Lichess game against the computer Auto move therefore first tries the page's own connection (`site.socket` / `lichess.socket`, the "move" message). This path is **not verified on the real Lichess** (it is tested only against a stand-in). On Lichess puzzles and analysis boards the clicks stay ignored: the arrow is shown, you play the move.
+* Chess.com: the clicks are made as a finger would make them; not verified on the live site (it may also refuse them).
+* Fair play: use Auto move only offline, in puzzles and against the computer. Engine help or auto-play in a game against a person breaks the rules of chess websites and can get the account closed.
 
 ## Human-Like with the Aggressive engine (fixed in 2.1)
 

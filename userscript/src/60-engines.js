@@ -168,8 +168,11 @@
                 this.t.post('position fen ' + req.fen);
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
-                const list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
-                return {best: best && best !== '(none)' ? best : (list[0] ? list[0].move : null), lines: list, label: this.label, depth: depthSeen};
+                let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
+                if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen};       // no legal move: checkmate or stalemate
+                if (!list.length) list = [{multipv: 1, cp: null, mate: null, pv: [mv], move: mv, depth: 0}];   // an engine that sent no info line: the move alone
+                return {best: mv, lines: list, label: this.label, depth: depthSeen};
             } catch (e) {
                 this.t.post('stop');
                 throw e;

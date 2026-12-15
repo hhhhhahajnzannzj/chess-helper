@@ -3,7 +3,7 @@
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['elo', 'Type your elo'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['howto', 'How to use']
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'], ['line', 'Show best line'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page.\n\n' +
         '• It reads the board and who has to move from the page. On YOUR turn the blue boxes and the arrow show the move; after you play it waits for your opponent.\n' +
@@ -11,12 +11,15 @@
         '• Human-Like: plays like a person of the elo you typed (empty = no elo) and keeps the accuracy of the whole game between 70 and 85 %. OFF = the real engine move.\n' +
         '• Type your elo: a weaker, human-like engine at that elo (without Human-Like it makes the slips only).\n' +
         '• My piece: Auto = the colour at the bottom of the board. Use White/Black if the page confuses it.\n' +
-        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). OFF at the start; it asks before it turns on. Only on your own turn. With Human-Like on it waits a random, human time first.\n' +
+        '• Best / Mid / Worst boxes: three colours on the board like a move quality guide: blue = the move to play, yellow = a middle move, red = the worst move, each with its win chance.\n' +
+        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on. Only on your own turn; Human-Like makes it wait a random, human time first.\n' +
+        '• Think time: Instant (about 0.15 s), Fast, Normal, Deep.\n' +
+        '• Block other squares: while a move is shown, every square except the two box squares is dimmed (Dim) or black (Black) and cannot be clicked, so you cannot misclick. When the board changes it is normal again. Tap the blocked area 4 times quickly, or turn the button OFF, to free it. Alt+H hides or shows the whole helper.\n' +
         '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
         'Fair play: use it for analysis, puzzles, practice and games against the computer.';
 
     const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
-        'Use it only against the computer, for practice or for analysis. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
+        'It works ONLY on offline boards, puzzles, analysis boards and games against the computer. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -117,7 +120,7 @@
                 f.appendChild(inp);
             }
             const sideName = {auto: 'Auto', w: 'White', b: 'Black'};
-            const r3 = row(shown('think') && btn('Think time: ' + THINK_NAMES[settings.think], false, () => { save('think', (settings.think + 1) % 3); changed(); }),
+            const r3 = row(shown('think') && btn('Think time: ' + THINK_NAMES[settings.thinkLevel], false, () => { save('thinkLevel', (settings.thinkLevel + 1) % THINK_NAMES.length); changed(); }),
                 shown('side') && btn('My piece: ' + sideName[settings.side], false, () => { save('side', settings.side === 'auto' ? 'w' : settings.side === 'w' ? 'b' : 'auto'); changed(); }));
             if (r3) f.appendChild(r3);
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
@@ -128,12 +131,15 @@
                         changed();
                         return;
                     }
-                    let yes = false, asked = false;
+                    const pol = api.autoPolicy ? api.autoPolicy() : {ok: false, why: 'Not available.'};
+                    if (!pol.ok) {                                                       // never against a person
+                        api.setStatus('Auto move stays OFF. It works only on offline boards, puzzles, analysis boards and games against the computer.\n' + pol.why, null, true);
+                        return;
+                    }
+                    let yes = false;
                     try {
                         yes = window.confirm(AUTO_NOTICE);
-                        asked = true;
-                    } catch (e) { /* this page does not allow dialogs */ }
-                    if (!asked) {                                              // no dialogs: show the notice and ask for a second tap
+                    } catch (e) {                                                        // a page that blocks dialogs: tap twice within 8 seconds
                         if (autoArmed && Date.now() - autoArmed < 8000) {
                             yes = true;
                         } else {
@@ -148,6 +154,9 @@
                     changed();
                 }));
             }
+            if (shown('three')) f.appendChild(btn('Best / Mid / Worst boxes: ' + (settings.three ? 'ON' : 'OFF'), settings.three, () => { save('three', !settings.three); changed(); }));
+            if (shown('block')) f.appendChild(btn('Block other squares: ' + BLOCK_NAMES[settings.block], settings.block > 0, () => { save('block', (settings.block + 1) % BLOCK_NAMES.length); changed(); }));
+            if (shown('line')) f.appendChild(btn('Show best line: ' + (settings.lineShown ? 'ON' : 'OFF'), settings.lineShown, () => { save('lineShown', !settings.lineShown); changed(); }));
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));

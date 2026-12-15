@@ -107,6 +107,29 @@
         }
 
         /**
+         * The FEN of a position that is predicted (after `uci` was played from `board`): the same castling and en-passant fields that
+         * observe() will produce when the page really shows it. Nothing is changed.
+         */
+        predictFen(board, uci, turn) {
+            const after = applyUci(board, uci);
+            const need = {K: [60, 'K', 63, 'R'], Q: [60, 'K', 56, 'R'], k: [4, 'k', 7, 'r'], q: [4, 'k', 0, 'r']};
+            let rights = '';
+            for (const key of ['K', 'Q', 'k', 'q']) {
+                const [ki, kc, ri, rc] = need[key];
+                if (!this.lost[key] && after[ki] === kc && after[ri] === rc) rights += key;
+            }
+            let ep = '-';
+            const mv = parseUci(uci);
+            if (mv) {
+                const pc = after[mv.to];
+                if ((pc === 'P' || pc === 'p') && fileOf(mv.from) === fileOf(mv.to) && Math.abs(rankOf(mv.from) - rankOf(mv.to)) === 2) {
+                    if ((pc === 'P') === (turn === 'b')) ep = sqName(idx(fileOf(mv.from), (rankOf(mv.from) + rankOf(mv.to)) / 2));
+                }
+            }
+            return {fen: boardToFen(after, turn, rights, ep), board: after};
+        }
+
+        /**
          * @param board  the 64 characters
          * @param last   indexes of the squares the page highlights as the last move (may be empty)
          * @param bottom the colour at the bottom of the screen ('w' or 'b')
@@ -170,6 +193,38 @@
             this.prev = board.slice();
             return {fen: boardToFen(board, this.turn, rights, this.ep), turn: this.turn, turnGuessed: this.turnGuessed};
         }
+    }
+
+    /**
+     * The move (UCI) that turns `prev` into `cur`, or null when it was not exactly one move (a jump, a take-back, another game).
+     */
+    function inferMove(prev, cur) {
+        const mover = moverOf(prev, cur);
+        if (!mover) return null;
+        const froms = [], tos = [];
+        for (let i = 0; i < 64; i++) {
+            if (prev[i] !== '.' && colorOf(prev[i]) === mover && prev[i] !== cur[i]) froms.push(i);
+            if (cur[i] !== '.' && colorOf(cur[i]) === mover && cur[i] !== prev[i]) tos.push(i);
+        }
+        for (const f of froms) {
+            for (const t of tos) {
+                if (f === t) continue;
+                const pc = prev[f];
+                let promo = '';
+                if ((pc === 'P' || pc === 'p') && (rankOf(t) === 7 || rankOf(t) === 0) && cur[t].toLowerCase() !== 'p') promo = cur[t].toLowerCase();
+                const uci = sqName(f) + sqName(t) + promo;
+                if (sameBoard(applyUci(prev, uci), cur)) return uci;
+            }
+        }
+        return null;
+    }
+
+    const PIECE_POINTS = {p: 1, n: 3, b: 3, r: 5, q: 9, k: 0};
+    /** Material of one colour in pawns (for the "brilliant" check of the game review). */
+    function materialOf(board, color) {
+        let m = 0;
+        for (const c of board) if (c !== '.' && colorOf(c) === color) m += PIECE_POINTS[c.toLowerCase()] || 0;
+        return m;
     }
 
     function boardToFen(board, turn, rights, ep) {
