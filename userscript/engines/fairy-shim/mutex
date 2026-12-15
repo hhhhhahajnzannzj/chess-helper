@@ -1,0 +1,17 @@
+// Stand-in for <mutex> (one thread: nothing to lock). libc++ for WebAssembly already has lock_guard, unique_lock and call_once; only the
+// mutex itself is missing.
+#pragma once
+#include <__mutex/lock_guard.h>
+#include <__mutex/once_flag.h>
+#include <__mutex/tag_types.h>
+#include <__mutex/unique_lock.h>
+namespace std {
+class mutex {
+   public:
+    constexpr mutex() noexcept {}
+    void lock() {}
+    bool try_lock() { return true; }
+    void unlock() {}
+};
+class recursive_mutex : public mutex {};
+}  // namespace std
