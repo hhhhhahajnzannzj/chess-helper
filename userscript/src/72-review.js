@@ -1,8 +1,11 @@
 
     // ====================================================================== game review ("Analysis game"): every move rated like chess.com does
-    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'];
-    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
-    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
+    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'];
+    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
+    /** The colours of the review icons (the same ones chess.com uses) and of the three move colours on the board. */
+    const REVIEW_COLORS = {brilliant: '#1baca6', great: '#5c8bb0', best: '#81b64c', excellent: '#96bc4b', good: '#96af8b', book: '#a88865', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
+    const MOVE_COLORS = {best: '#22a7ff', mid: '#f5c518', worst: '#ff4d5e'};
+    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
      * Rates one move.
@@ -38,7 +41,7 @@
      * Reviews a whole game.
      * @param game       {positions: [{fen, board, turn}], moves: [uci]} (moves[i] leads from positions[i] to positions[i + 1])
      * @param analyzeFn  async (fen, multipv, movetime) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
-     * @param opts       {movetime, onProgress(done, total), cancel()}
+     * @param opts       {movetime, onProgress(done, total), cancel(), cached(pos) -> an earlier evaluation or null, isBook(pos, ply)}
      */
     async function reviewGame(game, analyzeFn, opts) {
         const o = opts || {};
@@ -47,7 +50,13 @@
         for (let i = 0; i <= n; i++) {
             if (o.cancel && o.cancel()) throw new Error('cancelled');
             const pos = game.positions[i];
-            const r = await analyzeFn(pos.fen, 2, o.movetime || 300);
+            const hit = o.cached ? o.cached(pos) : null;                     // a position that was searched deeply while playing is not searched again
+            if (hit) {
+                ev.push({over: null, win: hit.win, cp: hit.cp, mate: hit.mate, best: hit.best, second: hit.second, pv: hit.pv || []});
+                if (o.onProgress) o.onProgress(i + 1, n + 1);
+                continue;
+            }
+            const r = await analyzeFn(pos.fen, 2, o.movetime || 300, pos);
             if (r && r.over) {
                 ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: []});
             } else {
@@ -76,9 +85,10 @@
                 const d0 = materialOf(b0, mover) - materialOf(b0, opp), d2 = materialOf(b2, mover) - materialOf(b2, opp);
                 sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
             }
-            const cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
             const loss = Math.max(0, winBefore - winAfter);
-            const acc = moveAccuracy(loss);
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
+            if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
+            const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
             sums[mover] += acc;
             cnt[mover]++;
             counts[mover][cls]++;
@@ -87,5 +97,5 @@
         }
         const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
         const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
-        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over};
+        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
     }

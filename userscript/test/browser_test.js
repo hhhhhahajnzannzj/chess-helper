@@ -154,6 +154,7 @@ async function newPage(browser, host, html, opts = {}) {
         return route.fulfill({status: 404, body: ''});
     });
     await page.addInitScript(SHIM);
+    if (!opts.gambit) await page.addInitScript("try { if (localStorage.getItem('gm_gambit') === null) localStorage.setItem('gm_gambit', '0'); } catch (e) {}");
     await page.goto('https://' + host + (opts.path || '/'));
     return {ctx, page, errors};
 }
@@ -169,14 +170,19 @@ async function waitStatus(page, re, ms = 60000) {
 }
 const clickBtn = (page, label) => page.evaluate((l) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = [...r.querySelectorAll('button')].find((x) => x.textContent.indexOf(l) >= 0); if (!b) return false; b.click(); return true; }, label);
 const btnText = (page, label) => page.evaluate((l) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = [...r.querySelectorAll('button')].find((x) => x.textContent.indexOf(l) >= 0); return b ? b.textContent + '|' + b.className : null; }, label);
-const typeElo = (page, v) => page.evaluate((val) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = val; i.dispatchEvent(new Event('change')); }, v);
+const setRating = async (page, want) => { for (let k = 0; k < 8; k++) { const t = await btnText(page, 'Rating:'); if (t && t.indexOf(want) >= 0) return true; await clickBtn(page, 'Rating:'); await page.waitForTimeout(150); } return false; };
 const debugText = (page) => page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return r.getElementById('dbg').textContent; });
 const overlayInfo = (page, boardSel) => page.evaluate((sel) => {
     const svg = [...document.querySelectorAll('svg')].find((s) => s.getAttribute('viewBox') === '0 0 8 8');
     if (!svg) return null;
-    const rects = [...svg.querySelectorAll('rect')].map((r) => [Math.floor(+r.getAttribute('x')), Math.floor(+r.getAttribute('y'))]);
+    const cell = (r) => [Math.floor(+r.getAttribute('x')), Math.floor(+r.getAttribute('y'))];
+    const rects = [...svg.querySelectorAll('rect[data-box="best"]')].map(cell);
+    const boxes = {};
+    for (const r of svg.querySelectorAll('rect[data-box]')) (boxes[r.getAttribute('data-box')] = boxes[r.getAttribute('data-box')] || []).push(cell(r));
     const host = svg.parentElement.getBoundingClientRect(), b = document.querySelector(sel).getBoundingClientRect();
-    return {rects, polygons: svg.querySelectorAll('polygon').length, aligned: Math.abs(host.left - b.left) < 1.5 && Math.abs(host.top - b.top) < 1.5 && Math.abs(host.width - b.width) < 2.5};
+    return {rects, boxes, polygons: svg.querySelectorAll('polygon[data-arrow="best"]').length, allPolygons: svg.querySelectorAll('polygon').length,
+        pills: [...svg.querySelectorAll('[data-pill]')].map((g) => g.getAttribute('data-pill') + ':' + g.textContent), badges: [...svg.querySelectorAll('[data-badge]')].map((g) => g.getAttribute('data-badge')),
+        aligned: Math.abs(host.left - b.left) < 1.5 && Math.abs(host.top - b.top) < 1.5 && Math.abs(host.width - b.width) < 2.5};
 }, boardSel);
 const toSq = (cell, flipped) => { const [x, y] = cell; const f = flipped ? 7 - x : x, r = flipped ? y : 7 - y; return 'abcdefgh'[f] + (r + 1); };
 const MV = /Move the (\w+) (\w\d) (?:takes|to) (\w\d)/;
@@ -241,18 +247,18 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
         s = await waitStatus(page, /Human-Like|best move this time/, 60000);
         ok(/Human-Like/.test(s) && MV.test(s), 'Human-Like answers: ' + JSON.stringify(s.split('\n').slice(0, 2)));
         await mark(page);
-        await typeElo(page, '1400');
-        s = await waitStatus(page, /rating 1400/, 60000);
-        ok(/rating 1400/.test(s), 'Human-Like uses the typed elo (rating 1400)');
+        ok(await setRating(page, '1600 (set by hand)'), 'the Rating button cycles to 1600');
+        s = await waitStatus(page, /rating 1600/, 60000);
+        ok(/rating 1600/.test(s), 'Human-Like plays like the chosen rating (rating 1600)');
         await mark(page);
-        await clickBtn(page, 'Human-Like');                                              // OFF with elo 1400: the elo is ignored, the real engine move
+        await clickBtn(page, 'Human-Like');                                              // OFF with a rating chosen: the rating is ignored, the real engine move
         s = await waitStatus(page, /The best move/, 60000);
-        ok(/The best move/.test(s) && !/rating/.test(s), 'Human-Like OFF: the typed elo is ignored, the real engine move: ' + JSON.stringify(s.split('\n')[0]));
-        await typeElo(page, '');                                                          // elo empty + Human-Like off = the real engine
+        ok(/The best move/.test(s) && !/rating/.test(s), 'Human-Like OFF: the rating is ignored, the real engine move: ' + JSON.stringify(s.split('\n')[0]));
+        ok(await setRating(page, 'AUTO'), 'the Rating button goes back to AUTO');
         await mark(page);
         s = await waitStatus(page, /The best move/, 60000);
-        ok(/The best move/.test(s), 'elo empty and Human-Like off: the real engine move');
-        ok(await page.evaluate(() => localStorage.getItem('gm_human') === 'false' && localStorage.getItem('gm_elo') === '""'), 'settings are saved');
+        ok(/The best move/.test(s), 'rating AUTO and Human-Like off: the real engine move');
+        ok(await page.evaluate(() => localStorage.getItem('gm_human') === 'false' && localStorage.getItem('gm_rating') === '"auto"'), 'settings are saved');
         ok(await page.evaluate(() => getComputedStyle([...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot.getElementById('dbg')).display === 'none'), 'debug is hidden by default');
         await clickBtn(page, 'Hide debug');
         const dbg = await debugText(page);
@@ -304,11 +310,309 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, style + ': no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
+        // =============== the new features: three colours, icons, prediction, blocker, review
+        const preset = (pg, o) => pg.evaluate((o2) => { for (const k of Object.keys(o2)) localStorage.setItem('gm_' + k, JSON.stringify(o2[k])); }, o);
+        const squareXY = (f, r, flipped) => ({x: 60 + ((flipped ? 7 - f : f) + 0.5) * 60, y: 40 + ((flipped ? r : 7 - r) + 0.5) * 60});
+        const sqXY = (name, flipped) => squareXY('abcdefgh'.indexOf(name[0]), +name[1] - 1, flipped);
+        // applies a plain move (no castling, no en passant, no promotion) to a FEN: enough for the lines the tests walk through
+        const applySimple = (fen, from, to) => {
+            const [pl, turn, cast] = fen.split(' ');
+            const rows = pl.split('/').map((row) => { const out = []; for (const ch of row) { if (/\d/.test(ch)) for (let i = 0; i < +ch; i++) out.push('.'); else out.push(ch); } return out; });
+            const at = (sq) => rows[8 - +sq[1]]['abcdefgh'.indexOf(sq[0])];
+            const put = (sq, v) => { rows[8 - +sq[1]]['abcdefgh'.indexOf(sq[0])] = v; };
+            const pc = at(from); put(from, '.'); put(to, pc);
+            const placed = rows.map((r) => r.join('').replace(/\.+/g, (d) => d.length)).join('/');
+            return placed + ' ' + (turn === 'w' ? 'b' : 'w') + ' ' + cast + ' - 0 1';
+        };
+        const dataOf = (pg) => pg.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; return st ? {pre: !!(st.pre && st.pre.key), preText: st.pre ? st.pre.text : null, games: st.game ? st.game.moves.length : -1, evals: st.evals ? st.evals.size : -1} : null; });
+
+        if (want('three')) {
+            console.log('Best / Mid / Worst boxes: blue, yellow, red');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            let t0 = Date.now();
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.mid && ov.boxes.worst) break; await page.waitForTimeout(300); } while (Date.now() - t0 < 30000);
+            ok(ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst, 'all three kinds are drawn: ' + JSON.stringify(ov && Object.keys(ov.boxes)));
+            const cols = await page.evaluate(() => { const o = {}; for (const k of ['best', 'mid', 'worst']) { const r = document.querySelector('svg[viewBox="0 0 8 8"] rect[data-box="' + k + '"]'); o[k] = r ? r.getAttribute('stroke').toLowerCase() : null; } return o; });
+            ok(cols.best === '#22a7ff' && cols.mid === '#f5c518' && cols.worst === '#ff4d5e', 'Best is blue, Mid is yellow, Worst is red: ' + JSON.stringify(cols));
+            ok(ov && ov.pills.length === 3 && ov.pills.every((p) => /\d/.test(p.split(':')[1])), 'each box has a clear label with the win chance: ' + JSON.stringify(ov && ov.pills));
+            ok(ov && ov.pills.some((p) => /acc \d+/.test(p)), 'the label carries the accuracy of the move');
+            await clickBtn(page, 'Best / Mid / Worst boxes');
+            await page.waitForTimeout(600);
+            ov = await overlayInfo(page, '#board');
+            ok(!ov || !ov.boxes.mid && !ov.boxes.worst, 'switched OFF: only the best move is left');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('icons')) {
+            console.log('move icons beside the piece, prediction of the opponent');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            m = MV.exec(s);
+            // I play 1.f3 e5 and then the blunder 2.g4: Qh4 is mate
+            const F1 = 'rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1';
+            await mark(page);
+            await page.evaluate((f) => setPos(f, ['62', '63'], false), F1);
+            s = await waitStatus(page, /Waiting for the opponent/, 30000);
+            ok(/Waiting for the opponent/.test(s), 'after my move it waits for the opponent');
+            let t0 = Date.now(), badge = null;
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.badges.length) { badge = ov.badges[0]; break; } await page.waitForTimeout(300); } while (Date.now() - t0 < 40000);
+            ok(['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'].includes(badge), '1.f3 gets an icon next to the piece: ' + badge);
+            s = await status(page);
+            ok(/Prediction: the opponent probably plays/.test(s), 'the helper predicts the opponent: ' + JSON.stringify(s.split('\n').slice(2, 3)));
+            const pm = /plays (\w+) (\w\d) (?:takes|to) (\w\d)/.exec(s);
+            // the opponent plays what was predicted: the answer comes at once
+            if (pm) {
+                const F2 = applySimple(F1, pm[2], pm[3]);
+                let tw = Date.now();
+                while (Date.now() - tw < 30000 && !(await page.evaluate(() => { const st = window.__chessHelperDebug.state; return !!(st.pre && st.pre.res); }))) await page.waitForTimeout(250);
+                ok(await page.evaluate(() => { const st = window.__chessHelperDebug.state; return !!(st.pre && st.pre.res); }), 'while the opponent thinks, my answer is prepared in advance (' + (Date.now() - tw) + ' ms)');
+                await mark(page);
+                const tPlay = Date.now();
+                await page.evaluate(([f, a, b]) => setPos(f, [a, b].map((x) => 'abcdefgh'.indexOf(x[0]) + 1 + x[1]), false), [F2, pm[2], pm[3]]);
+                s = await waitStatus(page, /Move the/, 30000);
+                const dt = Date.now() - tPlay;
+                ok(/Move the/.test(s) && /prepared while the opponent was thinking/.test(s) && dt < 1800, 'the predicted move was played: the answer is there at once (' + dt + ' ms, the page is read every few hundred ms): ' + JSON.stringify(s.split('\n').slice(0, 3)));
+            } else ok(false, 'could not read the predicted move from the status');
+            // a blunder
+            await page.evaluate(() => setPos('rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPP1PP/RNBQKBNR w KQkq - 0 2', ['57', '55'], false));
+            await waitStatus(page, /Move the/, 30000);
+            await mark(page);
+            await page.evaluate(() => setPos('rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2', ['72', '74'], false));
+            await waitStatus(page, /Waiting for the opponent/, 30000);
+            t0 = Date.now(); badge = null;
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.badges.length && ov.badges[0] !== 'best' && ov.badges[0] !== 'good' && ov.badges[0] !== 'excellent' && ov.badges[0] !== 'book') { badge = ov.badges[0]; break; } await page.waitForTimeout(300); } while (Date.now() - t0 < 40000);
+            ok(badge === 'blunder' || badge === 'mistake' || badge === 'miss', '2.g4?? (Qh4 is mate) gets a bad-move icon: ' + badge);
+            const iconPos = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); if (!g) return null; const r = g.getBoundingClientRect(), b = document.getElementById('board').getBoundingClientRect(); return {inside: r.left >= b.left && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom, col: Math.floor((r.left + r.width / 2 - b.left) / (b.width / 8)), row: Math.floor((r.top + r.height / 2 - b.top) / (b.height / 8))}; });
+            ok(iconPos && iconPos.inside && iconPos.col === 6 && iconPos.row === 4, 'the icon sits on the g4 square (beside the piece): ' + JSON.stringify(iconPos));
+            await clickBtn(page, 'Move icons');
+            await page.waitForTimeout(500);
+            ov = await overlayInfo(page, '#board');
+            ok(!ov || ov.badges.length === 0, 'Move icons OFF removes the icon');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('blocker')) {
+            for (const [mode, name] of [[1, 'Dim'], [2, 'Black']]) {
+                console.log('Block other squares: ' + name);
+                ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+                await preset(page, {block: mode, three: false});
+                await page.evaluate(() => {
+                    window.__ev = [];
+                    const b = document.getElementById('board');
+                    for (const t of ['mousedown', 'mouseup', 'click', 'pointerdown', 'pointerup']) document.addEventListener(t, (e) => window.__ev.push({t, x: e.clientX, y: e.clientY}), false);
+                });
+                await page.evaluate((s0) => window.eval(s0), SCRIPT);
+                await page.evaluate((f) => setPos(f, [], false), START);
+                s = await waitStatus(page, /Move the/, 60000);
+                m = MV.exec(s);
+                const from = m[2], to = m[3];
+                await page.waitForTimeout(400);
+                const blocks = await page.evaluate(() => [...document.querySelectorAll('[data-chh-block]')].map((d) => getComputedStyle(d).backgroundColor));
+                ok(blocks.length === 62, name + ': 62 squares are covered, the two box squares are free (' + blocks.length + ')');
+                ok(blocks.length && (mode === 2 ? /0\.97/.test(blocks[0]) : /0\.58/.test(blocks[0])), name + ': the cover is ' + (mode === 2 ? 'black' : 'dim') + ': ' + blocks[0]);
+                const clear = () => page.evaluate(() => { window.__ev.length = 0; });
+                const evs = () => page.evaluate(() => window.__ev.slice());
+                // a click on a blocked square: the page never hears it
+                await clear();
+                const blockedSq = from === 'a2' ? 'h7' : 'a2';
+                await page.mouse.click(sqXY(blockedSq, false).x, sqXY(blockedSq, false).y);
+                ok((await evs()).length === 0, name + ': a click on a blocked square (' + blockedSq + ') does nothing');
+                await page.mouse.click(sqXY('d4', false).x, sqXY('d4', false).y);
+                ok((await evs()).length === 0 || [from, to].includes('d4'), name + ': a click on the middle of the board does nothing');
+                // a click on the box square goes through
+                await clear();
+                await page.mouse.click(sqXY(from, false).x, sqXY(from, false).y);
+                ok((await evs()).filter((e) => e.t === 'click').length === 1, name + ': a click on the box square (' + from + ') reaches the page');
+                // pick up on the box square, drop on a blocked square: the page gets the release back at the start square
+                await clear();
+                await page.mouse.move(sqXY(from, false).x, sqXY(from, false).y);
+                await page.mouse.down();
+                await page.mouse.move(sqXY(blockedSq, false).x, sqXY(blockedSq, false).y, {steps: 6});
+                await page.mouse.up();
+                const e2 = await evs();
+                const up = e2.filter((e) => e.t === 'mouseup');
+                const atFrom = (e) => Math.abs(e.x - sqXY(from, false).x) < 30 && Math.abs(e.y - sqXY(from, false).y) < 30;
+                ok(up.length === 1 && atFrom(up[0]), name + ': dropped on a blocked square, the piece goes back to ' + from + ': ' + JSON.stringify(up));
+                // drop on the box square: goes through
+                await clear();
+                await page.mouse.move(sqXY(from, false).x, sqXY(from, false).y);
+                await page.mouse.down();
+                await page.mouse.move(sqXY(to, false).x, sqXY(to, false).y, {steps: 6});
+                await page.mouse.up();
+                const up2 = (await evs()).filter((e) => e.t === 'mouseup');
+                ok(up2.length === 1 && Math.abs(up2[0].x - sqXY(to, false).x) < 30 && Math.abs(up2[0].y - sqXY(to, false).y) < 30, name + ': dropped on the box square, it goes through');
+                // the move is made on the page: the cover goes away
+                await page.evaluate(([f, a, b]) => setPos(f, [a, b].map((x) => 'abcdefgh'.indexOf(x[0]) + 1 + x[1]), false), [applySimple(START, from, to), from, to]);
+                await page.waitForTimeout(900);
+                const left = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+                ok(left === 0, name + ': after the move the board is back to normal (' + left + ' covers left)');
+                await clear();
+                await page.mouse.click(sqXY(blockedSq, false).x, sqXY(blockedSq, false).y);
+                ok((await evs()).length > 0, name + ': and every square can be clicked again');
+                ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+                await ctx.close();
+            }
+            console.log('Block other squares: Black at the bottom, four quick taps free the board, Alt+H');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {block: 1, three: false});
+            await page.evaluate(() => { window.__ev = []; for (const t of ['mousedown', 'click', 'pointerdown']) document.addEventListener(t, (e) => window.__ev.push({t, x: e.clientX, y: e.clientY}), false); });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', ['52', '54'], true));
+            s = await waitStatus(page, /Move the/, 60000);
+            m = MV.exec(s);
+            await page.waitForTimeout(400);
+            let n62 = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+            ok(n62 === 62, 'flipped board: 62 squares covered (' + n62 + ')');
+            const fromB = m[2], toB = m[3];
+            await page.evaluate(() => { window.__ev.length = 0; });
+            const bs = fromB === 'a7' ? 'h2' : 'a7';
+            await page.mouse.click(sqXY(bs, true).x, sqXY(bs, true).y);
+            ok((await page.evaluate(() => window.__ev.length)) === 0, 'flipped: a blocked square does nothing');
+            await page.mouse.click(sqXY(toB, true).x, sqXY(toB, true).y);
+            ok((await page.evaluate(() => window.__ev.filter((e) => e.t === 'click').length)) === 1, 'flipped: the box square ' + toB + ' reaches the page');
+            for (let k = 0; k < 4; k++) { await page.mouse.click(sqXY(bs, true).x, sqXY(bs, true).y); await page.waitForTimeout(80); }
+            await page.waitForTimeout(300);
+            n62 = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+            ok(n62 === 0, 'four quick taps free the board');
+            // Alt+H
+            await page.evaluate((f) => setPos(f, ['52', '54'], true), 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1');
+            await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', ['42', '44'], true));
+            s = await waitStatus(page, /Move the/, 60000);
+            await page.waitForTimeout(400);
+            await page.keyboard.press('Alt+h');
+            await page.waitForTimeout(400);
+            n62 = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+            ok(n62 === 0 && !(await rootOf(page).then(async () => page.evaluate(() => { const h = [...document.querySelectorAll('div')].find((d) => d.shadowRoot); return h && h.style.display !== 'none'; }))), 'Alt+H hides the window and the cover');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('review')) {
+            console.log('Analysis game');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            const game = [
+                ['rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', 'e2', 'e4'],
+                ['rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2', 'e7', 'e5'],
+                ['rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2', 'g1', 'f3'],
+                ['r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3', 'b8', 'c6'],
+                ['r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N1P/PPPP1PP1/RNBQKB1R b KQkq - 0 3', 'h2', 'h3'],
+                ['r1bqkb1r/pppp1ppp/2n2n2/4p3/4P3/5N1P/PPPP1PP1/RNBQKB1R w KQkq - 1 4', 'g8', 'f6']
+            ];
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            for (const [f, a, b] of game) { await page.evaluate(([f2, a2, b2]) => setPos(f2, [a2, b2].map((x) => 'abcdefgh'.indexOf(x[0]) + 1 + x[1]), false), [f, a, b]); await page.waitForTimeout(500); }
+            await page.waitForTimeout(1500);
+            ok(await clickBtn(page, 'Analysis game'), 'the Analysis game button exists');
+            const t0 = Date.now();
+            let card = null;
+            do { card = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('#rev .rev .acc'); if (!c) return null; return {boxes: [...c.querySelectorAll('.box')].map((b) => b.textContent), rows: r.querySelectorAll('#rev .tbl .l').length, svg: r.querySelectorAll('#rev svg').length, ctl: r.querySelectorAll('#rev .ctl button').length, ply: (r.querySelector('#rev .ply') || {}).textContent}; }); if (card) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 120000);
+            ok(card && card.boxes.length === 2 && card.boxes.every((b) => /\d/.test(b)), 'two accuracy boxes with numbers: ' + JSON.stringify(card && card.boxes));
+            ok(card && card.rows === 10, 'the table has the ten kinds of move (' + (card && card.rows) + ')');
+            ok(card && card.ctl === 4 && card.ply, 'step buttons and the move text: ' + JSON.stringify(card && card.ply));
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; r.querySelectorAll('#rev .ctl button')[2].click(); });
+            const ply2 = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return (r.querySelector('#rev .ply') || {}).textContent; });
+            ok(ply2 && ply2 !== card.ply, 'the next-move button steps through the game: ' + JSON.stringify(ply2));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('readers')) {
+            console.log('ratings, clocks and the result box of the page');
+            const HTML = CHESSCOM_HTML.replace('</body>', `<div style="position:absolute;left:60px;top:8px;font:14px sans-serif;color:#fff"><span class="user-tagline-username">Opponent</span> <span class="user-tagline-rating">(1250)</span> <span id="ctop" class="clock-component clock-top">4:10</span></div>
+<div style="position:absolute;left:60px;top:530px;font:14px sans-serif;color:#fff"><span class="user-tagline-username">Me</span> <span class="user-tagline-rating">(1319)</span> <span id="cbot" class="clock-component clock-bottom">5:00</span></div>
+<div id="res" role="dialog" class="game-over-modal" style="display:none;position:absolute;left:600px;top:100px;width:300px;height:120px;background:#222;color:#fff;font:18px sans-serif"></div>
+<script>window.showResult = (t) => { const r = document.getElementById('res'); r.textContent = t; r.style.display = 'block'; }; window.hideResult = () => { document.getElementById('res').style.display = 'none'; };</script></body>`);
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', HTML));
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Hide debug');
+            await page.waitForTimeout(3500);
+            let dbg = await debugText(page);
+            ok(/Rating read from the page: me 1319, opponent 1250 .* plays like 1319/.test(dbg), 'ratings are read from the page: ' + JSON.stringify((dbg.match(/Rating read[^\n]*/) || [''])[0]));
+            ok(/Clock: me 300 s, opponent 250 s/.test(dbg), 'clocks are read: ' + JSON.stringify((dbg.match(/Clock:[^\n]*/) || [''])[0]));
+            const rate = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot.getElementById('rate'); return r ? r.innerText : null; });
+            ok(rate && /you 1319/.test(rate) && /opponent 1250/.test(rate), 'the window shows both ratings: ' + JSON.stringify(rate));
+            await mark(page);
+            await clickBtn(page, 'Human-Like');
+            s = await waitStatus(page, /rating 1319/, 60000);
+            ok(/rating 1319/.test(s), 'Human-Like plays like the rating of the page (1319): ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            await clickBtn(page, 'Human-Like');
+            // thinking time: a normal clock and a low clock (prediction OFF, so that no answer is ready in advance)
+            await clickBtn(page, 'Predict opponent');
+            ok(/OFF/.test(await btnText(page, 'Predict opponent')), 'prediction is OFF for the timing test');
+            const F_e4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', F_e5 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2',
+                F_nf3 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2', F_nc6 = 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
+            const play = async (fen, last, re) => { await mark(page); await page.evaluate(([f, l]) => setPos(f, l, false), [fen, last]); return waitStatus(page, re, 60000); };
+            await play(F_e4, ['52', '54'], /Waiting for the opponent/);                      // I play 1.e4
+            let tA = Date.now();
+            s = await play(F_e5, ['57', '55'], /Move the/);                                  // the opponent plays 1...e5, my clock is full
+            const tNormal = (Date.now() - tA) / 1000;
+            await play(F_nf3, ['71', '63'], /Waiting for the opponent/);                     // I play 2.Nf3
+            await page.evaluate(() => { document.getElementById('cbot').textContent = '0:11'; });
+            await page.waitForTimeout(2500);
+            dbg = await debugText(page);
+            ok(/Clock: me 11 s/.test(dbg) && /low: faster thinking/.test(dbg), 'a low clock is noticed: ' + JSON.stringify((dbg.match(/Clock:[^\n]*/) || [''])[0]));
+            tA = Date.now();
+            s = await play(F_nc6, ['28', '36'], /Move the/);                                 // the opponent plays 2...Nc6, I have 11 s
+            const tLow = (Date.now() - tA) / 1000;
+            ok(tLow < tNormal * 0.7 && tLow < 1.8, 'with a low clock it answers faster: ' + tNormal.toFixed(1) + ' s with a full clock, ' + tLow.toFixed(1) + ' s with 11 s left');
+            // the result box
+            for (const [text, re, label] of [['You Won! by checkmate', /GAME OVER: You won · checkmate/, 'checkmate: I won'], ['Your opponent has resigned', /GAME OVER: You won · the opponent gave up/, 'the opponent gave up'], ['Game drawn by repetition', /GAME OVER: Draw/, 'a draw'], ['You lost on time', /GAME OVER: You lost/, 'I lost on time']]) {
+                await page.evaluate((t) => showResult(t), text);
+                s = await waitStatus(page, re, 15000);
+                ok(re.test(s), 'the result box "' + text + '" is read: ' + label);
+                await page.evaluate(() => hideResult());
+                await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', ['52', '54'], false));
+                await page.waitForTimeout(700);
+                await page.evaluate((f) => setPos(f, [], false), START);                      // a new game
+                await waitStatus(page, /Move the/, 60000);
+            }
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('variant')) {
+            console.log('a chess variant page');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML.replace('<body', '<head><title>Crazyhouse \u2022 5+3 \u2022 Anon vs Anon</title></head><body')));
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /looks like Crazyhouse/, 30000);
+            ok(/looks like Crazyhouse/.test(s) && !MV.test(s), 'the helper says it is Crazyhouse and suggests no move: ' + JSON.stringify(s.split('\n')[0]));
+            const q = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const a = r.getElementById('ask'); return a ? a.innerText : ''; });
+            ok(/Crazyhouse/.test(q) && /work anyway/.test(q), 'the window asks if it is really normal chess: ' + JSON.stringify(q.slice(0, 60)));
+            ov = await overlayInfo(page, '#board');
+            ok(!ov || ov.rects.length === 0, 'no boxes on a variant board');
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('button')].find((b) => b.textContent.indexOf('work anyway') >= 0).click(); });
+            s = await waitStatus(page, /Move the/, 60000);
+            ok(MV.test(s), 'after "work anyway" it plays as normal chess: ' + JSON.stringify(s.split('\n')[0]));
+            await ctx.close();
+            console.log('a Chess960 start position');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate(() => setPos('bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w KQkq - 0 1', [], false));
+            s = await waitStatus(page, /looks like Chess960/, 30000);
+            ok(/looks like Chess960/.test(s) && !MV.test(s), 'a Chess960 start is recognised from the board: ' + JSON.stringify(s.split('\n')[0]));
+            await ctx.close();
+        }
+
         // =============== Auto move
         if (want('automove')) {
             const fenOf = (pg) => pg.evaluate(() => window.cur.fen);
             const movesOf = (pg) => pg.evaluate(() => window.__moves || 0);
-            const turnOnAuto = async (pg) => { pg.once('dialog', (d) => d.accept()); await clickBtn(pg, 'Auto move'); };
+            const clickExact = (pg, label) => pg.evaluate((l) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = [...r.querySelectorAll('button')].find((x) => x.textContent.trim() === l || x.textContent.trim().indexOf(l) === 0 && l.length > 3); if (!b) return false; b.click(); return true; }, label);
+            const askText = (pg) => pg.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const a = r.getElementById('ask'); return a ? a.innerText : ''; });
+            const turnOnAuto = async (pg) => { await clickBtn(pg, 'Auto move'); if (!(await clickExact(pg, 'Turn Auto move ON')) && !(await clickExact(pg, 'Yes, it is the computer'))) throw new Error('no yes button in the window'); };
 
             console.log('Auto move: only against the computer, offline, in puzzles and on analysis boards');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/game/live/123456'}));
@@ -319,7 +623,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             s = await waitStatus(page, /Move the/, 60000);
             await clickBtn(page, 'Auto move');
             s = await status(page);
-            ok(dl.length === 0 && /Auto move stays OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move')), 'a live game on chess.com: Auto move refuses to turn on and asks nothing: ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            ok(dl.length === 0 && /Auto move stays OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move:')), 'a live game on chess.com: Auto move refuses to turn on and asks nothing: ' + JSON.stringify(s.split('\n').slice(0, 2)));
             await page.waitForTimeout(1500);
             ok((await movesOf(page)) === 0, 'and plays nothing');
             await ctx.close();
@@ -329,14 +633,44 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
             await turnOnAuto(page);
-            ok(/ON/.test(await btnText(page, 'Auto move')), 'on the computer page it turns on');
+            ok(/ON/.test(await btnText(page, 'Auto move:')), 'on the computer page it turns on');
             await page.waitForTimeout(100);
             await page.evaluate(() => history.pushState(null, '', '/game/live/777'));                 // the site moves to a live game without reloading the page
             s = await waitStatus(page, /turned itself OFF/, 15000);
-            ok(/turned itself OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move')), 'the page turned into a live game: Auto move turns itself OFF: ' + JSON.stringify(s.split('\n').slice(0, 2)));
+            ok(/turned itself OFF/.test(s) && /OFF/.test(await btnText(page, 'Auto move:')), 'the page turned into a live game: Auto move turns itself OFF: ' + JSON.stringify(s.split('\n').slice(0, 2)));
             const mv0 = await movesOf(page);
             await page.waitForTimeout(2500);
             ok((await movesOf(page)) === mv0, 'and plays nothing more');
+            await ctx.close();
+
+            console.log('Auto move: a chess.com page that is not a known computer address (the bot game of the user)');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/game/xyz/99'}));
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Auto move');
+            const q2 = await askText(page);
+            ok(/Is your opponent on this page the computer/.test(q2) && /OFF/.test(await btnText(page, 'Auto move:')), 'an unknown chess.com page does not reject: it asks "is the opponent the computer?" inside the window');
+            await clickExact(page, 'Yes, it is the computer');
+            ok(/ON/.test(await btnText(page, 'Auto move:')), 'with a yes, Auto move turns ON');
+            s = await waitStatus(page, /Auto move: played/, 60000);
+            ok((await movesOf(page)) === 1 && /Auto move: played/.test(s), 'and it plays the move: ' + JSON.stringify(s.split('\n').slice(-1)));
+            await page.evaluate(() => history.pushState(null, '', '/game/xyz/100'));                       // another page address: the yes was for the old page only
+            s = await waitStatus(page, /turned itself OFF/, 15000);
+            ok(/OFF/.test(await btnText(page, 'Auto move:')), 'a new page address ends the yes: Auto move turns itself OFF');
+            await ctx.close();
+
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/game/xyz/99'}));
+            await page.evaluate(() => { const d = document.createElement('div'); d.className = 'player-component player-top'; d.style.cssText = 'position:absolute;left:620px;top:10px'; d.textContent = 'Engine level 8 (1250)'; document.body.appendChild(d); });
+            await page.evaluate((s) => window.eval(s), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Auto move');
+            const q3 = await askText(page);
+            ok(/Auto move plays the suggested move/.test(q3) && !/Is your opponent/.test(q3), 'the opponent area says "Engine level 8": no question about the opponent, only the normal notice');
+            await clickExact(page, 'Turn Auto move ON');
+            s = await waitStatus(page, /Auto move: played/, 60000);
+            ok((await movesOf(page)) === 1, 'a bot is recognised from the page text and Auto move plays: ' + JSON.stringify(s.split('\n').slice(-1)));
             await ctx.close();
 
             console.log('Auto move: it is OFF at the start and asks first');
@@ -346,15 +680,18 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
-            ok(/OFF/.test(await btnText(page, 'Auto move')), 'Auto move button says OFF at the start');
+            ok(/OFF/.test(await btnText(page, 'Auto move:')), 'Auto move button says OFF at the start');
             await page.waitForTimeout(2500);
             ok((await movesOf(page)) === 0, 'nothing is played while Auto move is OFF');
             await clickBtn(page, 'Auto move');
-            ok(dialogs.length === 1 && /against the computer/.test(dialogs[0]) && /OFF/.test(await btnText(page, 'Auto move')), 'turning it on asks first, and saying no keeps it OFF');
+            const q1 = await askText(page);
+            ok(dialogs.length === 0 && /against the computer/.test(q1) && /OFF/.test(await btnText(page, 'Auto move:')), 'turning it on asks first (inside the window, no page dialog): ' + JSON.stringify(q1.slice(0, 60)));
+            await clickExact(page, 'No');
+            ok((await askText(page)) === '' && /OFF/.test(await btnText(page, 'Auto move:')), 'saying no keeps it OFF and closes the question');
             page.removeAllListeners('dialog');
             await clickBtn(page, 'Hide debug');
             await turnOnAuto(page);
-            ok(/ON/.test(await btnText(page, 'Auto move')), 'Auto move is ON after yes');
+            ok(/ON/.test(await btnText(page, 'Auto move:')), 'Auto move is ON after yes');
             s = await waitStatus(page, /Auto move: played/, 60000);
             ok(/Auto move: played \(click\)/.test(s), 'click-click plays it: ' + JSON.stringify(s.split('\n').slice(-1)));
             const after = await fenOf(page), lastMv = await page.evaluate(() => window.__last);

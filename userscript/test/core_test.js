@@ -138,6 +138,74 @@ ok(C.parseRatingText('(1319)') === 1319 && C.parseRatingText('1500') === 1500 &&
     ok(!P('lichess.org', game, {opponent: {name: 'Stockfish_fan', profileLink: true, botTitle: false}}).ok, 'a person with "Stockfish" in the name (has a profile link) is refused');
     ok(!P('lichess.org', game, {opponent: null}).ok, 'Lichess game with an unreadable opponent is refused');
     ok(!C.autoPolicy({}).ok && !C.autoPolicy(null).ok, 'autoPolicy never throws on nothing');
+    // hard refusals (a game against a person) cannot be answered with "yes"; unknown pages ask once; a yes only counts for that page
+    for (const [h, p2] of [['www.chess.com', '/game/live/123'], ['www.chess.com', '/game/daily/1'], ['www.chess.com', '/play/online'], ['www.chess.com', '/live'], ['www.chess.com', '/tournament/x']]) {
+        const r = P(h, p2), r2 = P(h, p2, {attested: true});
+        ok(!r.ok && !r.ask && !r2.ok && !r2.ask, 'a game against a person on ' + h + p2 + ' is refused, even with "attested"');
+    }
+    ok(!P('lichess.org', game, {opponent: {name: 'someone', profileLink: true, botTitle: false}, attested: true}).ok, 'a Lichess game against a person is refused even with "attested"');
+    for (const [h, p2] of [['www.chess.com', '/play'], ['www.chess.com', '/'], ['www.chess.com', '/game/xyz/99'], ['lichess.org', '/'], ['example.org', '/board'], ['www.chess.com', '/play/computerx']]) {
+        const r = P(h, p2), r2 = P(h, p2, {attested: true});
+        ok(!r.ok && r.ask === true && r.why && r2.ok && r2.kind === 'bot', 'an unknown page ' + h + p2 + ' asks once; with a yes it is allowed');
+    }
+    ok(P('www.chess.com', '/game/computer/12345').kind === 'bot' && P('www.chess.com', '/play/bots').kind === 'bot', 'chess.com computer game urls (/game/computer/, /play/bots)');
+    ok(P('www.chess.com', '/game/xyz/99', {opponent: {name: 'Engine level 8 1250', profileLink: false, botWord: true, botTitle: false}}).kind === 'bot', 'a chess.com page whose opponent area says "Engine ..." and has no profile link is a bot game');
+    ok(!P('www.chess.com', '/game/xyz/99', {opponent: {name: 'EngineFan 1250', profileLink: true, botWord: true, botTitle: false}}).ok, 'a person whose name has "Engine" (profile link) is not taken for a bot');
+    ok(P('example.org', '/x', {opponent: {name: 'Computer', profileLink: false, botWord: true}}).kind === 'bot', 'another site whose opponent area says Computer');
+}
+// ---- the traps and gambits book ("Troll Gambit")
+{
+    const st = C.gambits.stats();
+    ok(st.lines >= 600 && st.entries >= 900 && st.positions >= 2000, 'the book is big (about a thousand moves): ' + JSON.stringify(st));
+    const START = C.START_BOARD.slice();
+    ok(C.gambits.candidates(START, 'w', 0).length === 0, 'Traps and gambits OFF: no book move');
+    const c1 = C.gambits.candidates(START, 'w', 1), c2 = C.gambits.candidates(START, 'w', 2);
+    ok(c1.length > 0 && c1.every((x) => x.kind === 't') && c2.length >= c1.length, 'Traps: only the moves that cost next to nothing; Troll Gambit: all of them');
+    // find a position with a kind-x move (the riskiest kind) by replaying the lines
+    let xs = null;
+    for (const [side, name, moves] of C.GAMBIT_DATA) {
+        let board = START.slice(), turn = 'w';
+        for (const tok of moves.split(' ')) {
+            const [uci, kind] = tok.split(':');
+            if (kind === 'x' && turn === side) { xs = {board: board.slice(), turn, uci, name}; break; }
+            board = C.applyUci(board, uci);
+            turn = C.other(turn);
+        }
+        if (xs) break;
+    }
+    ok(!!xs, 'the book has riskier (x) moves');
+    const L = (m, cp) => ({move: m, cp, mate: null});
+    const rnd = () => 0;
+    if (xs) {
+        ok(!C.gambits.candidates(xs.board, xs.turn, 1).some((x) => x.move === xs.uci) && C.gambits.candidates(xs.board, xs.turn, 2).some((x) => x.move === xs.uci), 'the x move is only in Troll Gambit mode');
+        const other1 = L('a2a3', 40);
+        let g = C.gambitChoice(xs.board, xs.turn, 2, [other1, L(xs.uci, 40 - 100)], rnd);
+        ok(g && g.move === xs.uci, 'Troll Gambit plays a book move that is 1.00 pawn worse when the engine still rates it equal-ish');
+        g = C.gambitChoice(xs.board, xs.turn, 2, [other1, L(xs.uci, 40 - 130)], rnd);
+        ok(g === null, 'but not one that is 1.30 pawns worse');
+        g = C.gambitChoice(xs.board, xs.turn, 2, [L('a2a3', 450), L(xs.uci, 440)], rnd);
+        ok(g === null, 'when already winning (+4.5) the book stays shut');
+        g = C.gambitChoice(xs.board, xs.turn, 2, [L('a2a3', -250), L(xs.uci, -255)], rnd);
+        ok(g === null, 'when losing (-2.5) the book stays shut');
+        g = C.gambitChoice(xs.board, xs.turn, 2, [other1, L(xs.uci, -125)], rnd);
+        ok(g === null, 'a book move below -1.20 is never played');
+        g = C.gambitChoice(xs.board, xs.turn, 1, [other1, L(xs.uci, 40)], rnd);
+        ok(g === null, 'Traps mode does not play an x move');
+    }
+    const t1 = c1[0];
+    ok(C.gambitChoice(START, 'w', 1, [L(t1.move, 20), L('c2c4', 20)], rnd).move === t1.move, 'Traps: a free trap move is played');
+    ok(C.gambitChoice(START, 'w', 1, [L('c2c4', 60), L(t1.move, 20)], rnd) === null, 'Traps: a book move 0.40 pawns worse than the best is not played');
+    ok(C.gambitChoice(START, 'w', 1, [L('c2c4', 20)], rnd) === null, 'no book move among the engine lines: nothing is played');
+    ok(C.gambits.isBook(START, 'w'), 'the start position is in the book');
+}
+// ---- chess variants
+{
+    const V = C.variantFromText;
+    ok(V('Crazyhouse • 5+3 • Anon vs Anon • lichess.org') === 'Crazyhouse' && V('/variants/chess960') === 'Chess960' && V('King of the Hill rapid') === 'King of the Hill' && V('Three-check 3+0') === 'Three-check' && V('Antichess') === 'Antichess' && V('Atomic 5+0') === 'Atomic' && V('Horde') === 'Horde' && V('Racing Kings') === 'Racing Kings', 'variant names are found in a title or an address');
+    ok(V('Play Chess Online - Free Games - Chess.com') === null && V('Computer 5+3 • lichess.org') === null && V('/game/computer/12345') === null && V('') === null && V(null) === null, 'normal chess pages are not variants');
+    ok(C.variantFromBoard(C.START_BOARD) === null && C.variantFromBoard(B('rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R')) === null, 'normal boards are not variants');
+    ok(C.variantFromBoard(B('bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR')) === 'Chess960' && C.variantFromBoard(B('nrbkqrbn/pppppppp/8/8/8/8/PPPPPPPP/NRBKQRBN')) === 'Chess960', 'a Chess960 start is found');
+    ok(C.variantFromBoard(B('rnbqkbnr/pppppppp/8/1PP2PP1/PPPPPPPP/PPPPPPPP/PPPPPPPP/PPPPPPPP')) === 'Horde', 'a Horde board is found (more than 8 white pawns)');
 }
 console.log('core tests', pass, 'passed', fail, 'failed');
 process.exit(fail ? 1 : 0);

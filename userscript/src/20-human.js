@@ -85,6 +85,7 @@
         reset() {
             this.sum = 0;
             this.n = 0;
+            this.target = ACC.LOW + 1 + Math.random() * 6;                            // every game has its own form (71..77 % aimed; what is reached is a little higher), so it does not always end at the same number
         }
 
         add(a) {
@@ -93,7 +94,7 @@
         }
 
         mean() {
-            return this.n === 0 ? ACC.TARGET : this.sum / this.n;
+            return this.n === 0 ? (this.target || ACC.TARGET) : this.sum / this.n;
         }
     }
 
@@ -168,8 +169,9 @@
         }
         if (okCount < 2) return {index: 0, accuracy: acc[0]};
         const gain = Math.min(8.0, 0.15 * meter.n);
-        let steer = ACC.TARGET + gain * (ACC.TARGET - meter.mean());          // behind the target: play more accurately
-        steer = Math.max(52, Math.min(99.5, steer));
+        const tgt = meter.target || ACC.TARGET;
+        let steer = tgt + gain * (tgt - meter.mean());                        // behind the target: play more accurately
+        steer = Math.max(52, Math.min(99.5, steer));                         // only a short correction goes low: the target of the game itself is 74-81 %
         // find the weight that gives the wanted accuracy (the accuracy grows with beta)
         const BMIN = -0.3, BMAX = 4;
         let beta;

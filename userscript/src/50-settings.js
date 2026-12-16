@@ -1,12 +1,14 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', thinkLevel: 2, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false,
+        enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false, gambit: 1, predict: true, hideArrows: true, review: true,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
-    const THINK_MS = [150, 500, 1200, 3500];
+    const THINK_MS = [200, 900, 2500, 7000];
     const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
     const BLOCK_NAMES = ['OFF', 'Dim', 'Black'];
+    const GAMBIT_NAMES = ['OFF', 'Traps', 'Troll Gambit'];
+    const RATING_CYCLE = ['auto', '800', '1200', '1600', '2000', '2400'];
     const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
     const SF_FILES = [
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
@@ -60,9 +62,8 @@
         settings[k] = v;
         if (k !== 'automove') store.set(k, v);
     };
-    /** The typed elo as a number (0 = none typed or off). */
-    const eloNumber = () => {
-        const n = parseInt(String(settings.elo).replace(/[^0-9]/g, ''), 10);
+    /** The rating the helper plays like: a rating picked by hand, or (auto) the one read from the page; 0 = unknown. */
+    const eloNumber = (pageRating) => {
+        const n = settings.rating === 'auto' ? Number(pageRating) : parseInt(settings.rating, 10);
         return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
     };
-

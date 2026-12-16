@@ -19,15 +19,28 @@
 
         // ---- is this page one where Auto move may play?
         function opponentFacts() {
-            const top = document.querySelector('.ruser-top');
+            let top = null;
+            try {
+                top = document.querySelector('.ruser-top, .player-component.player-top, #board-layout-player-top, [class*="player-top" i], .board-layout-top, [data-player="top"]');
+            } catch (e) { top = null; }
             if (!top) return null;
-            const ut = top.querySelector('.utitle');
-            return {name: (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80), profileLink: !!top.querySelector('a[href*="/@/"]'), botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))};
+            const text = (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            const ut = top.querySelector('.utitle, [class*="title" i]');
+            return {
+                name: text, botWord: /\b(bots?|engine|computer|stockfish|komputer|lawan bot|level\s*\d+)\b/i.test(text),
+                profileLink: !!top.querySelector('a[href*="/@/"], a[href*="/member/"]'),
+                botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))
+            };
+        }
+        let attestedKey = '';
+        const pageKey = () => location.hostname + location.pathname;
+        /** The person said: the opponent on THIS page is the computer. Only for this page; it ends when the page address changes. */
+        function attest(yes) {
+            attestedKey = yes ? pageKey() : '';
         }
         function policy() {
             try {
-                const host = location.hostname;
-                return autoPolicy({protocol: location.protocol, hostname: host, pathname: location.pathname, opponent: /(^|\.)lichess\.org$/i.test(host) ? opponentFacts() : null});
+                return autoPolicy({protocol: location.protocol, hostname: location.hostname, pathname: location.pathname, attested: !!attestedKey && attestedKey === pageKey(), opponent: opponentFacts()});
             } catch (e) {
                 return {ok: false, kind: null, why: 'The page could not be checked (' + errText(e) + ').'};
             }
@@ -300,5 +313,5 @@
                 : 'The page did not accept the clicks (it may only accept real mouse or finger input). Play the move yourself (the arrow shows it).'};
         }
 
-        return {play, policy, squareCentre, targetAt, log: logLines, busy: () => busy};
+        return {play, policy, attest, squareCentre, targetAt, log: logLines, busy: () => busy};
     })();

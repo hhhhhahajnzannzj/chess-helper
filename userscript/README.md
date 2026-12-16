@@ -1,11 +1,11 @@
-# Chess Helper userscript (version 2)
+# Chess Helper userscript (version 2.2)
 
 Install `chess-helper.user.js` in Tampermonkey or Violentmonkey, then open any chess game, puzzle or analysis page. The helper window opens by itself when a chess board is on the page (it stays hidden on other pages).
 
 * Reads the board and whose turn it is from the page (no screenshot, no AI, no manual board). chess.com and lichess.org have exact readers; other sites are read by recognising the pieces (image names, `data-piece`, class names, aria labels, background images or chess symbols) and laying them on the board's 8 x 8 grid. Boards drawn on a canvas cannot be read.
 * **Stockfish 19** (lite, WebAssembly, from cdn.jsdelivr.net or unpkg.com, 2 MB) and **Patricia 5.1** (built for the browser by `engines/build-patricia-wasm.sh`, 6 MB, from this repository) run in your browser. Both are kept in the browser after the first download.
-* On your turn: two blue boxes and an arrow on the site's board. After you move it waits for the opponent.
-* Window: Engine NORMAL/AGGRESSIVE, Fast Checkmate 100%, Avoid draws, Human-Like (accuracy of the whole game 70-85 %, with the typed elo if there is one), Hide debug, Type your elo, Think time, My piece, Both sides, Auto move, How to use, gear.
+* On your turn: two blue boxes and an arrow on the site's board (the best move). Yellow = a middle move, red = the worst move, each with its win chance and its accuracy. After you move it waits for the opponent.
+* Window: Engine NORMAL/AGGRESSIVE, Fast Checkmate 100%, Avoid draws, Human-Like, Hide debug, Rating (read from the page), Think time (Instant / Fast / Normal / Deep), My piece, Both sides, Auto move, Best / Mid / Worst boxes, Block other squares, Show best line, Traps and gambits (OFF / Traps / Troll Gambit), Predict the opponent, Move icons, Hide the site arrows, Analysis game, How to use, gear. The window scrolls.
 * If the page blocks Web Workers, Patricia runs in the page; if no engine can start, the Lichess cloud eval is asked. Hide debug OFF lists every engine's state and the reason of a failure.
 * Never moves a piece for you.
 
@@ -20,6 +20,26 @@ Use it for analysis, puzzles, practice and games against the computer. chess.com
 Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This script is GPL-3.0-or-later.
 
 Not tried on the live sites or in a real userscript manager.
+
+
+## What is new in 2.2
+
+All of this is tested on mock pages with the real Stockfish 19 and Patricia 5.1; **none of it is tried on the live sites or in a real userscript manager**.
+
+* **Best / Mid / Worst boxes.** One more search over every legal move: blue = best, yellow = the middle one, red = the worst. Each box has a dark label with the win chance (or `M3` = mate in 3) and `acc N` = the accuracy of that move.
+* **Move icons.** After each move Stockfish rates it (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) and the icon is drawn at the corner of the piece's square. The evaluations come from the searches the helper does anyway, so this costs nothing extra.
+* **Analysis game.** Reviews the whole recorded game with Stockfish 19 (reusing the evaluations it already has): graph, accuracy of White and Black, the number of each kind of move, a game rating estimate, and a board with the better move as a green arrow that you can step through. The numbers are the script's own (Lichess formulas) and can differ from chess.com's.
+* **Predict the opponent.** While the opponent thinks, the engine guesses his move and prepares your answer. If he plays it, the answer is there almost at once (256 ms in the test, against 2.5 s of thinking). The window says "Prediction: the opponent probably plays ...".
+* **Rating is read from the page.** The "Type your elo" box is gone. Human-Like plays like your rating (the Rating button can set 800 ... 2400 by hand). **Clocks** are read too: with little time left the helper thinks faster (2.8 s -> 0.8 s in the test).
+* **Result box.** Checkmate, resignation (also "the opponent gave up"), draw and time-out are read from the page and shown as GAME OVER.
+* **Block other squares** (OFF / Dim / Black). While a move is shown, every square except the two box squares is covered and cannot be touched (clicks, drags and touches); a piece dropped on a covered square goes back. It is free again as soon as the board changes. Four quick taps free it by hand; Alt+H hides the whole helper. When the helper is not sure whose turn it is, it does not block.
+* **Hide the site arrows** hides the green hint arrow of chess.com.
+* **Think time: Instant** (0.2 s) as well as Fast, Normal and Deep.
+* **Human-Like.** OFF = the real engine move, full strength. ON = a Stockfish-guided human of your rating; the whole-game accuracy is aimed at 71-77 % and lands between 70 and 85 % (not "always low": a game that is going well is not thrown away).
+* **Traps and gambits / Troll Gambit.** A book of 701 lines (989 moves, about 2,200 positions, 42 named openings such as Englund, Blackmar-Diemer, Danish, Latvian, Elephant, Fried Liver) generated with Stockfish 19 by `engines/build-gambit-book.js`. *Traps* plays only book moves that cost next to nothing (at most 0.30 pawns); *Troll Gambit* also plays sharper gambit moves (at most 1.10 pawns worse). Every book move is checked by the live engine before it is played: never when you are already winning by 4 pawns or more, never when you are losing, never a move worse than -1.2. **No gambit is unstoppable:** a strong player or engine can refute these lines; the book only picks sound-looking tricky lines to give them chances to go wrong. `engines/verify-gambit-book.js` replays the book with chess.js (all 6,469 moves legal).
+* **Variants.** Crazyhouse, Chess960, King of the Hill, Three-check, Antichess, Atomic, Horde and Racing Kings are recognised (page title, address, game headline, Chess960 and Horde boards); the helper then says that its engines only know normal chess and suggests no move. "It is normal chess: work anyway" overrides it. **Playing variants is not supported** (the ready-made Fairy-Stockfish build needs threads, which a normal page does not allow, and my own one-thread build is unfinished).
+* **Honest engine line.** "Engine: Stockfish 19 · depth 18 · 1.2M nodes · 0.9 s" shows the real search; with "Hide debug" OFF the window shows what the engine calls itself ("id name"). If no engine can start and the answer comes from the Lichess cloud database, the window says so with a warning (that answer is instant because it is not a search).
+* **Auto move** can be turned on in the window: it asks "is your opponent the computer?" inside the window (no browser pop-up), refuses games against people, and works on bot games, puzzles and offline boards.
 
 ## Auto move (back in 2.2, with a page check)
 

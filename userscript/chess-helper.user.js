@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.1.0
-// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Human-Like mode, elo, fast checkmate, optional Auto move. The helper window opens by itself.
+// @version      2.2.0
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, Analysis game, traps and gambits (Troll Gambit), Human-Like, opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
 // @match        *://*/*
@@ -446,6 +446,7 @@
         reset() {
             this.sum = 0;
             this.n = 0;
+            this.target = ACC.LOW + 1 + Math.random() * 6;                            // every game has its own form (71..77 % aimed; what is reached is a little higher), so it does not always end at the same number
         }
 
         add(a) {
@@ -454,7 +455,7 @@
         }
 
         mean() {
-            return this.n === 0 ? ACC.TARGET : this.sum / this.n;
+            return this.n === 0 ? (this.target || ACC.TARGET) : this.sum / this.n;
         }
     }
 
@@ -529,8 +530,9 @@
         }
         if (okCount < 2) return {index: 0, accuracy: acc[0]};
         const gain = Math.min(8.0, 0.15 * meter.n);
-        let steer = ACC.TARGET + gain * (ACC.TARGET - meter.mean());          // behind the target: play more accurately
-        steer = Math.max(52, Math.min(99.5, steer));
+        const tgt = meter.target || ACC.TARGET;
+        let steer = tgt + gain * (tgt - meter.mean());                        // behind the target: play more accurately
+        steer = Math.max(52, Math.min(99.5, steer));                         // only a short correction goes low: the target of the game itself is 74-81 %
         // find the weight that gives the wanted accuracy (the accuracy grows with beta)
         const BMIN = -0.3, BMAX = 4;
         let beta;
@@ -1079,41 +1081,857 @@
         return null;
     }
 
+    // ====================================================================== chess variants (the engine only knows normal chess)
+    const VARIANT_WORDS = [[/crazyhouse|bughouse|chess ?house/i, 'Crazyhouse'], [/chess ?960|fischer ?random|freestyle chess/i, 'Chess960'], [/king of the hill/i, 'King of the Hill'],
+        [/three[- ]check|3[- ]check/i, 'Three-check'], [/anti-?chess|losing chess|suicide chess/i, 'Antichess'], [/\batomic\b/i, 'Atomic'], [/\bhorde\b/i, 'Horde'], [/racing kings/i, 'Racing Kings']];
+    /** The variant named in a page title, an address or a game headline, or null. */
+    function variantFromText(text) {
+        const t = String(text || '');
+        for (const [re, name] of VARIANT_WORDS) if (re.test(t)) return name;
+        return null;
+    }
+    /** The variant a board position gives away, or null: a Horde board (more than 8 white pawns) or a Chess960 start (the usual pieces on the first rows, but not in the usual order). */
+    function variantFromBoard(board) {
+        let wp = 0;
+        for (const c of board) if (c === 'P') wp++;
+        if (wp > 8) return 'Horde';
+        const row = (r) => board.slice(r * 8, r * 8 + 8).join('');
+        if (row(1) === 'pppppppp' && row(6) === 'PPPPPPPP' && board.slice(16, 48).every((c) => c === '.')) {
+            const black = row(0), white = row(7);
+            const sorted = (x) => x.split('').sort().join('');
+            if (white === black.toUpperCase() && sorted(white) === sorted('RNBQKBNR') && white !== 'RNBQKBNR' && white.indexOf('R') < white.indexOf('K') && white.lastIndexOf('R') > white.indexOf('K')) return 'Chess960';
+        }
+        return null;
+    }
     // ====================================================================== where Auto move is allowed
     /**
      * Auto move may only play on offline / local boards, against the computer (bots), in puzzles and on analysis boards. Never in a game
-     * against a person: engine help or auto-play there breaks the rules of chess sites. Anything that is not recognised is refused.
-     * @param f {protocol, hostname, pathname, opponent: {name, profileLink, botTitle} | null}
-     * @returns {ok, kind: 'offline'|'bot'|'puzzle'|'analysis'|null, why}
+     * against a person: engine help or auto-play there breaks the rules of chess sites.
+     *
+     *  - known game-against-a-person pages (chess.com live / daily games, Lichess games against a person): refused, nothing can change that
+     *  - known computer / puzzle / analysis / offline pages: allowed at once
+     *  - a page that is not recognised (another URL of a bot game, another website, an unreadable opponent): `ask` is set, so the window asks the
+     *    person "is your opponent the computer?" once; with a yes (`attested`) it is allowed for that page only
+     * @param f {protocol, hostname, pathname, attested, opponent: {name, profileLink, botTitle, botWord} | null}
+     * @returns {ok, kind: 'offline'|'bot'|'puzzle'|'analysis'|null, why, ask}
      */
     function autoPolicy(f) {
         const host = String((f && f.hostname) || '').toLowerCase().replace(/^\[|\]$/g, '');
         const path = String((f && f.pathname) || '/');
+        const attested = !!(f && f.attested);
+        const o = (f && f.opponent) || null;
         const yes = (kind, why) => ({ok: true, kind, why});
         const no = (why) => ({ok: false, kind: null, why});
+        const maybe = (why) => (attested ? yes('bot', 'you said the opponent on this page is the computer') : {ok: false, kind: null, ask: true, why});
         if (f && f.protocol === 'file:') return yes('offline', 'a file on this computer');
         if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return yes('offline', 'a local page');
         const on = (d) => host === d || host.endsWith('.' + d);
+        const botByName = !!(o && o.botWord && !o.profileLink);                 // the opponent's name area says bot / engine / computer and is not a profile link
         if (on('chess.com')) {
-            if (/^\/play\/computer(\/|$)/i.test(path)) return yes('bot', 'a game against the computer');
+            if (/^\/(game\/(live|daily|archive)|live|daily|play\/online|events|arena|tournament|club\/match)(\/|$)/i.test(path)) return no('This chess.com page is a game against a person (live or daily), a tournament or a match.');
+            if (/^\/(play\/computer|game\/computer|computer|play\/bots?|bots?)(\/|$)/i.test(path)) return yes('bot', 'a game against the computer');
             if (/^\/(puzzles?|lessons?|drills?)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle or lesson page');
             if (/^\/(practice|analysis|explorer|library|learn)(\/|$)/i.test(path)) return yes('analysis', 'a practice or analysis page');
-            return no('This chess.com page is not a game against the computer (/play/computer), a puzzle, a lesson, practice or analysis.');
+            if (botByName) return yes('bot', 'the opponent is a bot or engine (' + (o.name || '').slice(0, 40) + ')');
+            return maybe('This chess.com page is not one that is known to be a game against the computer.');
         }
         if (on('lichess.org')) {
             if (/^\/(training|streak|storm|racer)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle page');
             if (/^\/(analysis|editor|practice|study|learn)(\/|$)/i.test(path)) return yes('analysis', 'an analysis, practice or study board');
             if (/^\/[A-Za-z0-9]{8}([A-Za-z0-9]{4})?(\/(white|black))?\/?$/.test(path)) {            // a game: only when the opponent is the computer or a BOT account
-                const o = f && f.opponent;
-                if (!o) return no('Lichess game: the opponent could not be read, so it is treated as a person.');
+                if (!o) return maybe('Lichess game: the opponent could not be read.');
                 if (o.botTitle) return yes('bot', 'a game against a BOT account');
                 if (!o.profileLink && /stockfish|fairy|level\s*\d|\bai\b|computer/i.test(o.name || '')) return yes('bot', 'a game against the computer');
                 return no('The opponent on this Lichess game looks like a person.');
             }
-            return no('This Lichess page is not a game against the computer, a puzzle or an analysis board.');
+            return maybe('This Lichess page is not a game against the computer, a puzzle or an analysis board.');
         }
-        return no('This website is not recognised as an offline board, a puzzle, an analysis board or a game against the computer.');
+        if (botByName) return yes('bot', 'the opponent is a bot or engine (' + (o.name || '').slice(0, 40) + ')');
+        return maybe('This website is not recognised as an offline board, a puzzle, an analysis board or a game against the computer.');
     }
+
+    // ====================================================================== traps and gambits (the "Troll Gambit" book)
+    /**
+     * Every line: [side that plays the gambit, name, moves]. Our moves carry a letter: t = at most 0.30 pawns worse than the engine's best
+     * move when the book was made, g = at most 0.70, x = at most 1.10. The opponent's moves are plain. Made with the real Stockfish 19 by
+     * engines/build-gambit-book.js; every move is checked again with the live engine before it is played.
+     */
+    // <book>
+    const GAMBIT_DATA = [
+        ["w","Albin Counter trap","d2d4:t c7c6"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t c7c6"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t d5c4"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 g1f3:t b8c6 c1f4:t c6b4 b1a3:t a7a6 e1c1:t"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 g1f3:t b8c6 c1f4:t c8e6"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 g1f3:t c8e6"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g b8c6 e3d4:g d8d4 d1d4:t c6d4 f1d3:t d4c6 c1f4:t c6b4 d3e4:t f7f5"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g b8c6 e3d4:g f8b4 b1c3:t d8d4 d1d4:t c6d4 f1d3:t c8e6 c1e3:t e8c8"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8b4 c1d2:t b4c5 g1f3:t b8c6 e3d4:t c5d4 f3d4:g d8d4 d2c3:t d4d1"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8b4 c1d2:t b4c5 g1f3:t d4e3 f2e3:t g8h6 b2b4:t c5e7 f1e2:t b8d7"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8b4 c1d2:t d4e3"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8e7"],
+        ["w","Albin Counter trap","d2d4:t d7d5 c2c4:t e7e6"],
+        ["w","Albin Counter trap","d2d4:t e7e6"],
+        ["w","Albin Counter trap","d2d4:t g8f6"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c1f4"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g b1c3"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g c4d5"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t a2a3"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t b1d2 g8e7:t a2a3 e7g6:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t b1d2 g8e7:t d2b3 e7f5:t e2e4 d4e3:t d1d8 c6d8:t f2e3 d8c6:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t e2e3"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t g2g3 c8e6:x b1d2 d8d7:t a2a3 g8e7:t b2b4 e7g6:t c1b2 f8e7:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t g2g3 c8e6:x b1d2 d8d7:t f1g2 e8c8:t e1g1 e6h3:t g2h3 d7h3:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t g2g3 c8e6:x b2b3 f7f6:t e5f6 f8b4:g c1d2 d8f6:t a2a3 b4d6:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8c6:t g2g3 c8e6:x f1g2 f7f6:t e1g1 f6e5:t d1b3 e6c8:t e2e3 f8e7:t"],
+        ["b","Albin Countergambit","d2d4 d7d5:t c2c4 e7e5:g e2e3"],
+        ["b","Albin Countergambit","d2d4 d7d5:t e2e3"],
+        ["b","Albin Countergambit","d2d4 d7d5:t g1f3"],
+        ["b","Albin Countergambit","e2e3"],
+        ["b","Albin Countergambit","e2e4"],
+        ["b","Albin Countergambit","g1f3"],
+        ["b","Benko Gambit","c2c4"],
+        ["b","Benko Gambit","d2d4 g8f6:t c1f4"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4c5"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1g5"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5a6 c8a6:t b1c3 g7g6:t a2a4 d8a5:t c1d2 f8g7:t e2e4 a6f1:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5a6 c8a6:t b1c3 g7g6:t e2e4 a6f1:t e1f1 d7d6:t g2g3 f8g7:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5a6 c8a6:t b1c3 g7g6:t e2e4 a6f1:t e1f1 d7d6:t h2h3 b8d7:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5a6 c8a6:t e2e3 a6f1:t e1f1 e7e6:t b1c3 f6d5:t c3d5 e6d5:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5a6 c8a6:t g2g3 g7g6:t b1c3 f8g7:t g1h3 d8b6:t f1g2 e8g8:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5b6 c8b7:t a2a4"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t b5b6 c8b7:t b1c3 e7e6:t e2e4 e6d5:t e4d5 d7d6:t g2g4 h7h6:t"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 a7a6:t e2e3"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g2g4"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g e2e3"],
+        ["b","Benko Gambit","d2d4 g8f6:t c2c4 c7c5:g g1f3"],
+        ["b","Benko Gambit","d2d4 g8f6:t e2e3"],
+        ["b","Benko Gambit","d2d4 g8f6:t g1f3"],
+        ["b","Benko Gambit","e2e4"],
+        ["b","Benko Gambit","g1f3"],
+        ["b","Blackburne Shilling Gambit","d2d4"],
+        ["b","Blackburne Shilling Gambit","e2e3"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t b1c3"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t d1h5"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t d2d4"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t d2d4"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x e1g1"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 e5d4:t d1e2 g7g6:t d2d3 f8g7:t e1g1 g8e7:t"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 e5d4:t d1e2 g7g6:t e1g1 f8g7:t f2f4 g8e7:t f4f5 d7d5:t c4b3 g6f5:t"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 e5d4:t e1g1 g8f6:t d2d3 d7d5:t e4d5 c8g4:t f2f3 g4d7:t f1e1 f8e7:t"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 e5d4:t e1g1 g8f6:t f1e1 d7d6:t c2c3 f8e7:t c3d4 d6d5:t e4d5 f6d5:t"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3e5 d8g5:t c4f7 e8d8:t e1g1 g5e5:t d2d3 g8h6:t f7d5 c7c6:t c2c3 d4f3:t"],
+        ["b","Blackburne Shilling Gambit","e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3e5 d8g5:t e5f7"],
+        ["b","Blackburne Shilling Gambit","g1f3"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t c7c6"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8f5"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t e7e5"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f5"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c7c6"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c8f5"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t c7c6 f1d3:t c8g4 h2h3:t g4f3 d1f3:t d8d4 c1e3:t"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t c7c6 f1d3:t g7g6"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t e7e6 f1d3:t b8c6 a2a3:t a7a6 c1e3:t f8e7 h2h3:t e8g8"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t e7e6 f1d3:t c7c5 c1g5:t c5d4 g5f6:x d8f6 c3e4:t f6e7"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t e7e6 f1d3:t f8e7 a2a3:t e8g8 d1e2:t b8c6 c1e3:t f6d5"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t g7g6 f1c4:t b8c6 d4d5:t c6a5 c4e2:t b7b6 c1f4:t f8g7"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4f3 g1f3:t g7g6 f1c4:t f8g7 c1g5:t e8g8 e1g1:t c8g4 d1d3:t b8c6"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t e7e6"],
+        ["w","Blackmar-Diemer Gambit","d2d4:t g8f6"],
+        ["b","Budapest Gambit","c2c4"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c1f4"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t b1c3 g7g5:t f4c1"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t b1c3 g7g5:t f4g3 g4e5:t e2e3 d7d6:t h2h4 g5g4:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t e2e3"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t g1f3 f8b4:t b1c3 b4c3:t b2c3 d8e7:t d1d5 f7f6:t e5f6 g4f6:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t g1f3 f8b4:t b1d2 d8e7:t a2a3 b4d2:g d1d2 e8g8:t d2d5 f8e8:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t g1f3 f8b4:t b1d2 d8e7:t e2e3 g4e5:t f1e2 e5f3:t e2f3 c6e5:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t g1f3 f8b4:t b1d2 d8e7:t e2e3 g4e5:t f3e5 c6e5:t f1e2 d7d6:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:t g1f3 f8b4:t f4d2 b4c5:t e2e3 e8g8:t b1c3 f8e8:t c3d5 c6e5:t"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e3"],
+        ["b","Budapest Gambit","d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t g1f3"],
+        ["b","Budapest Gambit","d2d4 g8f6:t e2e3"],
+        ["b","Budapest Gambit","d2d4 g8f6:t g1f3"],
+        ["b","Budapest Gambit","e2e4"],
+        ["b","Budapest Gambit","g1f3"],
+        ["w","Center Game Gambit","e2e4:t c7c5"],
+        ["w","Center Game Gambit","e2e4:t c7c6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t b8c6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t d7d6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t d8h4"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t d7d5 d1d5:g d8d5 e4d5:t b8d7 g1f3:t d7b6 c4b5:t c8d7"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t d7d5 d1d5:g f8b4 b1d2:t d8d5 e4d5:t g8f6 b2f6:t g7f6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t f8b4 b1c3:t b8c6 d1b3:t d8e7 e1c1:t c6a5 c4f7:t e8f8"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t f8b4 b1c3:t d8e7 g1e2:t g8f6 e4e5:t e7e5 e1g1:t e8g8"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t f8b4 b1c3:t g8f6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t g8f6 e4e5:t d7d5 e5f6:t f8b4 b2c3:t b4c3 b1c3:t"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t g8f6 e4e5:t f8b4 e1f1:x d7d5 e5f6:t d5c4 d1e2:g c8e6"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d5"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8b4"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8e7"],
+        ["w","Center Game Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6"],
+        ["w","Center Game Gambit","e2e4:t e7e6"],
+        ["w","Danish Gambit","e2e4:t c7c5"],
+        ["w","Danish Gambit","e2e4:t c7c6"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t d7d6"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t d8e7"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t f8b4 b1c3:t b8c6 d1b3:t d8e7 e1c1:t g8f6 c3d5:t f6d5"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t f8b4 b1c3:t g8f6 e4e5:t d7d5 e5f6:t d8f6 c4b5:t c7c6"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t g8f6 e4e5:t f6e4 b1c3:t e4c3 d1f3:g d8e7 b2c3:t b8c6"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c1b2:t g8f6 e4e5:t f8b4 b2c3:t b4c3 b1c3:t d7d5 e5f6:t d5c4"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d5 d1d5:g c8e6"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d5 d1d5:g d8d5 e4d5:t c3b2 c1b2:t g8f6 b2f6:t g7f6 g1f3:t c8g4"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d5 d1d5:g d8d5 e4d5:t c3c2 b1c3:t c8f5 g1f3:t"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8c5"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5"],
+        ["w","Danish Gambit","e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8e7"],
+        ["w","Danish Gambit","e2e4:t e7e6"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g c2c4"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1f4"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g c3e4 f8e7:t e4f6 e7f6:t g5e3 b8c6:t c2c3 e6e5:t d4e5 c6e5:t"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g c3e4 f8e7:t e4g3 e8g8:t g1f3 c7c5:t d4c5 h7h6:t g5f6 e7f6:t"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g c3e4 f8e7:t g5f6 e7f6:t d1h5 g7g6:t h5h6 b7b6:t g1f3 c8b7:t"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g c3e4 f8e7:t g5f6 e7f6:t g1f3 e8g8:t d1d2 d7d5:t e4f6 d8f6:t"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g f2f3 h7h6:t g5f6 d8f6:t f3e4 f8b4:t g1f3 c7c5:t a2a3 b4c3:g"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 e7e6:g g5f6 d8f6:t"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f2f3"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t c1f4"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t c1g5"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g e2e4 f5e4:t f2f3"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g g1f3"],
+        ["b","Dutch Staunton trap","d2d4 f7f5:g g2g3"],
+        ["b","Dutch Staunton trap","e2e3"],
+        ["b","Dutch Staunton trap","e2e4"],
+        ["b","Dutch Staunton trap","g1f3"],
+        ["b","Elephant Gambit","c2c4"],
+        ["b","Elephant Gambit","d2d4"],
+        ["b","Elephant Gambit","e2e4 e7e5:t b1c3"],
+        ["b","Elephant Gambit","e2e4 e7e5:t d2d4"],
+        ["b","Elephant Gambit","e2e4 e7e5:t f1e2"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g d2d4"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8f6:t b1c3 f8e7:t c3e4 f6d5:t c2c4 d5f4:t e2e3 f4e6:t d2d4 f7f5:t"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8f6:t b1c3 f8e7:t d5d6 e4f3:x d6e7 d8e7:t e2e7 e8e7:t d2d3 b8c6:t"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8f6:t d2d3 f8b4:x c2c3 e8g8:t d3e4 b4c5:t c1g5 c7c6:t d5c6 b8c6:t"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8f6:t f3g5 d8d5:g d2d3 f8b4:t c2c3 e8g8:t c3b4 e4d3:t e2d3 f8e8:t"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8f6:t f3g5 d8d5:g h2h4 b8c6:t b1c3 d5e5:t g5e4 c6d4:t"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3d4"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3e5"],
+        ["b","Elephant Gambit","e2e4 e7e5:t g1f3 d7d5:g f3e5"],
+        ["b","Elephant Gambit","g1f3"],
+        ["w","Elephant Trap watcher","d2d4:t c7c6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t c7c6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t d5c4"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t c7c6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8b4"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t d7b6 g5f6:x d8f6 d5e6:t"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t e6d5 e2e3:t c7c6 f1d3:t f8d6 d1c2:t h7h6 g5f6:x d7f6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t e6d5 e2e3:t c7c6 f1d3:t f8e7 h2h3:t f6e4 g5e7:t d8e7"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t e6d5 e2e3:t f8e7 g5f4:t a7a6 g1f3:t b7b5 a2a3:t e8g8"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t e6d5 e2e3:t h7h6 g5f6:g d7f6 g1f3:t f8d6 f1d3:t c7c6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t h7h6 g5f6:t d7f6 d5e6:t c8e6 g1f3:t c7c6 d1c2:t f8d6"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8d7 c4d5:t h7h6 g5f6:t d8f6 d5e6:t f6e6 g1f3:t f8b4 e2e3:t e8g8"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t d5c4"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f8e7"],
+        ["w","Elephant Trap watcher","d2d4:t d7d5 c2c4:t g8f6"],
+        ["w","Elephant Trap watcher","d2d4:t e7e6"],
+        ["w","Elephant Trap watcher","d2d4:t g8f6"],
+        ["b","Elephant Trap","c2c4"],
+        ["b","Elephant Trap","d2d4 d7d5:t c1f4"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t c4d5 e6d5:t c3d5"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t c4d5 e6d5:t d1c2 h7h6:t c3d5 c7c6:t g5f6 d7f6:t d5f6 d8f6:t"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t c4d5 e6d5:t e2e3 h7h6:t g5f4 c7c6:t f1d3 f8b4:t h2h3 e8g8:t"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t e2e3 c7c6:t a2a3 h7h6:t g5h4 f8e7:t d1c2 b7b6:t c4d5 f6d5:g"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t e2e3 c7c6:t c4d5 e6d5:t f1d3 h7h6:t g5f4 f8b4:t h2h3 e8g8:t"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t g1f3 h7h6:t g5f6"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 b8d7:t g1f3 h7h6:t g5h4 d5c4:t e2e3 a7a6:t a2a4 f8e7:t"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c4d5"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1f3"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t c4d5"],
+        ["b","Elephant Trap","d2d4 d7d5:t c2c4 e7e6:t g1f3"],
+        ["b","Elephant Trap","d2d4 d7d5:t e2e3"],
+        ["b","Elephant Trap","d2d4 d7d5:t g1f3"],
+        ["b","Elephant Trap","e2e4"],
+        ["b","Elephant Trap","g1f3"],
+        ["b","Englund Gambit","c2c4"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t b1c3"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t c1f4"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t e2e4"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1c3 c6e5:t c1f4"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1c3 c6e5:t e2e4 c7c6:t c1e3 e5g4:t"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1c3 c6e5:t e2e4 c7c6:t f3e5 e7e5:t f2f4 e5e7:t f1e2 f7f5:t e4e5 d7d6:t"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1f4 e7b4:t f4d2 b4b2:t b1c3 f8b4:t a1b1 b2c3:x d2c3 b4c3:t f3d2 d7d6:t"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1f4 e7b4:t f4d2 b4b2:t d2c3"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1g5 f7f6:t e5f6 g7f6:x g5e3 b7b6:t b1c3 c8b7:t c3d5 e7d6:t e3f4 c6e5:t"],
+        ["b","Englund Gambit","d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1g5 f7f6:t e5f6 g7f6:x g5f4 e7b4:t f4d2 b4b2:t b1c3 f8b4:t a1b1 b2a3:t"],
+        ["b","Englund Gambit","e2e4"],
+        ["b","Englund Gambit","g1f3"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t c1f4"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1c3 d8e7:t c3d5 e7d8:t g1f3 c7c6:t d5e3 g8f6:t"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1c3 d8e7:t c3d5 e7d8:t g2g3"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1c3 d8e7:t g1f3"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e2e4"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 g8f6:t b1c3 b8c6:t c1g5 h7h6:t g5h4 c8e6:t e2e3 g7g5:t h4g3 d6g3:g"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 g8f6:t b1c3 b8c6:t c3b5 e8g8:t b5d6 c7d6:t e2e3 f8e8:t f1e2 d6d5:t"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 g8f6:t c1g5 h7h6:t g5f6 d8f6:t d1d4 f6d4:t f3d4 c7c5:t d4b3 c8f5:t"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 g8f6:t c1g5 h7h6:t g5h4 d8e7:t e2e3 b8c6:t f1b5 g7g5:t h4g3 d6g3:t"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t f2f4"],
+        ["b","Englund, Hartlaub","d2d4 e7e5:x d4e5 d7d6:t g1f3"],
+        ["b","Englund, Hartlaub","e2e3"],
+        ["b","Englund, Hartlaub","e2e4"],
+        ["b","Englund, Hartlaub","g1f3"],
+        ["w","Evans Gambit","e2e4:t c7c5"],
+        ["w","Evans Gambit","e2e4:t c7c6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4a5 d2d4:t a5b6 f3e5:t c6e5 d4e5:t g8e7 d1h5:t d7d5"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4a5 d2d4:t b7b5 c4b5:t c6d4 f3d4:t e5d4 d1d4:t d8f6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4a5 d2d4:t e5d4 e1g1:t d7d6 d1b3:t d8e7 e4e5:t d6e5"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4a5 d2d4:t e5d4 e1g1:t g8f6 e4e5:t d7d5 e5f6:t d5c4"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4d6 d2d4:t g8f6 f3g5:t"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4d6 d2d4:t h7h6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4e7 d2d4:t c6a5 c4e2:t d7d6 d1a4:t c7c6 d4e5:t d6e5"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b4 c2c3:t b4e7 d2d4:t e5d4 d1b3:t c6a5 c4f7:t e8f8 b3a4:t f8f7"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5e7"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c6b4"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Evans Gambit","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Evans Gambit","e2e4:t e7e6"],
+        ["b","Falkbeer Countergambit","d2d4"],
+        ["b","Falkbeer Countergambit","e2e3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t b1c3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t d2d4"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g d2d3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b1c3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t b1c3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d1e2 c8g4:t e2e3 f6d5:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d1e2 c8g4:t g1f3 d8e7:g d3e4 f6e4:t b1d2 e4d2:t e2e7 f8e7:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d3e4 f6e4:t c1e3 d8h4:t g2g3 e4g3:t g1f3 h4h5:t h2g3 h5h1:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d3e4 f6e4:t d1e2 d8d5:t b1d2 f7f5:t d2e4 f5e4:t c1e3 c8e6:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d3e4 f6e4:t g1f3 f8c5:t d1e2 c8f5:t b1c3 d8e7:t c1e3 c5e3:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 g8f6:t d3e4 f6e4:t g1f3 f8c5:t f1d3 e4f2:t d1e2 d8e7:t e2e7 e8e7:t"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t f2f4 d7d5:g g1f3"],
+        ["b","Falkbeer Countergambit","e2e4 e7e5:t g1f3"],
+        ["b","Falkbeer Countergambit","g1f3"],
+        ["b","Fishing Pole Trap","d2d4"],
+        ["b","Fishing Pole Trap","e2e3"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t b1c3"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t d1h5"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t d2d4"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t d2d4"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 d7c6:t b1c3"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 d7c6:t d2d3 f8b4:t b1c3"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 d7c6:t d2d3 f8b4:t b1d2 f6d7:t a2a3 b4d6:t"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d2d3 f8c5:t b5c6 d7c6:t a2a4 e8g8:t e1g1 f8e8:t b1a3 f6d7:t a3c4 b7b6:t"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d2d3 f8c5:t b5c6 d7c6:t c1g5 d8d6:t g5d2 c8e6:t e1g1 e8c8:t d1e1 e6g4:t"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d2d3 f8c5:t c2c3 e8g8:t b1d2 f8e8:t a2a4 a7a6:t b5c4 d7d5:t e4d5 f6d5:t"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d2d3 f8c5:t c2c3 e8g8:t e1g1 d7d5:t e4d5 d8d5:t b5c4 d5d6:t b2b4 c5b6:t"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t e1g1"],
+        ["b","Fishing Pole Trap","e2e4 e7e5:t g1f3 b8c6:t f1c4"],
+        ["b","Fishing Pole Trap","g1f3"],
+        ["w","Fried Liver Attack","e2e4:t c7c5"],
+        ["w","Fried Liver Attack","e2e4:t c7c6"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t d7d6 d4d5:t c6b4"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t d7d6 d4d5:t c6b8 c4d3:t a7a5"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t d7d6 d4d5:t c6b8 c4d3:t b8d7 c2c4:t"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t e5d4"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t b7b5 c4b5:t d8d5 b5c6:t d5c6 d1f3:t c6c2 f3a8:t c2c1"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t c6d4 c2c3:t b7b5 c3d4:t b5c4 d4e5:t d8d5 e5f6:g d5g5"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t c6d4 c2c3:t h7h6 g5f7:t e8f7 c3d4:t e5d4 d5d6:g f7g6"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t f6d5 g5f7:t e8f7 d1f3:t f7e6 b1c3:t c6b4"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t f6d5 g5f7:t e8f7 d1f3:t f7e6 b1c3:t c6d4 c4d5:t e6d7"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t d7d5 e4d5:t f6d5 g5f7:t e8f7 d1f3:t f7e8 c4d5:t d8f6 d5c6:t f6c6"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Fried Liver Attack","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Fried Liver Attack","e2e4:t e7e6"],
+        ["w","Goring Gambit","e2e4:t c7c5"],
+        ["w","Goring Gambit","e2e4:t c7c6"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t c3b2 c1b2:t f8b4 b1c3:t g8f6 e1g1:t b4c3 b2c3:t e8g8"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t c3b2 c1b2:t g8f6 e1g1:t f8e7 f3g5:g e8g8 e4e5:t d7d5"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t c3c2 d1c2:t d7d6 e1g1:t c8e6 c4e6:t f7e6 f3g5:t"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t c3c2 d1c2:t g8f6 e4e5:t d7d5 c4b5:t f6d7 b5c6:t b7c6"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t f8b4 e1g1:t c3b2 c1b2:t g8f6 f3g5:t e8g8 e4e5:t c6e5"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 f1c4:t f8b4 e1g1:t g8f6 e4e5:t c3b2 c1b2:t f6h5 d1d5:t e8g8"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d7d5"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g g8f6"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Goring Gambit","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Goring Gambit","e2e4:t e7e6"],
+        ["b","Icelandic Gambit","c2c4"],
+        ["b","Icelandic Gambit","d2d4"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g d2d3"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g b1c3"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t b1c3 f8b4:t d2d3 b8c6:t g1f3 b4c3:g b2c3 d8e7:t c1e3 f6g4:t"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t b1c3 f8b4:t f1e2 d8e7:t g1f3 b4c3:g b2c3 e6c4:t d2d3 c4a6:t"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t b1c3 f8b4:t g1f3 e8g8:g f1e2 c7c5:t e1g1 b8c6:t a2a3 b4c3:t"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t f1e2"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t g1f3 c7c5:t b1c3 b8c6:t f1e2 d8d7:t d2d3 h7h6:t c1e3 f6g4:t"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c8e6:t g1f3 c7c5:t f1e2 b8c6:t b1c3 d8d7:t d2d3 h7h6:t c1e3 f6g4:t"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1f3"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t f1b5"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4d5 g8f6:t g1f3"],
+        ["b","Icelandic Gambit","e2e4 d7d5:g e4e5"],
+        ["b","Icelandic Gambit","g1f3"],
+        ["w","Italian Rousseau","e2e4:t c7c5"],
+        ["w","Italian Rousseau","e2e4:t c7c6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t d7d6 f3g5:t d8e7"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t d7d6 f3g5:t g8h6 e1g1:t c8g4 f2f3:t f8e7 f3g4:t e7g5"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t d8f6 e1g1:t f6d6 c1d2:t f8e7 b1c3:t d6g6 c3d5:t e7d8"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t d8f6 e1g1:t h7h6 b1c3:t g8e7 c3d5:t e7d5 e4d5:t c6e7"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t g8f6 f3g5:t d7d5 e4d5:t c6a5 c4b5:g c7c6 d5c6:t d8d1"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t g8f6 f3g5:t d7d5 e4d5:t f6d5"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 d3e4:t g8f6 f3g5:t f8c5 g5f7:g c5f2 e1f2:t f6e4 f2e3:t d8h4"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8e7 a2a4:t a7a6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8e7 a2a4:t d7d6 a4a5:t a7a6 b1c3:t"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8e7 a2a4:t d7d6 a4a5:t f5f4"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t g8f6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Italian Rousseau","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Italian Rousseau","e2e4:t e7e6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t c7c5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t c7c6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g b8c6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g d7d5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g d7d6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t d7d5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8e7"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g d7d5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t d8e7 d2d4:t d7d6 e5g4:t e7e4 d1e2:t e4e2 f1e2:t h7h5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t d8e7 d2d4:t g8f6 f1c4:t d7d5 e4d5:t b8d7 c1f4:t d7e5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t f8g7 d2d4:t d7d6 e5f7:g e8f7 f1c4:g f7e8 b1c3:t"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t f8g7 d2d4:t g8f6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t g8f6 f1c4:t b8c6 d2d4:t d7d5 e4d5:t c6e5 d4e5:t d8e7"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t g8f6 f1c4:t d7d5 e4d5:t f8d6 d2d4:t e8g8 c1f4:t f6h5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t g8f6 f1c4:t d7d5 e4d5:t f8d6 d2d4:t f6h5 e1g1:t e8g8"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3e5:t g8f6 f1c4:t d7d5 e4d5:t f8g7 d2d4:t e8g8 c1f4:t f6d5"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e5 f2f4:g e5f4 g1f3:t g8f6"],
+        ["w","King's Gambit, Kieseritzky","e2e4:t e7e6"],
+        ["w","King's Gambit, Muzio","e2e4:t c7c5"],
+        ["w","King's Gambit, Muzio","e2e4:t c7c6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x b8c6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x d7d5"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x d7d6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d5"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x b8c6 d2d4:t f8g7 h2h4:t h7h6 h4g5:g h6g5 h1h8:t g7h8 e4e5:t d7d5"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x b8c6 d2d4:t g5g4 c1f4:g g4f3 d1f3:t d8h4 f4g3:x h4f6 f3f6:t g8f6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x f8g7 b1c3:t"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g5g4 e1g1:t d7d5 e4d5:t f8g7 d1e2:t g8e7 f3e5:t e8g8 b1c3:t c7c6"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g5g4 e1g1:t d7d5 e4d5:t g4f3 d1f3:t f8d6 d2d4:t g8e7 c1f4:t d6f4"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g5g4 e1g1:t g4f3 d1f3:t d8f6 d2d3:t b8c6 c1f4:t d7d6 b1c3:t f6g7"],
+        ["w","King's Gambit, Muzio","e2e4:t e7e6"],
+        ["b","Lasker Trap","c2c4"],
+        ["b","Lasker Trap","d2d4 d7d5:t c1f4"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g b1c3"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g c4d5"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 f8b4:t b1d2 d4e3:t f2e3 d8h4:t g2g3 h4e4:t g1f3 b8c6:t a2a3 b4d2:t"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 f8b4:t c1d2 d4e3:t d2b4"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 f8b4:t c1d2 d4e3:t f2e3 b4d2:t d1d2 d8d2:t b1d2 b8c6:t g1f3 c8d7:t"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 f8b4:t e1e2 c8e6:t b2b3 c7c5:t a2a3 b4a5:t b3b4 e6c4:x e2e1 c4f1:t"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 f8b4:t e1e2 c8e6:t d1d3 b8c6:t g1f3 d4e3:t c1e3 d8d3:t e2d3 e8c8:t"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 b8c6:t b1d2"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 b8c6:t g1f3 f8b4:g b1d2 a7a5:t"],
+        ["b","Lasker Trap","d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 b8c6:t g1f3 f8b4:g c1d2"],
+        ["b","Lasker Trap","d2d4 d7d5:t e2e3"],
+        ["b","Lasker Trap","d2d4 d7d5:t g1f3"],
+        ["b","Lasker Trap","e2e4"],
+        ["b","Lasker Trap","g1f3"],
+        ["b","Latvian Gambit","d2d4"],
+        ["b","Latvian Gambit","e2e3"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t d2d4"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t f1c4"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 e5d4:t c3d5"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 e5d4:t f3d4 f8b4:t d4c6 b4c3:x b2c3 b7c6:t f1d3 e8g8:t e1g1 f8e8:t"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 e5d4:t f3d4 f8b4:t f2f3 e8g8:t d4c6 b4c3:t"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 c6d4:t f3d4 e5d4:t c3d5 f6d5:t e4d5 d8e7:t d1e2 a7a6:t b5d3 e7e2:t"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 c6d4:t f3d4 e5d4:t e4e5 d4c3:t e5f6 c3d2:g c1d2 d8f6:t e1g1 f6d6:t"],
+        ["b","Latvian Gambit","e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 c6d4:t f3e5 d8e7:t e5f3 d4b5:t c3b5 e7e4:t e1f1 e4c4:t d1e2 c4e2:t"],
+        ["b","Latvian Gambit","e2e4 e7e5:t d1h5"],
+        ["b","Latvian Gambit","e2e4 e7e5:t d2d4"],
+        ["b","Latvian Gambit","e2e4 e7e5:t g1f3"],
+        ["b","Latvian Gambit","g1f3"],
+        ["w","Legal Trap","e2e4:t c7c5"],
+        ["w","Legal Trap","e2e4:t c7c6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t b8c6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8c6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8c6 h2h3:t g4e6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8c6 h2h3:t g4f3 d1f3:t d8d7 c3e2:t g8f6 e1g1:t"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8c6 h2h3:t g4f3 d1f3:t g8f6 c3d5:t c6d4 d5f6:t d8f6 f3f6:t g7f6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 f3e5:t d6e5 d1g4:t b8c6 d2d3:t c6d4 g4g3:t f8d6 e1d1:t g8f6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 f3e5:t d6e5 d1g4:t g8f6 g4f3:t d8e7 c3d5:t f6d5 c4d5:t c7c6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 f3e5:t g4d1"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 f3e5:t g4e6 c4e6:t d6e5 e6d5:t c7c6 d5b3:t g8f6 f2f4:t f6h5"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 f3e5:t g4e6 c4e6:t f7e6 e5f3:t g8f6 d2d4:t f8g7 f3g5:t d8e7"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g8f6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t f8e7"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8f6"],
+        ["w","Legal Trap","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Legal Trap","e2e4:t e7e6"],
+        ["b","Marshall Attack","d2d4"],
+        ["b","Marshall Attack","e2e3"],
+        ["b","Marshall Attack","e2e4 e7e5:t b1c3"],
+        ["b","Marshall Attack","e2e4 e7e5:t d1h5"],
+        ["b","Marshall Attack","e2e4 e7e5:t d2d4"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t d2d4"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t b1c3"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t d2d4 c6d4:t f3d4 e5d4:t e4e5 f6e4:t d1d4 e4c5:t b1c3 b7b5:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t d2d4 c6d4:t f3e5 d8e7:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t e1g1 f8e7:t b1c3 b7b5:t a4b3 d7d6:t c3d5 c6a5:t d5e7 d8e7:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t e1g1 f8e7:t d2d4 c6d4:t f3d4 e5d4:t e4e5 f6e4:t d1g4 e4g5:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t e1g1 f8e7:t f1e1 b7b5:t a4b3 e8g8:t c2c3 d7d5:t d2d4 d5e4:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t e1g1 f8e7:t f1e1 b7b5:t a4b3 e8g8:t c2c3 d7d5:t e4d5 f6d5:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 g8f6:t e1g1 f8e7:t f1e1 b7b5:t a4b3 e8g8:t d2d4 c6d4:t f3d4 e5d4:t"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c6"],
+        ["b","Marshall Attack","e2e4 e7e5:t g1f3 b8c6:t f1c4"],
+        ["b","Marshall Attack","g1f3"],
+        ["w","Max Lange Attack","e2e4:t c7c5"],
+        ["w","Max Lange Attack","e2e4:t c7c6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g d7d6 f3g5:t d6d5 e4d5:t"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f6e4 f1e1:t d7d5 c4d5:t d8d5 b1c3:t d5c4 f3d2:t c4a6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8c5 e4e5:t d7d5 e5f6:t d5c4 f1e1:t c8e6 f3g5:t d8d5"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8c5 e4e5:t d7d5 e5f6:t d5c4 f1e1:t c8e6 f3g5:t g7g6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8c5 e4e5:t d7d5 e5f6:t d5c4 f1e1:t e8f8 c1g5:t g7f6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8c5 e4e5:t f6g4 c2c3:t d4d3 c1f4:t d7d6 f4g5:g d8d7"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8e7 f3d4:t c6d4 d1d4:t d7d6 c1f4:t e8g8 b1c3:t f6d7"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 e1g1:t f8e7 f3d4:t d7d6 d4c6:t b7c6 b1c3:t a7a5 b2b3:t a5a4"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Max Lange Attack","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Max Lange Attack","e2e4:t e7e6"],
+        ["b","Morra Siberian line","d2d4"],
+        ["b","Morra Siberian line","e2e3"],
+        ["b","Morra Siberian line","e2e4 c7c5:t b1c3"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1c4 e7e6:t d1e2"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1c4 e7e6:t g1f3 d7d6:t d1e2 f8e7:t e1g1 g8f6:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1e2"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t d1b3 e7e6:t c1f4 g8f6:t e1c1 f6h5:t f4e3 c8d7:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1b5 e7e5:t d1d5 g8f6:t b5c6 b7c6:t d5c6 c8d7:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1c4 e7e6:t d1e2 f8e7:t e1g1 g8f6:t f1d1 e6e5:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1c4 e7e6:t e1g1 g8f6:t d1e2 f8e7:t f1d1 e6e5:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1c4 e7e6:t e1g1 g8f6:t h2h3 f8e7:t d1e2 e8g8:t"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t d1d4"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t g1e2"],
+        ["b","Morra Siberian line","e2e4 c7c5:t d2d4 c5d4:t g1f3"],
+        ["b","Morra Siberian line","e2e4 c7c5:t f1e2"],
+        ["b","Morra Siberian line","e2e4 c7c5:t g1f3"],
+        ["b","Morra Siberian line","g1f3"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t a7a6 e1g1:t e7e6 d1e2:t f8e7 f1d1:t c8d7"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t e7e6 d1e2:t f8e7 e1g1:t g8f6 f1d1:t e6e5"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t g8f6 e1g1:g c8g4 d1b3:t g4e6 c4e6:t f7e6"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t g8f6 e1g1:g e7e6 d1e2:t f8e7 f1d1:t e6e5"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t e7e6 f1e2:t d7d6 e1g1:t f8e7 d1b3:t g8f6 f1d1:t d8c7"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t e7e6 f1e2:t f8e7 d1a4:t d7d6 e4e5:t d6e5 f3e5:t c8d7"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 g1f3:t g8f6 e4e5:t f6g4 d1e2:t"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d7d6"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t e7e6"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d5"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6"],
+        ["w","Morra, Siberian trap","e2e4:t c7c5 d2d4:t e7e6"],
+        ["w","Morra, Siberian trap","e2e4:t c7c6"],
+        ["w","Morra, Siberian trap","e2e4:t e7e5"],
+        ["w","Morra, Siberian trap","e2e4:t e7e6"],
+        ["b","Poisoned Pawn Najdorf","c2c4"],
+        ["b","Poisoned Pawn Najdorf","d2d4"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t b1c3"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t f1e2"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1e2"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t a2a4"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t b1a3"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t b1c3"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d4"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1b5"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t b1c3 a7a6:t c1e3 e7e5:t d4b3 f6g4:t f1c4 g4e3:t f2e3 f8e7:t"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t b1c3 a7a6:t c1g5 e7e6:t d1d2 b7b5:t f2f3 h7h6:t g5e3 c8b7:t"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t b1c3 a7a6:t c1g5 e7e6:t f2f4 d8b6:t d1d2 b6b2:t a1b1 b2a3:t"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t b1c3 a7a6:t c1g5 e7e6:t f2f4 d8b6:t g5f6 g7f6:t d1d2 b6b2:t"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t b1c3 a7a6:t f1e2 e7e5:t d4b3 f8e7:t c1e3 c8e6:t c3d5 f6d5:t"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t f1b5"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t f1d3 b8c6:t c1e3"],
+        ["b","Poisoned Pawn Najdorf","e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 g8f6:t f1d3 b8c6:t d4c6 b7c6:t e1g1 g7g6:t b2b3 f8g7:t"],
+        ["b","Poisoned Pawn Najdorf","g1f3"],
+        ["w","Ponziani trap","e2e4:t c7c5"],
+        ["w","Ponziani trap","e2e4:t c7c6"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t c8d7 e4d5:t c6d4 a4d1:t d4f3 d1f3:t g8f6 f1c4:t e5e4 f3e2:t f8d6"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f7f6"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t g8f6 f3e5:t f6e4 e5c6:t b7c6 a4c6:t c8d7 c6d5:t e4f6 d5f3:t f8d6"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t g8f6 f3e5:t f6e4 e5c6:t d8d7 d2d3:t e4f6 g2g3:t f8d6 f1g2:t e8g8"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t g8f6 f3e5:t f8d6 e5c6:t b7c6 d2d4:t f6e4 a4c6:t c8d7 c6d5:t e8g8"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f5"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8e7"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t e5d4"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f6e4 f1d3:t d7d5 f3e5:t c6e5"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f6e4 f1d3:t d7d5 f3e5:t d8f6 d3e4:g d5e4 e5c6:t"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f6e4 f1d3:t f7f5"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Ponziani trap","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Ponziani trap","e2e4:t e7e6"],
+        ["w","Queen's Gambit trap","d2d4:t c7c6"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t c7c5"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t c7c6"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t a7a6"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b5b4 d1f3:t c7c6 f1c4:t e7e6 g1e2:t g8f6 e1g1:t f8e7 e3e4:t e8g8"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b5b4 d1f3:t c7c6 f1c4:t g8f6 g1e2:t e7e6 e3e4:t"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c7c6 a4b5:t c6b5"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c7c6 a4b5:t e7e6 f1c4:t f8e7 g1f3:t g8f6 d1e2:t c8b7 c1d2:t e8g8"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c7c6 a4b5:t e7e6 f1c4:t g8f6 g1f3:t f8e7 d1e2:t c8b7 c1d2:t e8g8"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c7c6 a4b5:t g8f6 f1c4:t c8d7 b5c6:t d7c6 g1f3:t e7e6 e1g1:t b8d7"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c7c6 a4b5:t g8f6 f1c4:t e7e6 g1f3:t f8e7 e1g1:t c8b7 d1e2:t e8g8"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c5"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t e7e6"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6"],
+        ["w","Queen's Gambit trap","d2d4:t d7d5 c2c4:t e7e6"],
+        ["w","Queen's Gambit trap","d2d4:t e7e6"],
+        ["w","Queen's Gambit trap","d2d4:t g8f6"],
+        ["b","Scandinavian Gambit","c2c4"],
+        ["b","Scandinavian Gambit","d2d4"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g d2d3"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c2c4"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1e2"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t c2c4 d5b6:t b1c3 f8g7:t h2h3 c7c5:t d4d5 e7e6:t c1e3 e8g8:t"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t c2c4 d5b6:t c4c5 b6d5:t f1c4 f8g7:t b1c3 c7c6:t e1g1 c8e6:t"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t f1c4 d5b6:t c4b3 f8g7:t a2a4 a7a5:t e1g1 c7c5:t d4c5 d8d1:t"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t f1c4 d5b6:t c4b5 c7c6:t b5e2 f8g7:t e1g1 e8g8:t a2a4 c8f5:t"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t f1c4 d5b6:t c4d3 f8g7:t e1g1 b8c6:t c2c3 e8g8:t a2a4 e7e5:t"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 g7g6:t h2h3"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t f1b5"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t f1e2"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4d5 g8f6:t g1f3"],
+        ["b","Scandinavian Gambit","e2e4 d7d5:g e4e5"],
+        ["b","Scandinavian Gambit","g1f3"],
+        ["b","Schliemann Gambit","c2c4"],
+        ["b","Schliemann Gambit","d2d4"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t b1c3"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t d2d4"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t f1e2"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t b1c3"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t d2d4"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 f5e4:t b5c6 d7c6:g c3e4 c8f5:t e4g3 f5g4:t d1e2 f8d6:t h2h3 g4f3:t"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 f5e4:t c3e4 d7d5:t e4c3 c8g4:t h2h3 g4f3:t d1f3 g8f6:t e1g1 f8e7:t"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 f5e4:t c3e4 d7d5:t e4g3 e5e4:t f3e5 d8d6:t b5c6 b7c6:t d2d4 g8f6:t"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 f5e4:t c3e4 d7d5:t f3e5 d5e4:t e5c6 d8g5:t c6d4 c7c6:t b5f1 g5e5:t"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 f5e4:t c3e4 d7d5:t f3e5 d5e4:t e5c6 d8g5:t d1e2 g8f6:t f2f4 g5h4:g"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5c6"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d4 f5e4:t b5c6"],
+        ["b","Schliemann Gambit","e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d4 f5e4:t f3e5 c6e5:t"],
+        ["b","Schliemann Gambit","g1f3"],
+        ["w","Scotch Gambit","e2e4:t c7c5"],
+        ["w","Scotch Gambit","e2e4:t c7c6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d7d6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t f8b4"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t d7d5 c4b5:t f6d7 e1g1:t f8e7 b5c6:t b7c6 f3d4:t d7e5"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t d7d5 c4b5:t f6e4 f3d4:t c8d7 b5c6:t b7c6 b1d2:g e4f2"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t d7d5 c4b5:t f6e4 f3d4:t f8c5 d4c6:t c5f2 e1f1:t d8h4"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t d7d5 c4b5:t f6g8 f3d4:t g8e7 c1g5:t c8d7 b5c6:t b7c6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t f6e4 c4d5:t e4c5 e1g1:t f8e7 f3d4:t e8g8 d5c6:g d7c6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t f6e4 c4d5:t f8b4 c2c3:t d4c3 e1g1:t c3b2 c1b2:t e4c5"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t f6g4 e1g1:t d7d6 c1g5:t"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8f6 e4e5:t f6g4 e1g1:t f8b4"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t d7d5"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t d7d6"],
+        ["w","Scotch Gambit","e2e4:t e7e5 g1f3:t g8f6"],
+        ["w","Scotch Gambit","e2e4:t e7e6"],
+        ["b","Siberian Trap","d2d4"],
+        ["b","Siberian Trap","e2e3"],
+        ["b","Siberian Trap","e2e4 c7c5:t b1c3"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1c4 e7e6:t d1e2 g8e7:t c1e3 a7a6:t a2a4 e7g6:t f2f4 d8a5:t"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1c4 e7e6:t g1f3 d7d6:t d1e2 f8e7:t e1g1 g8f6:t f1d1 e6e5:t"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t f1e2"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t d1b3 e7e6:t c1f4 g8f6:t e1c1 f6h5:t f4e3 c8d7:t"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1b5 e7e5:t d1d5 g8f6:t b5c6 b7c6:t d5c6 c8d7:t"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1c4 g8f6:t e1g1"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:t g1f3 d7d6:t f1c4 g8f6:t e4e5 d6e5:g d1d8 e8d8:t f3g5 d8e8:x"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t d1d4"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t g1e2"],
+        ["b","Siberian Trap","e2e4 c7c5:t d2d4 c5d4:t g1f3"],
+        ["b","Siberian Trap","e2e4 c7c5:t f1e2"],
+        ["b","Siberian Trap","e2e4 c7c5:t g1f3"],
+        ["b","Siberian Trap","g1f3"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t a7a6 e1g1:t g8f6 c4d5:t c8d7 c1f4:t e7e6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t e7e6 e1g1:t f8e7 d1e2:t g8f6 f1d1:t e6e5"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t e7e6 e1g1:t g8f6 d1e2:t f8e7 f1d1:t c8d7"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t e7e6 e1g1:t g8f6 d1e2:t f8e7 f1d1:t e6e5"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t e7e6 e1g1:t g8f6 d1e2:t h7h6 f1d1:t c8d7"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t d7d6 f1c4:t g8f6 e4e5:t f6g4 e5e6:t c8e6 c4e6:t f7e6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t e7e6 f1e2:t d7d6 b2b4:t a7a6 a1b1:t f8e7 a2a4:t g8f6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t e7e6 f1e2:t f8e7 c1f4:t d7d6 e4e5:t d6e5 f3e5:t g8f6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 g1f3:t g8f6 e4e5:t"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t e7e6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t d7d5"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t e7e5"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t d7d5"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c5 d2d4:t e7e6"],
+        ["w","Smith-Morra Gambit","e2e4:t c7c6"],
+        ["w","Smith-Morra Gambit","e2e4:t e7e6"],
+        ["b","Stafford Gambit","c2c4"],
+        ["b","Stafford Gambit","d2d4"],
+        ["b","Stafford Gambit","e2e4 e7e5:t b1c3"],
+        ["b","Stafford Gambit","e2e4 e7e5:t d2d4"],
+        ["b","Stafford Gambit","e2e4 e7e5:t f1e2"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t b1c3"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f6e4:t d1d4 d7d5:t c1e3 c7c5:t f1b5 b8c6:t d4d3 a7a6:t b5c6 b7c6:t"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f6e4:t d1d4 d7d5:t e5d6 e4d6:t d4f4 b8c6:t b1c3 c8f5:t f1b5 d8e7:t"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f6e4:t f3d4 f8c5:t c1e3 d7d6:t d1d3 d6e5:t d4b5 c5e3:t d3e3 f7f5:t"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f6e4:t f3d4 f8c5:t d1g4 e4f2:x g4g7 h8f8:t b1c3 d8h4:t d4f3 h4g4:g"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 f8b4:g b1d2 d7d5:t e1g1 b4d2:t f3d2 d5e4:g"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 f8b4:g b1d2 d7d5:t e4e5"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 f8b4:g c1d2"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t f1e2"],
+        ["b","Stafford Gambit","e2e4 e7e5:t g1f3 g8f6:t f3e5"],
+        ["b","Stafford Gambit","g1f3"],
+        ["b","Traxler Counterattack","d2d4"],
+        ["b","Traxler Counterattack","e2e3"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t b1c3"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t d1h5"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t d2d4"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t d2d4"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1b5"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t d2d3"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t d2d4"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x c4f7 e8e7:t f7b3 d8e8:t d2d3 d7d6:t g5f3 a7a5:t b3a4 e8g6:t"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x c4f7 e8e7:t f7c4 d8e8:t c2c3 h7h6:t g5f3 f6e4:t d2d4 e5d4:t"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x d2d4 d7d5:t c4d5 f6d5:g d4c5 d5b4:t a2a3 b4a6:t"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x d2d4 d7d5:t d4c5"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x g5f7 c5f2:t e1f1 d8e7:t f7h8 d7d5:t e4d5 c8g4:g c4e2 g4e2:t"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x g5f7 c5f2:t e1f2 f6e4:t f2e1"],
+        ["b","Traxler Counterattack","e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8c5:x g5f7 c5f2:t e1f2 f6e4:t f2g1 d8h4:t g2g3 h4f6:x d1e1 c6d4:t"],
+        ["b","Traxler Counterattack","g1f3"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t c7c5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t c7c6"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t d7d6"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t f8c5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6a5 a2a3:t a5c4 d3c4:t d7d6 f2f4:t c8e6 d1e2:t e5f4 c1f4:t g7g6"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6a5 a2a3:t a5c4 d3c4:t f8c5 f2f4:t d7d6 g1f3:t c8g4 f4e5:t d6e5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6a5 a2a3:t d7d6 c4a2:t a5c6 f2f4:t c8e6 a2e6:t f7e6 f4e5:t d6e5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6a5 a2a3:t d7d6 c4a2:t c8e6 c3d5:t a5c6 f2f4:t e5f4 c1f4:t c6e5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t f8b4 g1e2:t c6a5 a2a3:t"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t f8b4 g1e2:t d7d5 e4d5:t f6d5 c4d5:t d8d5 e1g1:t d5d7 a2a3:t b4d6"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6e4 d1h5:t e4d6"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8b4"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8c5"],
+        ["w","Vienna, Frankenstein-Dracula","e2e4:t e7e6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g b7b6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t d5a5 c1b2:t b8c6 a3b4:t a5b4 b2c3:t b4b6 b1a3:t"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t d5a5 c1b2:t g8f6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t e7e5 c1b2:t b8c6 c2c4:t d5e6 f1d3:t g8f6 e1g1:t f8c5"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t e7e5 c1b2:t c8g4 f1e2:t b8c6 h2h3:t g4f5 e1g1:t g8f6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t e7e5 c1b2:t g8f6 a3b4:t f8b4 b1c3:g b4c3 d2c3:t d5d1"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t e7e6 c1b2:t b8c6 a3b4:t d5e4 f1e2:t e4b4 b2c3:t b4f4"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 g1f3:t e7e6 c1b2:t g8f6 f1e2:t d5d8 e1g1:t b8c6 d2d4:t f8d6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t e7e5"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g8f6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t e7e5"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t e7e6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8f6"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g d7d5"],
+        ["w","Wing Gambit","e2e4:t c7c5 b2b4:g e7e5"],
+        ["w","Wing Gambit","e2e4:t c7c6"],
+        ["w","Wing Gambit","e2e4:t e7e6"]
+    ];
+    // </book>
+
+    const gambits = (() => {
+        let map = null, posSet = null, lines = 0, entries = 0;
+        const KEY = (board, turn) => board.join('') + turn;
+        function build() {
+            map = new Map();
+            posSet = new Set();
+            for (const [side, name, moves] of GAMBIT_DATA) {
+                lines++;
+                let board = START_BOARD.slice(), turn = 'w';
+                for (const tok of moves.split(' ')) {
+                    const [uci, kind] = tok.split(':');
+                    const k = KEY(board, turn);
+                    posSet.add(k);
+                    if (kind && turn === side) {
+                        let arr = map.get(k);
+                        if (!arr) map.set(k, arr = []);
+                        if (!arr.some((x) => x.move === uci)) {
+                            arr.push({move: uci, name, kind});
+                            entries++;
+                        }
+                    }
+                    board = applyUci(board, uci);
+                    turn = other(turn);
+                }
+                posSet.add(KEY(board, turn));
+            }
+        }
+        const ensure = () => { if (!map) build(); };
+        return {
+            /** The book moves for the side to move; mode 1 (Traps) uses only the moves that cost next to nothing, mode 2 (Troll Gambit) all of them. */
+            candidates(board, turn, mode) {
+                if (!mode) return [];
+                ensure();
+                const arr = map.get(KEY(board, turn)) || [];
+                return mode >= 2 ? arr.slice() : arr.filter((x) => x.kind === 't');
+            },
+            isBook(board, turn) {
+                ensure();
+                return posSet.has(KEY(board, turn));
+            },
+            stats() {
+                ensure();
+                return {lines, entries, positions: posSet.size};
+            }
+        };
+    })();
+
+    /**
+     * Picks a book move when the live engine agrees that it is safe: it must be in the engine's list of lines, at most `tol` worse than
+     * the best line, and the position must not be lost. Never when the game is already won or lost, or when the clock is low.
+     * @param lines the engine's lines (best first) of this position
+     * @returns {move, line, name, kind} or null
+     */
+    function gambitChoice(board, turn, mode, lines, rnd) {
+        const cands = gambits.candidates(board, turn, mode);
+        if (!cands.length || !lines || !lines.length) return null;
+        const top = lineScore(lines[0]);
+        if (top >= 400 || top <= -200) return null;
+        const tol = mode >= 2 ? 110 : 30, floor = mode >= 2 ? -120 : -60;
+        const ok = [];
+        for (const c of cands) {
+            const l = lines.find((x) => x.move === c.move);
+            if (!l) continue;
+            const sc = lineScore(l);
+            if (top - sc <= tol && sc >= floor) ok.push({move: c.move, line: l, name: c.name, kind: c.kind, sc});
+        }
+        if (!ok.length) return null;
+        return ok[Math.floor((rnd || Math.random)() * ok.length)];
+    }
+
     // ====================================================================== Patricia 5.1 host (WebAssembly "reactor" module)
     /**
      * Runs the Patricia WebAssembly module (built by userscript/engines/build-patricia-wasm.sh). Self-contained on purpose: its text is
@@ -1188,12 +2006,14 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', thinkLevel: 2, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false,
+        enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false, gambit: 1, predict: true, hideArrows: true, review: true,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
-    const THINK_MS = [150, 500, 1200, 3500];
+    const THINK_MS = [200, 900, 2500, 7000];
     const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
     const BLOCK_NAMES = ['OFF', 'Dim', 'Black'];
+    const GAMBIT_NAMES = ['OFF', 'Traps', 'Troll Gambit'];
+    const RATING_CYCLE = ['auto', '800', '1200', '1600', '2000', '2400'];
     const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
     const SF_FILES = [
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
@@ -1247,12 +2067,11 @@
         settings[k] = v;
         if (k !== 'automove') store.set(k, v);
     };
-    /** The typed elo as a number (0 = none typed or off). */
-    const eloNumber = () => {
-        const n = parseInt(String(settings.elo).replace(/[^0-9]/g, ''), 10);
+    /** The rating the helper plays like: a rating picked by hand, or (auto) the one read from the page; 0 = unknown. */
+    const eloNumber = (pageRating) => {
+        const n = settings.rating === 'auto' ? Number(pageRating) : parseInt(settings.rating, 10);
         return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
     };
-
 
     // ====================================================================== the engines (Stockfish 19 and Patricia 5.1 in WebAssembly)
     const unsafeWin = () => (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
@@ -1345,6 +2164,7 @@
         }
 
         _line(l) {
+            if (l.indexOf('id name ') === 0 && !this.idName) this.idName = l.slice(8).trim();        // what the engine calls itself: shown in the debug as proof of what runs
             if (this.cur) this.cur(l);
             for (const w of this.waiters.slice()) {
                 if (w.pred(l)) {
@@ -1370,7 +2190,7 @@
             const ok = this.waitFor((l) => l === 'uciok', 20000, 'uci');
             this.t.post('uci');
             await ok;
-            await this.setOption('Hash', 32);
+            await this.setOption('Hash', 64);
             const ready = this.waitFor((l) => l === 'readyok', 20000, 'isready');
             this.t.post('isready');
             await ready;
@@ -1392,14 +2212,23 @@
 
         /** @param req {fen, movetime, multipv, mate} -> {best, lines:[{multipv, cp, mate, pv, depth}], label} */
         analyze(req) {
-            const run = () => this._analyze(req);
+            const run = () => {
+                if (req.cancelled && req.cancelled()) {                       // the position is no longer the one that was asked about: nothing is started
+                    const e = new Error('cancelled');
+                    e.cancelled = true;
+                    return Promise.reject(e);
+                }
+                return this._analyze(req);
+            };
             this.chain = this.chain.then(run, run);
             return this.chain;
         }
 
         async _analyze(req) {
             const lines = new Map();
-            let depthSeen = 0;
+            let depthSeen = 0, nodes = 0, nps = 0;
+            const t0 = Date.now();
+            let lastInfo = 0;
             const done = new Promise((resolve) => {
                 this.cur = (l) => {
                     if (l.indexOf('info ') === 0) {
@@ -1413,6 +2242,13 @@
                         if (bound && old) return;
                         lines.set(info.multipv, info);
                         depthSeen = Math.max(depthSeen, info.depth);
+                        const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
+                        if (mn && info.multipv === 1) nodes = Number(mn[1]);
+                        if (mp && info.multipv === 1) nps = Number(mp[1]);
+                        if (req.onInfo && info.multipv === 1 && Date.now() - lastInfo > 150) {          // live progress: the best move so far and the depth
+                            lastInfo = Date.now();
+                            try { req.onInfo({depth: info.depth, nodes, nps, ms: Date.now() - t0, move: info.move, cp: info.cp, mate: info.mate}); } catch (e) { /* the progress is optional */ }
+                        }
                     } else if (l.indexOf('bestmove') === 0) {
                         resolve(l.split(/\s+/)[1]);
                     }
@@ -1425,9 +2261,10 @@
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
                 let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
                 const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
-                if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen};       // no legal move: checkmate or stalemate
+                const ms = Date.now() - t0;
+                if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate
                 if (!list.length) list = [{multipv: 1, cp: null, mate: null, pv: [mv], move: mv, depth: 0}];   // an engine that sent no info line: the move alone
-                return {best: mv, lines: list, label: this.label, depth: depthSeen};
+                return {best: mv, lines: list, label: this.label, depth: depthSeen, nodes, nps: nps || (ms > 0 ? Math.round(nodes * 1000 / ms) : 0), ms};
             } catch (e) {
                 this.t.post('stop');
                 throw e;
@@ -1625,7 +2462,7 @@
             slot.promise = (kind === 'sf' ? startStockfish(note) : startPatricia(note)).then((eng) => {
                 slot.state = 'ready';
                 slot.engine = eng;
-                slot.note = 'ready (' + eng.mode + ')';
+                slot.note = 'ready (' + eng.mode + ')' + (eng.idName ? ' · the engine says: "' + eng.idName + '"' : '');
                 this.onChange();
                 return eng;
             }, (e) => {
@@ -1664,10 +2501,15 @@
      * Asks the engines in the order of the preference; the first one that answers wins. When the wanted engine cannot start, the
      * next one answers and the panel says so.
      */
-    async function runEngines(order, req, trail) {
+    async function runEngines(order, req, trail, sink) {
         const errors = [];
         for (const kind of order) {
             try {
+                if (req.cancelled && req.cancelled()) {
+                    const c = new Error('cancelled');
+                    c.cancelled = true;
+                    throw c;
+                }
                 let eng;
                 if (kind === 'cloud') eng = Engines.cloud;
                 else eng = await Engines.get(kind);
@@ -1686,9 +2528,13 @@
                 }
                 if (!res || !res.best) throw new Error('no move came back');
                 if (errors.length) trail.push(errors.join(' | '));
+                if (sink) {                                                              // what the person sees: which engine, how deep, how many nodes
+                    sink.lines = res.lines;
+                    sink.info = {engine: eng.label, kind, depth: res.depth, nodes: res.nodes, nps: res.nps, ms: res.ms};
+                }
                 return {res, engine: eng.label, kind};
             } catch (e) {
-                if (e && e.gameOver) throw e;
+                if (e && (e.gameOver || e.cancelled)) throw e;
                 errors.push((kind === 'sf' ? SF_NAME : kind === 'pat' ? PAT_NAME : 'Lichess cloud') + ': ' + errText(e));
             }
         }
@@ -1721,13 +2567,16 @@
         const human = o.human && !low;
         const elo = human ? o.elo : 0;
         const trail = [];
-        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, pv: line && line.pv ? line.pv : null, accuracy: null, trail}, extra || {});
+        const sink = {};                                                     // the lines and the numbers (depth, nodes...) of the main analysis
+        const rq = (r) => Object.assign({cancelled: ctx.cancelled, onInfo: ctx.onInfo}, r);
+        const done = (move, kind, note, line, extra) => Object.assign({move, kind, note, cp: line ? line.cp : null, mate: line ? line.mate : null, pv: line && line.pv ? line.pv : null, accuracy: null, trail,
+            lines: sink.lines || null, info: sink.info || null}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
         if (o.aggressive && !human) {
             let pat = null, sf = null;
             try {
-                pat = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}, trail);
+                pat = await runEngines(['pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}), trail);
             } catch (e) {
                 trail.push('Aggressive mode: ' + errText(e));
             }
@@ -1736,7 +2585,7 @@
                 if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pat.res.lines[0], {engine: pat.engine});
             }
             try {
-                sf = await runEngines(pat ? ['sf'] : ['sf', 'cloud'], {fen: ctx.fen, movetime: T, multipv: 8}, trail);
+                sf = await runEngines(pat ? ['sf'] : ['sf', 'cloud'], rq({fen: ctx.fen, movetime: T, multipv: 8}), trail, sink);
             } catch (e) {
                 if (!pat) throw e;
                 trail.push('Stockfish 19 could not check it: ' + errText(e));
@@ -1765,11 +2614,12 @@
         }
 
         // ---- the normal and the Human-Like paths start from the same list of candidate moves
-        const multipv = human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3));
+        const bookCands = (o.gambit && !low) ? gambits.candidates(board, ctx.turn, o.gambit) : [];
+        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3)));
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
-                const pr = await runEngines(['pat'], {fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}, trail);
+                const pr = await runEngines(['pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.5), multipv: 3}), trail);
                 const pm = pr.res.lines.map(toCand).filter((c) => c.mate > 0).sort((x, y) => x.mate - y.mate)[0];
                 if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pr.res.lines[0], {engine: pr.engine});
                 patMove = pr.res.best;
@@ -1778,12 +2628,12 @@
                 trail.push('Aggressive mode: ' + errText(e));
             }
         }
-        const got = await runEngines(['sf', 'pat', 'cloud'], {fen: ctx.fen, movetime: human ? Math.round(T * 1.15) : T, multipv}, trail);
+        const got = await runEngines(['sf', 'pat', 'cloud'], rq({fen: ctx.fen, movetime: human ? Math.round(T * 1.15) : T, multipv}), trail, sink);
         let lines = got.res.lines;
         let cands = lines.map(toCand);
         if (human && lines.length >= 3 && winPct(lineScore(lines[0])) >= 78 && ctx.meter.n >= 2 && ctx.meter.mean() > ACC.HIGH - 3) {
             try {                                                                      // clearly winning and too accurate so far: a wider list has room for a bigger (still safe) slip
-                const wide = await runEngines(['sf', 'pat'], {fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: 20}, trail);
+                const wide = await runEngines(['sf', 'pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: 20}), trail, sink);
                 if (wide.res.lines.length > lines.length) {
                     lines = wide.res.lines;
                     cands = lines.map(toCand);
@@ -1795,6 +2645,15 @@
         const mateC = cands.filter((c) => c.mate > 0).sort((a, b) => a.mate - b.mate)[0];
         if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
+        }
+        if (bookCands.length && !mateC) {                                                  // a trap or a gambit from the book, when the live engine agrees it is safe
+            const bk = gambitChoice(board, ctx.turn, o.gambit, lines, rnd);
+            if (bk) {
+                const same = lines[0] && lines[0].move === bk.move;                  // the book move is also the engine's first choice: nothing risky about it
+                const what = same ? 'Book move' : (bk.kind === 't' ? 'Trap' : (o.gambit >= 2 ? 'Troll Gambit' : 'Gambit'));
+                return done(bk.move, 'gambit', what + ': ' + bk.name + (same ? ' (also the best move)' : bk.kind === 't' ? ' (a sound move that sets a trap)' : ' (a pawn or a little more for fast play; the engine checked it)'),
+                    bk.line, {engine: got.engine, book: bk.name});
+            }
         }
         if (human) {
             const boost = o.aggressive ? (m) => (m === patMove ? 2.2 : 1) * (givesCheck(board, m) ? 1.3 : 1) : null;
@@ -1822,9 +2681,12 @@
 
 
     // ====================================================================== game review ("Analysis game"): every move rated like chess.com does
-    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'inaccuracy', 'mistake', 'miss', 'blunder'];
-    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
-    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
+    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'];
+    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
+    /** The colours of the review icons (the same ones chess.com uses) and of the three move colours on the board. */
+    const REVIEW_COLORS = {brilliant: '#1baca6', great: '#5c8bb0', best: '#81b64c', excellent: '#96bc4b', good: '#96af8b', book: '#a88865', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
+    const MOVE_COLORS = {best: '#22a7ff', mid: '#f5c518', worst: '#ff4d5e'};
+    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
      * Rates one move.
@@ -1860,7 +2722,7 @@
      * Reviews a whole game.
      * @param game       {positions: [{fen, board, turn}], moves: [uci]} (moves[i] leads from positions[i] to positions[i + 1])
      * @param analyzeFn  async (fen, multipv, movetime) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
-     * @param opts       {movetime, onProgress(done, total), cancel()}
+     * @param opts       {movetime, onProgress(done, total), cancel(), cached(pos) -> an earlier evaluation or null, isBook(pos, ply)}
      */
     async function reviewGame(game, analyzeFn, opts) {
         const o = opts || {};
@@ -1869,7 +2731,13 @@
         for (let i = 0; i <= n; i++) {
             if (o.cancel && o.cancel()) throw new Error('cancelled');
             const pos = game.positions[i];
-            const r = await analyzeFn(pos.fen, 2, o.movetime || 300);
+            const hit = o.cached ? o.cached(pos) : null;                     // a position that was searched deeply while playing is not searched again
+            if (hit) {
+                ev.push({over: null, win: hit.win, cp: hit.cp, mate: hit.mate, best: hit.best, second: hit.second, pv: hit.pv || []});
+                if (o.onProgress) o.onProgress(i + 1, n + 1);
+                continue;
+            }
+            const r = await analyzeFn(pos.fen, 2, o.movetime || 300, pos);
             if (r && r.over) {
                 ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: []});
             } else {
@@ -1898,9 +2766,10 @@
                 const d0 = materialOf(b0, mover) - materialOf(b0, opp), d2 = materialOf(b2, mover) - materialOf(b2, opp);
                 sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
             }
-            const cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
             const loss = Math.max(0, winBefore - winAfter);
-            const acc = moveAccuracy(loss);
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
+            if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
+            const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
             sums[mover] += acc;
             cnt[mover]++;
             counts[mover][cls]++;
@@ -1909,13 +2778,13 @@
         }
         const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
         const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
-        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over};
+        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
     }
 
     const CORE = {START_BOARD, idx, fileOf, rankOf, sqName, sqFromName, colorOf, other, sameBoard, kingAttacked, moverOf, moverFromLast, boardIsSane,
-        PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
+        PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, variantFromText, variantFromBoard, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
         winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
-        autoPolicy, reviewGame, classifyMove, ratingFromAccuracy, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
+        autoPolicy, gambits, gambitChoice, GAMBIT_DATA, reviewGame, classifyMove, ratingFromAccuracy, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
     if (typeof module !== 'undefined' && module.exports) {           // Node tests
         module.exports = CORE;
@@ -1923,42 +2792,107 @@
     }
     if (window.__chessHelperRunning) return;
     window.__chessHelperRunning = true;
-
-    // ====================================================================== the overlay on the board (boxes + arrow)
+    // ====================================================================== the overlay on the board (three moves, labels, review icons)
     const SVGNS = 'http://www.w3.org/2000/svg';
+    const svgEl = (name, attrs, parent) => {
+        const e = document.createElementNS(SVGNS, name);
+        for (const k of Object.keys(attrs || {})) e.setAttribute(k, attrs[k]);
+        if (parent) parent.appendChild(e);
+        return e;
+    };
+    /** Draws the icon of a move class (a coloured disc with a sign) into `parent`, centred on cx, cy with the radius r. */
+    function drawBadge(parent, cls, cx, cy, r) {
+        const col = REVIEW_COLORS[cls] || '#888';
+        const g = svgEl('g', {'data-badge': cls}, parent);
+        svgEl('circle', {cx, cy, r, fill: col, stroke: '#ffffff', 'stroke-width': r * 0.16}, g);
+        const u = r / 10;                                                 // the sign is drawn in a 20 x 20 box around the centre
+        const t = (txt, size) => {
+            const e = svgEl('text', {x: cx, y: cy + size * 0.36, 'text-anchor': 'middle', 'font-size': size, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: '#fff'}, g);
+            e.textContent = txt;
+        };
+        const path = (d, sc) => svgEl('path', {d, fill: '#fff', transform: 'translate(' + (cx - 12 * sc) + ',' + (cy - 12 * sc) + ') scale(' + sc + ')'}, g);
+        switch (cls) {
+            case 'brilliant': t('!!', u * 11); break;
+            case 'great': t('!', u * 13); break;
+            case 'best': {
+                const pts = [];
+                for (let i = 0; i < 10; i++) {
+                    const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? u * 3.6 : u * 8;
+                    pts.push((cx + Math.cos(a) * rr).toFixed(3) + ',' + (cy + Math.sin(a) * rr + u * 0.5).toFixed(3));
+                }
+                svgEl('polygon', {points: pts.join(' '), fill: '#fff'}, g);
+                break;
+            }
+            case 'excellent': path('M1 21h4V9H1v12zm22-11c0-1.1-.9-2-2-2h-6.31l.95-4.57.03-.32c0-.41-.17-.79-.44-1.06L14.17 1 7.59 7.59C7.22 7.95 7 8.45 7 9v10c0 1.1.9 2 2 2h9c.83 0 1.54-.5 1.84-1.22l3.02-7.05c.09-.23.14-.47.14-.73v-2z', u * 0.62); break;
+            case 'good': path('M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z', u * 0.72); break;
+            case 'book': path('M12 6C10 4.5 7 4 3.5 4v13c3.5 0 6.5.5 8.5 2 2-1.5 5-2 8.5-2V4C17 4 14 4.5 12 6zm-.7 1.9v8.4c-1.5-.8-3.2-1.2-5.8-1.4V6.2c2.4.2 4.3.7 5.8 1.7zm1.4 0c1.5-1 3.4-1.5 5.8-1.7v8.7c-2.6.2-4.3.6-5.8 1.4z', u * 0.72); break;
+            case 'inaccuracy': t('?!', u * 11); break;
+            case 'mistake': t('?', u * 13); break;
+            case 'miss': {
+                svgEl('path', {d: 'M' + (cx - u * 4.5) + ',' + (cy - u * 4.5) + 'L' + (cx + u * 4.5) + ',' + (cy + u * 4.5) + 'M' + (cx + u * 4.5) + ',' + (cy - u * 4.5) + 'L' + (cx - u * 4.5) + ',' + (cy + u * 4.5), stroke: '#fff', 'stroke-width': u * 2.4, 'stroke-linecap': 'round', fill: 'none'}, g);
+                break;
+            }
+            case 'blunder': t('??', u * 11); break;
+            default: t('•', u * 10);
+        }
+        return g;
+    }
+
     const overlay = (() => {
         const host = document.createElement('div');
         host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483000;';
-        const svg = document.createElementNS(SVGNS, 'svg');
-        svg.setAttribute('viewBox', '0 0 8 8');
+        const svg = svgEl('svg', {viewBox: '0 0 8 8'});
         svg.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none;';
         host.appendChild(svg);
-        let state = null;                                  // {el, flipped, from, to, important}
+        let state = null;                                  // {el, flipped, moves: [{from, to, kind, label, sub}], badges: [{sq, cls}]}
         const cell = (i, flipped) => {
             const f = fileOf(i), r = rankOf(i);
             return [flipped ? 7 - f : f, flipped ? r : 7 - r];
         };
-        const mk = (name, attrs) => {
-            const e = document.createElementNS(SVGNS, name);
-            for (const k of Object.keys(attrs)) e.setAttribute(k, attrs[k]);
-            return e;
-        };
-        function draw() {
-            while (svg.firstChild) svg.removeChild(svg.firstChild);
-            if (!state) return;
-            const [fx, fy] = cell(state.from, state.flipped), [tx, ty] = cell(state.to, state.flipped);
-            const blue = '#1e88e5';
+        const ORDER = ['worst', 'mid', 'best'];             // the best move is drawn last, on top
+        function drawMove(m, stacked) {
+            const col = MOVE_COLORS[m.kind] || MOVE_COLORS.best;
+            const main = m.kind === 'best';
+            const [fx, fy] = cell(m.from, state.flipped), [tx, ty] = cell(m.to, state.flipped);
             for (const [x, y] of [[fx, fy], [tx, ty]]) {
-                svg.appendChild(mk('rect', {x: x + 0.04, y: y + 0.04, width: 0.92, height: 0.92, fill: 'rgba(30,136,229,0.28)', stroke: blue, 'stroke-width': 0.07, rx: 0.06}));
+                svgEl('rect', {x: x + 0.04, y: y + 0.04, width: 0.92, height: 0.92, fill: col, 'fill-opacity': main ? 0.28 : 0.2, stroke: col, 'stroke-width': main ? 0.07 : 0.05, rx: 0.06, 'data-box': m.kind}, svg);
             }
             const x1 = fx + 0.5, y1 = fy + 0.5, x2 = tx + 0.5, y2 = ty + 0.5;
             const len = Math.hypot(x2 - x1, y2 - y1) || 1;
             const ux = (x2 - x1) / len, uy = (y2 - y1) / len;
-            const head = 0.34, back = 0.42;
+            const head = main ? 0.34 : 0.28, back = main ? 0.42 : 0.36;
             const ex = x2 - ux * back, ey = y2 - uy * back;
-            svg.appendChild(mk('line', {x1: x1 + ux * 0.28, y1: y1 + uy * 0.28, x2: ex, y2: ey, stroke: blue, 'stroke-width': 0.17, 'stroke-linecap': 'round', opacity: 0.9}));
+            svgEl('line', {x1: x1 + ux * 0.28, y1: y1 + uy * 0.28, x2: ex, y2: ey, stroke: col, 'stroke-width': main ? 0.17 : 0.13, 'stroke-linecap': 'round', opacity: main ? 0.92 : 0.82, 'data-line': m.kind}, svg);
             const px = -uy, py = ux;
-            svg.appendChild(mk('polygon', {points: [x2 - ux * 0.08, y2 - uy * 0.08, ex + px * head, ey + py * head, ex - px * head, ey - py * head].join(','), fill: blue, opacity: 0.95}));
+            svgEl('polygon', {points: [x2 - ux * 0.08, y2 - uy * 0.08, ex + px * head, ey + py * head, ex - px * head, ey - py * head].join(','), fill: col, opacity: main ? 0.96 : 0.86, 'data-arrow': m.kind}, svg);
+            if (m.label) {                                  // the label: a dark box on top of the destination square, big enough to read
+                const py0 = Math.min(Math.max(ty + 0.02 + stacked * 0.44, 0.02), 7.52);
+                const g = svgEl('g', {'data-pill': m.kind}, svg);
+                svgEl('rect', {x: tx + 0.03, y: py0, width: 0.94, height: m.sub ? 0.42 : 0.3, rx: 0.08, fill: '#0b0f16', 'fill-opacity': 0.94, stroke: col, 'stroke-width': 0.045}, g);
+                const t1 = svgEl('text', {x: tx + 0.5, y: py0 + 0.24, 'text-anchor': 'middle', 'font-size': 0.25, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
+                t1.textContent = m.label;
+                if (m.sub) {
+                    const t2 = svgEl('text', {x: tx + 0.5, y: py0 + 0.38, 'text-anchor': 'middle', 'font-size': 0.115, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
+                    t2.textContent = m.sub;
+                }
+            }
+        }
+        function draw() {
+            while (svg.firstChild) svg.removeChild(svg.firstChild);
+            if (!state) return;
+            const seenTo = {};
+            for (const k of ORDER) {
+                for (const m of state.moves) {
+                    if (m.kind !== k) continue;
+                    const n = seenTo[m.to] || 0;
+                    seenTo[m.to] = n + 1;
+                    drawMove(m, n);
+                }
+            }
+            for (const b of state.badges) {                  // the icon of the move that was just played, beside the piece (top right corner of its square)
+                const [x, y] = cell(b.sq, state.flipped);
+                drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
+            }
         }
         function place() {
             if (!state || !state.el.isConnected) {
@@ -1976,24 +2910,33 @@
             place();
             raf = state ? requestAnimationFrame(loop) : 0;
         }
+        const start = () => {
+            if (!host.isConnected) document.documentElement.appendChild(host);
+            draw();
+            place();
+            if (!raf) raf = requestAnimationFrame(loop);
+        };
         return {
             host,
-            show(el, flipped, from, to) {
-                state = {el, flipped, from, to};
-                if (!host.isConnected) document.documentElement.appendChild(host);
-                draw();
-                place();
-                if (!raf) raf = requestAnimationFrame(loop);
+            /** @param moves [{from, to, kind: 'best'|'mid'|'worst', label, sub}] */
+            show(el, flipped, moves) {
+                state = {el, flipped, moves: moves || [], badges: state && state.el === el ? state.badges : []};
+                start();
+            },
+            /** @param badges [{sq, cls}] review icons; the board element and side come from the moves that were shown (or from `el`). */
+            setBadges(el, flipped, badges) {
+                state = {el, flipped, moves: state && state.el === el ? state.moves : [], badges: badges || []};
+                start();
             },
             clear() {
                 state = null;
                 draw();
                 place();
             },
-            shown: () => !!state
+            shown: () => !!state && state.moves.length > 0,
+            badgeShown: () => !!state && state.badges.length > 0
         };
     })();
-
 
     // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, OFF at every start)
     // ONLY for offline boards, puzzles, analysis boards and games against the computer (autoPolicy); never against a person.
@@ -2015,15 +2958,28 @@
 
         // ---- is this page one where Auto move may play?
         function opponentFacts() {
-            const top = document.querySelector('.ruser-top');
+            let top = null;
+            try {
+                top = document.querySelector('.ruser-top, .player-component.player-top, #board-layout-player-top, [class*="player-top" i], .board-layout-top, [data-player="top"]');
+            } catch (e) { top = null; }
             if (!top) return null;
-            const ut = top.querySelector('.utitle');
-            return {name: (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80), profileLink: !!top.querySelector('a[href*="/@/"]'), botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))};
+            const text = (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            const ut = top.querySelector('.utitle, [class*="title" i]');
+            return {
+                name: text, botWord: /\b(bots?|engine|computer|stockfish|komputer|lawan bot|level\s*\d+)\b/i.test(text),
+                profileLink: !!top.querySelector('a[href*="/@/"], a[href*="/member/"]'),
+                botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))
+            };
+        }
+        let attestedKey = '';
+        const pageKey = () => location.hostname + location.pathname;
+        /** The person said: the opponent on THIS page is the computer. Only for this page; it ends when the page address changes. */
+        function attest(yes) {
+            attestedKey = yes ? pageKey() : '';
         }
         function policy() {
             try {
-                const host = location.hostname;
-                return autoPolicy({protocol: location.protocol, hostname: host, pathname: location.pathname, opponent: /(^|\.)lichess\.org$/i.test(host) ? opponentFacts() : null});
+                return autoPolicy({protocol: location.protocol, hostname: location.hostname, pathname: location.pathname, attested: !!attestedKey && attestedKey === pageKey(), opponent: opponentFacts()});
             } catch (e) {
                 return {ok: false, kind: null, why: 'The page could not be checked (' + errText(e) + ').'};
             }
@@ -2296,30 +3252,228 @@
                 : 'The page did not accept the clicks (it may only accept real mouse or finger input). Play the move yourself (the arrow shows it).'};
         }
 
-        return {play, policy, squareCentre, targetAt, log: logLines, busy: () => busy};
+        return {play, policy, attest, squareCentre, targetAt, log: logLines, busy: () => busy};
+    })();
+    // ====================================================================== "Block other squares": nothing but the box squares can be touched
+    const blocker = (() => {
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147482990;';
+        let st = null;                          // {el, flipped, allow: Set(square), mode: 1 dim | 2 black, released}
+        let down = null;                        // a gesture that started on an allowed square: {sq, x, y, t}
+        let taps = [];                          // times of the latest taps on blocked squares (4 quick taps free the board)
+        let downTimer = 0;
+        let raf = 0, lastRect = '';
+        let onFree = () => {};
+
+        const rect = () => st && st.el.isConnected ? st.el.getBoundingClientRect() : null;
+        /** The square (0..63) under a screen point, or -1. */
+        function squareAt(x, y) {
+            const r = rect();
+            if (!r || r.width <= 0 || x < r.left || x >= r.right || y < r.top || y >= r.bottom) return -1;
+            const col = Math.min(7, Math.floor((x - r.left) / (r.width / 8))), row = Math.min(7, Math.floor((y - r.top) / (r.height / 8)));
+            return idx(st.flipped ? 7 - col : col, st.flipped ? row : 7 - row);
+        }
+        function centreOf(sq) {
+            const r = rect();
+            const f = fileOf(sq), rk = rankOf(sq), col = st.flipped ? 7 - f : f, row = st.flipped ? rk : 7 - rk;
+            return {x: r.left + (col + 0.5) * r.width / 8, y: r.top + (row + 0.5) * r.height / 8};
+        }
+        const blockedAt = (x, y) => {
+            if (!st || st.released) return false;
+            const sq = squareAt(x, y);
+            return sq >= 0 && !st.allow.has(sq);
+        };
+        const pointOf = (e) => {
+            const t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]) || e;
+            return {x: t.clientX, y: t.clientY};
+        };
+
+        function build() {
+            host.textContent = '';
+            if (!st) return;
+            const col = st.mode === 2 ? 'rgba(0,0,0,0.97)' : 'rgba(0,0,0,0.58)';
+            for (let sq = 0; sq < 64; sq++) {
+                if (st.allow.has(sq)) continue;
+                const f = fileOf(sq), rk = rankOf(sq), c = st.flipped ? 7 - f : f, row = st.flipped ? rk : 7 - rk;
+                const d = document.createElement('div');
+                d.setAttribute('data-chh-block', '1');
+                d.style.cssText = 'position:absolute;pointer-events:auto;touch-action:none;cursor:not-allowed;left:' + c * 12.5 + '%;top:' + row * 12.5 + '%;width:12.5%;height:12.5%;background:' + col + ';';
+                host.appendChild(d);
+            }
+        }
+        function place() {
+            const r = rect();
+            if (!r) {
+                host.style.width = host.style.height = '0';
+                return;
+            }
+            const key = [r.left, r.top, r.width, r.height].join(',');
+            if (key === lastRect) return;
+            lastRect = key;
+            host.style.left = r.left + 'px';
+            host.style.top = r.top + 'px';
+            host.style.width = r.width + 'px';
+            host.style.height = r.height + 'px';
+        }
+        function loop() {
+            place();
+            raf = st ? requestAnimationFrame(loop) : 0;
+        }
+
+        // ---- the events: decided by where the pointer is, not by what the page's hit test says
+        const stop = (e) => {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        };
+        function synth(e, c) {                  // the same kind of event again, but at another point
+            const base = {bubbles: true, cancelable: true, composed: true, view: window, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y, button: e.button || 0, buttons: 0};
+            let n = null;
+            try {
+                if (/^pointer/.test(e.type)) n = new PointerEvent(e.type, Object.assign(base, {pointerId: e.pointerId, pointerType: e.pointerType, isPrimary: e.isPrimary}));
+                else if (/^mouse/.test(e.type)) n = new MouseEvent(e.type, base);
+                else if (e.type === 'touchend' || e.type === 'touchcancel') {
+                    const t0 = e.changedTouches && e.changedTouches[0];
+                    const t = new Touch({identifier: t0 ? t0.identifier : 0, target: t0 ? t0.target : e.target, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y});
+                    n = new TouchEvent(e.type, {bubbles: true, cancelable: true, composed: true, changedTouches: [t], touches: [], targetTouches: []});
+                }
+            } catch (err) { n = null; }
+            return n;
+        }
+        function onDown(e) {
+            if (!st || st.released || e.__chh) return;
+            const p = pointOf(e), sq = squareAt(p.x, p.y);
+            if (sq < 0) return;
+            if (st.allow.has(sq)) {
+                if (e.type === 'pointerdown' || e.type === 'mousedown' || e.type === 'touchstart') down = {sq, x: p.x, y: p.y, t: Date.now(), sent: {}};
+                return;
+            }
+            down = null;
+            stop(e);                            // a touch on a blocked square: nothing happens
+            if (e.type === 'pointerdown' || e.type === 'touchstart') {
+                const now = Date.now();
+                taps = taps.filter((t) => now - t < 1400);
+                taps.push(now);
+                if (taps.length >= 4) {
+                    taps = [];
+                    free();
+                }
+            }
+        }
+        function onUp(e) {
+            if (!st || st.released || e.__chh) return;
+            const p = pointOf(e);
+            const d = down;
+            if (blockedAt(p.x, p.y)) {
+                stop(e);
+                // a piece was picked up on the box square and dropped on a blocked one: the page gets the same release again, but at the box square, so the piece goes back.
+                // A gesture ends with several events (pointerup, mouseup, touchend): each kind is sent once.
+                if (d && !d.sent[e.type] && Date.now() - d.t < 60000) {
+                    d.sent[e.type] = true;
+                    const c = centreOf(d.sq);
+                    const n = synth(e, c);
+                    if (n) {
+                        n.__chh = true;
+                        const target = document.elementFromPoint(c.x, c.y) || document.body;
+                        try { target.dispatchEvent(n); } catch (err) { /* the page keeps the piece in its hand: tapping the box square puts it down */ }
+                    }
+                }
+            }
+            if (d && (e.type === 'pointerup' || e.type === 'mouseup' || e.type === 'touchend' || e.type === 'pointercancel' || e.type === 'touchcancel')) {
+                clearTimeout(downTimer);
+                downTimer = setTimeout(() => { if (down === d) down = null; }, 400);        // the other release events of the same gesture still follow
+            }
+        }
+        function onClick(e) {
+            if (!st || st.released || e.__chh) return;
+            const p = pointOf(e);
+            if (blockedAt(p.x, p.y)) stop(e);
+        }
+        const opts = {capture: true, passive: false};
+        for (const t of ['pointerdown', 'mousedown', 'touchstart']) window.addEventListener(t, onDown, opts);
+        for (const t of ['pointerup', 'mouseup', 'touchend', 'pointercancel', 'touchcancel']) window.addEventListener(t, onUp, opts);
+        for (const t of ['click', 'dblclick', 'auxclick', 'contextmenu']) window.addEventListener(t, onClick, opts);
+
+        function free() {
+            if (!st) return;
+            st.released = true;
+            host.textContent = '';
+            onFree();
+        }
+        return {
+            host,
+            /** @param allow squares that stay free; promotion: the whole file of the target stays free (the piece chooser sits there) */
+            show(el, flipped, allow, mode) {
+                st = {el, flipped, allow: new Set(allow), mode, released: false};
+                down = null;
+                taps = [];
+                lastRect = '';
+                build();
+                if (!host.isConnected) document.documentElement.appendChild(host);
+                place();
+                if (!raf) raf = requestAnimationFrame(loop);
+            },
+            clear() {
+                st = null;
+                clearTimeout(downTimer);
+                down = null;
+                host.textContent = '';
+                host.style.width = host.style.height = '0';
+            },
+            active: () => !!st && !st.released,
+            released: () => !!st && st.released,
+            free,
+            set onFree(f) { onFree = f; },
+            blockedAt, squareAt
+        };
+    })();
+
+    // ====================================================================== the site's own arrows (the green hint arrow of chess.com, the shapes of Lichess)
+    const siteArrows = (() => {
+        const css = 'wc-chess-board .arrows,wc-chess-board svg.arrows,wc-chess-board [class*="arrow" i],chess-board .arrows,.board .arrows,svg.arrows{display:none !important}';
+        let node = null;
+        return {
+            set(on) {
+                if (on && !node) {
+                    node = document.createElement('style');
+                    node.setAttribute('data-chh', 'hide-arrows');
+                    node.textContent = css;
+                    (document.head || document.documentElement).appendChild(node);
+                } else if (!on && node) {
+                    node.remove();
+                    node = null;
+                }
+            },
+            on: () => !!node
+        };
     })();
 
     // ====================================================================== the helper window (the same look and buttons as the app's floating window)
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
-        ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['elo', 'Type your elo'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'], ['line', 'Show best line'], ['howto', 'How to use']
+        ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['rating', 'Rating (read from the page)'], ['think', 'Think time'],
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'],
+        ['line', 'Show best line'], ['gambit', 'Traps and gambits'], ['predict', 'Predict the opponent'], ['icons', 'Move icons'], ['arrows', 'Hide the site arrows'],
+        ['review', 'Analysis game'], ['howto', 'How to use']
     ];
-    const HOW_TO = 'The window opens by itself when a chess board is on the page.\n\n' +
-        '• It reads the board and who has to move from the page. On YOUR turn the blue boxes and the arrow show the move; after you play it waits for your opponent.\n' +
-        '• Engine: Stockfish 19 (normal) or Patricia 5.1 (Aggressive: attacks and checks, but only when Stockfish rates the move safe).\n' +
-        '• Human-Like: plays like a person of the elo you typed (empty = no elo) and keeps the accuracy of the whole game between 70 and 85 %. OFF = the real engine move.\n' +
-        '• Type your elo: a weaker, human-like engine at that elo (without Human-Like it makes the slips only).\n' +
-        '• My piece: Auto = the colour at the bottom of the board. Use White/Black if the page confuses it.\n' +
-        '• Best / Mid / Worst boxes: three colours on the board like a move quality guide: blue = the move to play, yellow = a middle move, red = the worst move, each with its win chance.\n' +
-        '• Auto move: plays the suggested move on the board by itself (clicks the piece, then the square). ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on. Only on your own turn; Human-Like makes it wait a random, human time first.\n' +
-        '• Think time: Instant (about 0.15 s), Fast, Normal, Deep.\n' +
-        '• Block other squares: while a move is shown, every square except the two box squares is dimmed (Dim) or black (Black) and cannot be clicked, so you cannot misclick. When the board changes it is normal again. Tap the blocked area 4 times quickly, or turn the button OFF, to free it. Alt+H hides or shows the whole helper.\n' +
+    const HOW_TO = 'The window opens by itself when a chess board is on the page. Scroll this window if it is long.\n\n' +
+        '• It reads the board, whose turn it is, the ratings and the clocks from the page. On YOUR turn the boxes and the arrow show the move; after you play it waits for your opponent.\n' +
+        '• Blue = the best move, yellow = a middle move, red = the worst move. Each box has its win chance (or M3 = mate in 3) and "acc" = the accuracy of that move.\n' +
+        '• Engine: Stockfish 19 (normal) or Patricia 5.1 (Aggressive: attacks and checks, but only when Stockfish rates the move safe). The line "Engine: ... depth ... nodes" shows the real search.\n' +
+        '• Human-Like OFF: the real engine move, full strength. ON: a Stockfish-guided human: it plays like a person of YOUR rating (read from the page, or set it with the Rating button) and keeps the accuracy of the whole game between 70 and 85 %, without throwing the game away.\n' +
+        '• Traps and gambits: Traps = sound moves from a book that set traps. Troll Gambit = sharp gambits and trap lines from the book. Every book move is checked by the live engine first; no gambit is "unstoppable".\n' +
+        '• Predict the opponent: while the opponent thinks, the engine guesses his move and prepares your answer, so it is shown at once when he plays it.\n' +
+        '• Move icons: after every move Stockfish rates it (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) and the icon sits next to the piece.\n' +
+        '• Analysis game: reviews the whole game with Stockfish 19: accuracy of both sides, the number of each kind of move, a graph and a board you can step through.\n' +
+        '• Block other squares: while a move is shown, every square except the box squares is dimmed or black and cannot be touched, so you cannot misclick. It is free again when the board changes. Tap the blocked area 4 times quickly, or turn it OFF, to free it. Alt+H hides or shows the whole helper.\n' +
+        '• Auto move: plays the suggested move on the board by itself. ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on.\n' +
+        '• Think time: Instant, Fast, Normal, Deep. With little time on your clock it thinks faster by itself.\n' +
+        '• Hide the site arrows: hides the green hint arrow of chess.com.\n' +
+        '• Variants (Crazyhouse, Chess960, Horde, King of the Hill, Three-check, Antichess, Atomic, Racing Kings): the engines only know normal chess, so the helper says so instead of suggesting a move that could be illegal. If the page is really normal chess, tap "work anyway".\n' +
         '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
         'Fair play: use it for analysis, puzzles, practice and games against the computer.';
 
     const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
-        'It works ONLY on offline boards, puzzles, analysis boards and games against the computer. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.\n\nTurn Auto move on?';
+        'It works ONLY on offline boards, puzzles, analysis boards and games against the computer. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -2329,16 +3483,16 @@
             ':host{all:initial}.card{font:13px/1.35 system-ui,sans-serif;color:#e8ecf4;background:#1F2430;border-radius:14px;width:min(300px,92vw);box-shadow:0 6px 26px rgba(0,0,0,.55);overflow:hidden}' +
             '.bar{display:flex;align-items:center;gap:4px;padding:6px 8px;background:#11151C;cursor:grab;touch-action:none;user-select:none}' +
             '.bar b{flex:1;font-size:15px;color:#00E000;white-space:nowrap}.bar button{all:unset;cursor:pointer;padding:2px 9px;font-size:17px;color:#cfd6e6}' +
-            '.body{padding:8px 9px 10px;display:flex;flex-direction:column;gap:6px}' +
+            '.body{padding:8px 9px 10px;display:flex;flex-direction:column;gap:6px;max-height:min(76vh,640px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}' +
             '.status{white-space:pre-wrap;min-height:34px;font-size:13px}.move{font-weight:700;color:#7cc4ff;font-size:14px}' +
             '.dbg{white-space:pre-wrap;font-size:11px;color:#9aa4bd}.warn{color:#ffb74d}' +
             '.row{display:flex;gap:6px}.row>*{flex:1;min-width:0}' +
             'button.b,input{all:unset;box-sizing:border-box;background:#323A4D;color:#fff;border-radius:8px;padding:7px 8px;text-align:center;cursor:pointer;min-width:0;font-size:12.5px}' +
             'button.b.on{background:#1B4A24}input{cursor:text;background:#161a24;border:1px solid #3d4660;text-align:left}' +
-            '.how{white-space:pre-wrap;font-size:12px;color:#cdd5e6;background:#161a24;border-radius:8px;padding:8px}' +
-            '.pick{display:flex;flex-direction:column;gap:4px}</style>' +
+            '.how{white-space:pre-wrap;font-size:12px;color:#cdd5e6;background:#161a24;border-radius:8px;padding:8px;max-height:260px;overflow-y:auto;overscroll-behavior:contain}.rate{font-size:12px;color:#9fd2ff;background:#161a24;border-radius:8px;padding:6px 8px}' +
+            '.pick{display:flex;flex-direction:column;gap:4px}.ask{background:#3b2f12;border:1px solid #c58b1c;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px}.ask .t{white-space:pre-wrap;font-size:12px;color:#ffe3a3}</style>' +
             '<div class="card"><div class="bar" id="drag"><b id="title">♞  Chess Helper</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
-            '<div class="body" id="body"><div class="status" id="status">Looking for a chess board…</div><div class="dbg" id="dbg"></div><div id="feat"></div></div></div>';
+            '<div class="body" id="body"><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div><div id="rev"></div></div></div>';
         const $ = (id) => root.getElementById(id);
         const el = (tag, cls, text) => {
             const e = document.createElement(tag);
@@ -2346,9 +3500,11 @@
             if (text !== undefined) e.textContent = text;
             return e;
         };
-        const api = {host, onChange() {}, onClose() {}, debugLines: [], engineInfo: () => ''};
+        const api = {host, onChange() {}, onClose() {}, onReview() {}, debugLines: [], engineInfo: () => ''};
+        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0};
         const shown = (k) => settings.shown[k] !== false;
-        let howOpen = false, choosing = false, autoArmed = 0;
+        let howOpen = false, choosing = false;
+        let asking = null;                                  // {text, yesLabel, onYes}: a question shown inside the window (a page dialog may be blocked)
 
         const btn = (label, on, fn) => {
             const b = el('button', 'b' + (on ? ' on' : ''), label);
@@ -2399,30 +3555,15 @@
             const r2 = row(shown('human') && btn('Human-Like', settings.human, () => { save('human', !settings.human); changed(); }),
                 shown('hidedebug') && btn('Hide debug', settings.hideDebug, () => { save('hideDebug', !settings.hideDebug); changed(); }));
             if (r2) f.appendChild(r2);
-            if (shown('elo')) {
-                const inp = el('input');
-                inp.type = 'text';
-                inp.inputMode = 'numeric';
-                inp.placeholder = 'Type your elo (empty = off)';
-                inp.value = settings.elo;
-                const commit = () => {
-                    const v = inp.value.replace(/[^0-9]/g, '').slice(0, 4);
-                    if (v !== settings.elo) {
-                        save('elo', v);
-                        api.onChange();
-                    }
-                };
-                inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { commit(); inp.blur(); } });
-                inp.addEventListener('keyup', (e) => e.stopPropagation());
-                inp.addEventListener('keypress', (e) => e.stopPropagation());
-                inp.addEventListener('change', commit);
-                inp.addEventListener('blur', commit);
-                f.appendChild(inp);
-            }
             const sideName = {auto: 'Auto', w: 'White', b: 'Black'};
             const r3 = row(shown('think') && btn('Think time: ' + THINK_NAMES[settings.thinkLevel], false, () => { save('thinkLevel', (settings.thinkLevel + 1) % THINK_NAMES.length); changed(); }),
                 shown('side') && btn('My piece: ' + sideName[settings.side], false, () => { save('side', settings.side === 'auto' ? 'w' : settings.side === 'w' ? 'b' : 'auto'); changed(); }));
             if (r3) f.appendChild(r3);
+            if (shown('rating')) {
+                const idx = RATING_CYCLE.indexOf(settings.rating);
+                f.appendChild(btn('Rating: ' + (settings.rating === 'auto' ? 'AUTO (read from the page)' : settings.rating + ' (set by hand)') + ' · tap to change', settings.rating !== 'auto',
+                    () => { save('rating', RATING_CYCLE[(idx + 1) % RATING_CYCLE.length]); changed(); }));
+            }
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
             if (shown('auto')) {
                 f.appendChild(btn('Auto move: ' + (settings.automove ? 'ON (plays my moves)' : 'OFF'), settings.automove, () => {
@@ -2432,37 +3573,223 @@
                         return;
                     }
                     const pol = api.autoPolicy ? api.autoPolicy() : {ok: false, why: 'Not available.'};
-                    if (!pol.ok) {                                                       // never against a person
-                        api.setStatus('Auto move stays OFF. It works only on offline boards, puzzles, analysis boards and games against the computer.\n' + pol.why, null, true);
+                    if (!pol.ok && !pol.ask) {                                           // a game against a person: never
+                        api.setStatus('Auto move stays OFF.\n' + pol.why + '\nIt works only on offline boards, puzzles, analysis boards and games against the computer.', null, true);
                         return;
                     }
-                    let yes = false;
-                    try {
-                        yes = window.confirm(AUTO_NOTICE);
-                    } catch (e) {                                                        // a page that blocks dialogs: tap twice within 8 seconds
-                        if (autoArmed && Date.now() - autoArmed < 8000) {
-                            yes = true;
-                        } else {
-                            autoArmed = Date.now();
-                            api.setStatus(AUTO_NOTICE.replace('Turn Auto move on?', 'Tap "Auto move" again within 8 seconds to turn it on.'), null, true);
-                            return;
-                        }
+                    if (!pol.ok) {                                                       // not recognised: the person says what it is
+                        api.ask(pol.why + '\n\nIs your opponent on this page the computer (a bot or an engine), or is this an offline board or a puzzle?\n\nAuto move must never be used against a person: it breaks the rules of chess sites and can get an account closed.',
+                            'Yes, it is the computer / offline', () => {
+                                if (api.attest) api.attest(true);
+                                save('automove', true);
+                                changed();
+                            });
+                        return;
                     }
-                    autoArmed = 0;
-                    if (!yes) return;
-                    save('automove', true);
-                    changed();
+                    api.ask(AUTO_NOTICE, 'Turn Auto move ON', () => {
+                        save('automove', true);
+                        changed();
+                    });
                 }));
             }
             if (shown('three')) f.appendChild(btn('Best / Mid / Worst boxes: ' + (settings.three ? 'ON' : 'OFF'), settings.three, () => { save('three', !settings.three); changed(); }));
             if (shown('block')) f.appendChild(btn('Block other squares: ' + BLOCK_NAMES[settings.block], settings.block > 0, () => { save('block', (settings.block + 1) % BLOCK_NAMES.length); changed(); }));
             if (shown('line')) f.appendChild(btn('Show best line: ' + (settings.lineShown ? 'ON' : 'OFF'), settings.lineShown, () => { save('lineShown', !settings.lineShown); changed(); }));
+            if (shown('gambit')) f.appendChild(btn('Traps and gambits: ' + GAMBIT_NAMES[settings.gambit] + ' (tap to change)', settings.gambit > 0, () => { save('gambit', (settings.gambit + 1) % GAMBIT_NAMES.length); changed(); }));
+            const r4 = row(shown('predict') && btn('Predict opponent: ' + (settings.predict ? 'ON' : 'OFF'), settings.predict, () => { save('predict', !settings.predict); changed(); }),
+                shown('icons') && btn('Move icons: ' + (settings.review ? 'ON' : 'OFF'), settings.review, () => { save('review', !settings.review); changed(); }));
+            if (r4) f.appendChild(r4);
+            if (shown('arrows')) f.appendChild(btn('Hide the site arrows: ' + (settings.hideArrows ? 'ON' : 'OFF'), settings.hideArrows, () => { save('hideArrows', !settings.hideArrows); changed(); }));
+            if (shown('review')) f.appendChild(btn(reviewState.busy ? 'Analysis game: reviewing… ' + reviewState.done + '/' + reviewState.total : 'Analysis game', reviewState.busy, () => { if (!reviewState.busy) api.onReview(); }));
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));
             }
         }
 
+        api.ask = (text, yesLabel, onYes) => {
+            asking = {text, yesLabel, onYes};
+            api.renderAsk();
+        };
+        api.renderAsk = () => {
+            const box = $('ask');
+            box.textContent = '';
+            if (!asking) return;
+            const d = el('div', 'ask');
+            d.appendChild(el('div', 't', asking.text));
+            const a = asking;
+            d.appendChild(row(btn(a.yesLabel, true, () => { asking = null; api.renderAsk(); a.onYes(); }), btn('No', false, () => { asking = null; api.renderAsk(); })));
+            box.appendChild(d);
+            if (settings.collapsed) { save('collapsed', false); api.refresh(); }
+        };
+        // ---------------------------------------------------------------- Analysis game: the review card
+        const GLYPH = {k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟'};
+        const MISTAKES = {mistake: 1, miss: 1, blunder: 1};
+        api.reviewProgress = (done, total) => {
+            reviewState.busy = true;
+            reviewState.done = done;
+            reviewState.total = total;
+            if (settings.collapsed) { save('collapsed', false); }
+            api.refresh();
+        };
+        api.hideReview = () => {
+            reviewState.busy = false;
+            reviewState.result = null;
+            api.refresh();
+        };
+        api.showReview = (result, mine, scoreText) => {
+            reviewState.busy = false;
+            reviewState.result = result;
+            reviewState.mine = mine;
+            reviewState.score = scoreText || '';
+            reviewState.ply = 0;
+            if (settings.collapsed) save('collapsed', false);
+            api.refresh();
+            try { $('rev').scrollIntoView({block: 'nearest'}); } catch (e) { /* not important */ }
+        };
+        const whiteWin = (res, i) => {
+            const ev = res.evs[i], t = res.positions[i].turn;
+            if (!ev) return 50;
+            if (ev.over) return ev.over === 'mate' ? (t === 'b' ? 100 : 0) : 50;
+            return t === 'w' ? ev.win : 100 - ev.win;
+        };
+        function boardSvg(ply, flipped) {
+            const svg = svgEl('svg', {viewBox: '0 0 8 8'});
+            svg.style.cssText = 'width:100%;max-width:280px;align-self:center;border-radius:4px;display:block';
+            const after = applyUci(ply.board, ply.move);
+            const cellOf = (i) => [flipped ? 7 - fileOf(i) : fileOf(i), flipped ? rankOf(i) : 7 - rankOf(i)];
+            for (let i = 0; i < 64; i++) {
+                const [x, y] = cellOf(i);
+                svgEl('rect', {x, y, width: 1, height: 1, fill: (fileOf(i) + rankOf(i)) % 2 ? '#eeeed2' : '#769656'}, svg);
+            }
+            const mv = parseUci(ply.move), bm = ply.best && ply.best !== ply.move ? parseUci(ply.best) : null;
+            for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
+            for (let i = 0; i < 64; i++) {
+                const pc = after[i];
+                if (pc === '.') continue;
+                const [x, y] = cellOf(i), white = pc === pc.toUpperCase();
+                const t = svgEl('text', {x: x + 0.5, y: y + 0.77, 'text-anchor': 'middle', 'font-size': 0.82, fill: white ? '#fff' : '#1b1b1b', stroke: white ? '#1b1b1b' : '#fff', 'stroke-width': white ? 0.035 : 0.012, 'paint-order': 'stroke', 'font-family': '"Segoe UI Symbol","Noto Sans Symbols 2","DejaVu Sans",sans-serif'}, svg);
+                t.textContent = GLYPH[pc.toLowerCase()];
+            }
+            const arrow = (m, col, w) => {
+                const [fx, fy] = cellOf(m.from), [tx, ty] = cellOf(m.to);
+                const x1 = fx + 0.5, y1 = fy + 0.5, x2 = tx + 0.5, y2 = ty + 0.5, len = Math.hypot(x2 - x1, y2 - y1) || 1, ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+                const ex = x2 - ux * 0.34, ey = y2 - uy * 0.34;
+                svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.85}, svg);
+                svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.9}, svg);
+            };
+            if (bm) arrow(bm, '#81b64c', 0.12);
+            const [bx, by] = cellOf(mv.to);
+            drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            return svg;
+        }
+        api.renderReview = () => {
+            const box = $('rev');
+            box.textContent = '';
+            if (reviewState.busy) {
+                const c = el('div', 'rev');
+                c.appendChild(el('div', '', 'Analysis game: Stockfish 19 is reviewing every move… ' + reviewState.done + ' / ' + reviewState.total));
+                const bar = el('div', 'pbar'), i = el('i');
+                i.style.width = Math.round(100 * reviewState.done / Math.max(1, reviewState.total)) + '%';
+                bar.appendChild(i);
+                c.appendChild(bar);
+                box.appendChild(c);
+                return;
+            }
+            const res = reviewState.result;
+            if (!res) return;
+            const card = el('div', 'rev');
+            const h = el('h3');
+            const star = svgEl('svg', {viewBox: '0 0 24 24', width: 24, height: 24});
+            drawBadge(star, 'best', 12, 12, 11);
+            h.appendChild(star);
+            h.appendChild(document.createTextNode('Game Review'));
+            const close = el('button', 'b', '✕');
+            close.style.cssText = 'margin-left:auto;padding:2px 9px;flex:0 0 auto';
+            close.addEventListener('click', () => api.hideReview());
+            h.appendChild(close);
+            card.appendChild(h);
+            // the graph
+            const n = res.evs.length, W = 300, H = 56;
+            const g = svgEl('svg', {viewBox: '0 0 ' + W + ' ' + H});
+            g.style.cssText = 'width:100%;height:56px;display:block;border-radius:6px;background:#3a3a3a;cursor:pointer';
+            const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - whiteWin(res, i) / 100 * H;
+            const pts = ['0,' + H];
+            for (let i = 0; i < n; i++) pts.push(X(i).toFixed(1) + ',' + Y(i).toFixed(1));
+            pts.push(W + ',' + H);
+            svgEl('polygon', {points: pts.join(' '), fill: '#f0f0f0'}, g);
+            svgEl('line', {x1: 0, y1: H / 2, x2: W, y2: H / 2, stroke: '#888', 'stroke-width': 0.6}, g);
+            res.plies.forEach((p, i) => { if (MISTAKES[p.cls] || p.cls === 'inaccuracy' || p.cls === 'brilliant' || p.cls === 'great') svgEl('circle', {cx: X(i + 1), cy: Y(i + 1), r: 2.6, fill: REVIEW_COLORS[p.cls]}, g); });
+            const sel = Math.max(0, Math.min(res.plies.length - 1, reviewState.ply));
+            svgEl('line', {x1: X(sel + 1), y1: 0, x2: X(sel + 1), y2: H, stroke: '#81b64c', 'stroke-width': 1.6}, g);
+            g.addEventListener('click', (e) => {
+                const r = g.getBoundingClientRect();
+                reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, Math.round((e.clientX - r.left) / r.width * (n - 1)) - 1));
+                api.renderReview();
+            });
+            card.appendChild(g);
+            // the accuracy boxes
+            const acc = el('div', 'acc');
+            const mk = (cls, v, label) => { const d = el('div', 'box ' + cls, v === null ? '–' : v.toFixed(1)); d.appendChild(el('small', '', label)); return d; };
+            acc.appendChild(mk('w', res.accuracy.w, 'White · Accuracy'));
+            acc.appendChild(el('div', 'mid', reviewState.score || 'vs'));
+            acc.appendChild(mk('b', res.accuracy.b, 'Black · Accuracy'));
+            card.appendChild(acc);
+            card.appendChild(el('div', 'dbg', 'Game rating (an estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?') + '. chess.com and Lichess use their own formulas, so their numbers can differ.'));
+            // the table
+            const tbl = el('div', 'tbl');
+            for (const cls of REVIEW_CLASSES) {
+                const col = REVIEW_COLORS[cls];
+                const nw = el('div', 'n', String(res.counts.w[cls])), nb = el('div', 'n', String(res.counts.b[cls]));
+                nw.style.color = nb.style.color = col;
+                const lab = el('div', 'l');
+                lab.style.color = col;
+                const ic = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
+                drawBadge(ic, cls, 12, 12, 10.5);
+                lab.appendChild(ic);
+                lab.appendChild(document.createTextNode(REVIEW_LABELS[cls]));
+                tbl.appendChild(nw);
+                tbl.appendChild(lab);
+                tbl.appendChild(nb);
+            }
+            card.appendChild(tbl);
+            // the board and the steps
+            if (res.plies.length) {
+                const p = res.plies[sel];
+                card.appendChild(boardSvg(p, reviewState.mine === 'b'));
+                const who = p.mover === 'w' ? 'White' : 'Black';
+                const mvText = describeMove(p.board, parseUci(p.move));
+                let t = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + who + ' · ' + REVIEW_LABELS[p.cls] + (p.loss >= 1 ? ' (−' + p.loss.toFixed(0) + ' % win chance)' : '') + '\n' + mvText;
+                if (p.best && p.best !== p.move && p.cls !== 'book') t += '\nBetter: ' + describeMove(p.board, parseUci(p.best)) + ' (green arrow)';
+                const info = el('div', 'ply', t);
+                info.style.color = REVIEW_COLORS[p.cls];
+                card.appendChild(info);
+                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); api.renderReview(); };
+                const ctl = el('div', 'ctl');
+                for (const [lab, fn] of [['⏮', () => go(0)], ['◀', () => go(sel - 1)], ['▶', () => go(sel + 1)], ['⏭', () => go(res.plies.length - 1)]]) {
+                    const b = el('button', 'b', lab);
+                    b.addEventListener('click', fn);
+                    ctl.appendChild(b);
+                }
+                card.appendChild(ctl);
+                const nm = el('button', 'b', 'Next mistake or blunder');
+                nm.addEventListener('click', () => {
+                    let k = res.plies.findIndex((q, i) => i > sel && MISTAKES[q.cls]);
+                    if (k < 0) k = res.plies.findIndex((q) => MISTAKES[q.cls]);
+                    if (k >= 0) go(k);
+                });
+                card.appendChild(nm);
+            }
+            box.appendChild(card);
+        };
+        api.setRatingLine = (rating, used) => {
+            const r = $('rate');
+            if (!shown('rating')) { r.style.display = 'none'; return; }
+            r.style.display = 'block';
+            const have = rating && (rating.me || rating.opp);
+            r.textContent = 'Rating: you ' + (rating && rating.me ? rating.me : '?') + ' · opponent ' + (rating && rating.opp ? rating.opp : '?') + (have ? ' (read from the page)' : ' (not shown on this page)') +
+                '\nHuman-Like plays like: ' + (used || 'a default rating (1500)');
+        };
         api.setStatus = (text, move, warn) => {
             const s = $('status');
             s.textContent = '';
@@ -2475,6 +3802,7 @@
             const d = $('dbg');
             d.style.display = settings.hideDebug ? 'none' : 'block';
             d.textContent = api.debugLines.join('\n');
+            api.renderReview();
         };
         api.setDebug = (lines) => {
             api.debugLines = lines;
@@ -2539,26 +3867,92 @@
         return api;
     })();
 
-
     // ====================================================================== the main loop
     const tracker = new PositionTracker();
     const meter = new Meter();
     const seen = new Map();                                   // position -> how often it was seen (for "Avoid draws")
     const S = {
         job: 0, stableSig: '', stableCount: 0, actedSig: '', lastPos: '', mounted: false, closed: false, lastRd: null, lostSince: 0,
-        everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: ''
+        everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
+        rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
+        game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
+        review: null, reviewBusy: false, reviewCancel: false
     };
     const sideName = (c) => (c === 'w' ? 'White' : 'Black');
+    const keyOf = (board, turn) => board.join('') + turn;
+    const clockMe = () => (S.clocks.me !== null && S.clocks.me !== undefined ? S.clocks.me : null);
+    const lowClock = (n) => clockMe() !== null && clockMe() < n;
+    /** A search that is still running for a position nobody looks at any more is stopped. */
+    function stopAll() {
+        for (const k of ['sf', 'pat']) {
+            const e = Engines[k].engine;
+            if (e && e.abort) e.abort();
+        }
+    }
+    const fmtNum = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
+    /** "Stockfish 19 · depth 22 · 2.4M nodes · 1.3 s": the proof that a real search ran. */
+    function engineText(info) {
+        if (!info) return '';
+        if (info.kind === 'cloud') return '⚠ ' + info.engine + ': an answer from a database, not a search on your device';
+        const parts = [info.engine];
+        if (info.depth) parts.push('depth ' + info.depth);
+        if (info.nodes) parts.push(fmtNum(info.nodes) + ' nodes');
+        if (info.nps) parts.push(fmtNum(info.nps) + ' n/s');
+        if (info.ms) parts.push((info.ms / 1000).toFixed(1) + ' s');
+        return parts.join(' · ');
+    }
+    const winLabel = (cp, mate) => {
+        if (mate !== null && mate !== undefined) return mate > 0 ? 'M' + mate : '-M' + Math.abs(mate);
+        if (cp === null || cp === undefined) return '';
+        return Math.round(winPct(cp)) + '%';
+    };
+    const pickRating = () => eloNumber(S.rating.me);
+    /** The first moves of a line in short notation (an approximation: "Nf3 Nc6 Bb5"; two pieces that can go to the same square are not told apart). */
+    function lineText(board, pv, n) {
+        const out = [];
+        let b = board.slice();
+        for (const u of (pv || []).slice(0, n || 6)) {
+            const mv = parseUci(u);
+            if (!mv || b[mv.from] === '.') break;
+            const pc = b[mv.from], kind = pc.toLowerCase(), cap = b[mv.to] !== '.' || (kind === 'p' && fileOf(mv.from) !== fileOf(mv.to));
+            let t;
+            if (kind === 'k' && Math.abs(fileOf(mv.to) - fileOf(mv.from)) === 2) t = fileOf(mv.to) > fileOf(mv.from) ? 'O-O' : 'O-O-O';
+            else t = (kind === 'p' ? (cap ? FILES[fileOf(mv.from)] : '') : kind.toUpperCase()) + (cap ? 'x' : '') + sqName(mv.to) + (mv.promo ? '=' + mv.promo.toUpperCase() : '');
+            b = applyUci(b, u);
+            const next = colorOf(pc) === 'w' ? 'b' : 'w';
+            if (kingAttacked(b, next)) t += '+';
+            out.push(t);
+        }
+        return out.join(' ');
+    }
+    const scoreOfGame = () => {
+        const r = S.result;
+        if (!r) return '';
+        const w = r.winner === 'me' ? S.mine : r.winner === 'opp' ? other(S.mine) : (r.winner === 'w' || r.winner === 'b') ? r.winner : r.winner === 'draw' ? 'd' : null;
+        return w === 'w' ? '1-0' : w === 'b' ? '0-1' : w === 'd' ? '½-½' : '';
+    };
 
+    function resultWords(r) {
+        const who = r.winner === 'me' ? 'You won' : r.winner === 'opp' ? 'You lost' : r.winner === 'draw' ? 'Draw' : r.winner === 'w' ? 'White won' : r.winner === 'b' ? 'Black won' : 'Game over';
+        const how = {checkmate: 'checkmate', resign: r.winner === 'me' ? 'the opponent gave up (resigned)' : r.winner === 'opp' ? 'you resigned' : 'resigned', timeout: 'on time', abandon: 'the game was abandoned', draw: '', over: ''}[r.how] || '';
+        return {who, how, line: who + (how ? ' · ' + how : '')};
+    }
     function debugLines() {
         const rd = S.lastRd;
         const out = [];
         out.push('Reader: ' + (rd ? rd.kind + ', board at the bottom: ' + sideName(rd.bottom) : 'no board') + ' · I am ' + sideName(S.mine) + ' · turn: ' + (S.turn ? sideName(S.turn) : '?') + (S.guessed ? ' (guessed)' : ''));
         out.push(SF_NAME + ': ' + (Engines.sf.note || 'not started yet'));
         out.push(PAT_NAME + ': ' + (Engines.pat.note || 'not started yet'));
-        out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like keeps it at ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
+        if (S.engineLine) out.push('Last search: ' + S.engineLine);
+        out.push('Rating read from the page: me ' + (S.rating.me || '?') + ', opponent ' + (S.rating.opp || '?') + ' → plays like ' + (pickRating() || 'the default') + (settings.rating !== 'auto' ? ' (set by hand)' : ''));
+        out.push('Clock: me ' + (S.clocks.me === null ? '?' : S.clocks.me.toFixed(0) + ' s') + ', opponent ' + (S.clocks.opp === null ? '?' : S.clocks.opp.toFixed(0) + ' s') + (lowClock(30) ? ' (low: faster thinking)' : ''));
+        out.push('Game: ' + S.game.moves.length + ' moves recorded · ' + (S.result ? 'RESULT: ' + resultWords(S.result).line : 'running'));
+        out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like aims at ' + (meter.target ? meter.target.toFixed(0) : ACC.TARGET) + ' %, inside ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
+        if (S.pre) out.push('Prediction: ' + (S.pre.text || '…') + (S.pre.res ? ' → my answer is ready' : ' → preparing my answer'));
+        const bs = gambits.stats();
+        out.push('Book: ' + bs.lines + ' lines · ' + GAMBIT_NAMES[settings.gambit]);
         const pol = automove.policy();
-        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : 'not allowed. ' + pol.why));
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : (pol.ask ? 'asks first. ' : 'not allowed. ') + pol.why));
         for (const l of automove.log.slice(-6)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
         return out;
@@ -2566,6 +3960,7 @@
 
     function updateDebug() {
         panel.setDebug(debugLines());
+        panel.setRatingLine(S.rating, pickRating());
         if (S.thinking) {
             const n = Engines.sf.state === 'loading' ? Engines.sf.note : (Engines.pat.state === 'loading' ? Engines.pat.note : '');
             panel.setStatus(S.thinkMsg + (n ? '\n' + n : ''));
@@ -2593,6 +3988,161 @@
     /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
     const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
     panel.autoPolicy = () => automove.policy();
+    panel.attest = (yes) => automove.attest(yes);
+
+    // ---------------------------------------------------------------- what the engine said about every position (for the icons, the review and the prediction)
+    function storeEval(key, lines, depth) {
+        if (!lines || !lines.length) return S.evals.get(key) || null;
+        const l0 = lines[0], l1 = lines[1];
+        if (l0.cp === null && l0.mate === null) return S.evals.get(key) || null;
+        const ev = {win: winPct(lineScore(l0)), cp: l0.cp, mate: l0.mate, best: l0.move, second: l1 ? winPct(lineScore(l1)) : null, pv: (l0.pv || []).slice(0, 8), depth: l0.depth || depth || 0, over: null};
+        const old = S.evals.get(key);
+        if (!old || old.over || ev.depth >= old.depth - 3) S.evals.set(key, ev);
+        return S.evals.get(key);
+    }
+    /** The rating of move i of the recorded game (needs the engine's opinion of both positions). */
+    function classifyPly(i) {
+        const g = S.game;
+        if (i < 0 || i >= g.moves.length) return null;
+        const p0 = g.positions[i], p1 = g.positions[i + 1];
+        const e0 = S.evals.get(keyOf(p0.board, p0.turn)), e1 = S.evals.get(keyOf(p1.board, p1.turn));
+        if (!e0 || !e1 || e0.over) return null;
+        const mover = p0.turn, played = g.moves[i];
+        const winBefore = e0.win, winAfter = e1.over ? (e1.over === 'mate' ? 100 : 50) : 100 - e1.win;
+        let sacrifice = false;
+        const p2 = g.positions[i + 2];
+        if (p2) {
+            const opp = other(mover);
+            const d0 = materialOf(p0.board, mover) - materialOf(p0.board, opp), d2 = materialOf(p2.board, mover) - materialOf(p2.board, opp);
+            sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
+        }
+        const loss = Math.max(0, winBefore - winAfter);
+        let cls = classifyMove({winBefore, winAfter, playedIsBest: e0.best === played, secondWin: e0.second, sacrifice});
+        if (loss <= 8 && gambits.isBook(p1.board, p1.turn) && i < 24) cls = 'book';
+        const accuracy = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
+        return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best: e0.best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate});
+    }
+    function classifyLatest() {
+        const n = S.game.moves.length;
+        classifyPly(n - 2);
+        classifyPly(n - 1);
+    }
+    /** The icon of the move that was just played goes next to the piece (top right corner of the square it stands on). */
+    function refreshBadge() {
+        const rd = S.lastRd, n = S.game.moves.length;
+        if (!rd || !n || !settings.review || !settings.enabled || S.hidden) return;
+        const p = S.plies[n - 1];
+        const mv = p ? parseUci(p.move) : null;
+        overlay.setBadges(rd.el, rd.flipped, p && mv ? [{sq: mv.to, cls: p.cls}] : []);
+    }
+    /** Remembers the position as part of the game that is being played (the Analysis game button reviews it). */
+    function recordPosition(rd, obs) {
+        const g = S.game, cur = {fen: obs.fen, board: rd.board.slice(), turn: obs.turn};
+        if (sameBoard(rd.board, START_BOARD)) {                                  // a new game
+            S.game = {positions: [cur], moves: []};
+            S.plies = [];
+            S.evals.clear();
+            S.review = null;
+            S.reviewCancel = true;
+            panel.hideReview();
+            return;
+        }
+        const last = g.positions[g.positions.length - 1];
+        if (!last) {
+            g.positions = [cur];
+            return;
+        }
+        if (sameBoard(last.board, rd.board) && last.turn === obs.turn) return;
+        const k = g.positions.findIndex((p) => sameBoard(p.board, rd.board) && p.turn === obs.turn);
+        if (k >= 0) {                                                            // a step back in the game (analysis board, take-back)
+            g.positions.length = k + 1;
+            g.moves.length = k;
+            S.plies.length = Math.min(S.plies.length, k);
+            return;
+        }
+        const mv = inferMove(last.board, rd.board);
+        const pm = mv ? parseUci(mv) : null;
+        if (mv && pm && colorOf(last.board[pm.from]) === last.turn) {
+            g.moves.push(mv);
+            g.positions.push(cur);
+        } else {                                                                 // a jump: another game, two moves at once. Start again from here.
+            S.game = {positions: [cur], moves: []};
+            S.plies = [];
+            S.review = null;
+            panel.hideReview();
+        }
+    }
+
+    // ---------------------------------------------------------------- the end of the game
+    function setResult(r, sig) {
+        if (S.result && S.result.how === r.how && S.result.winner === r.winner) return;
+        S.result = r;
+        S.resultSig = sig || '';
+        S.job++;
+        stopAll();
+        S.pre = null;
+        overlay.clear();
+        blocker.clear();
+        const w = resultWords(r);
+        say('GAME OVER: ' + w.line + '.\n' + (S.game.moves.length >= 2 ? 'Tap "Analysis game" to review it.' : ''));
+    }
+    function mateResult(turn, kind, rd) {
+        const sig = rd ? rd.board.join('') : '';
+        if (kind === 'mate') setResult({how: 'checkmate', winner: other(turn) === S.mine ? 'me' : 'opp', text: 'checkmate'}, sig);
+        else setResult({how: 'draw', winner: 'draw', text: 'stalemate'}, sig);
+    }
+    /** The variant (Crazyhouse, Chess960, Horde, ...) of this page, from its title, address, game headline or board; null for normal chess. */
+    function headlineText() {
+        let out = '';
+        try {
+            for (const e of document.querySelectorAll('.game__meta, .setup, .round__app__meta, .variant-link, [class*="variant" i], [class*="game-mode" i]')) {
+                out += ' ' + (e.textContent || '').slice(0, 120);
+                if (out.length > 500) break;
+            }
+        } catch (e) { /* no headline */ }
+        return out;
+    }
+    function detectVariant(rd) {
+        if (S.variantIgnore === location.host + location.pathname) return null;
+        const fb = variantFromBoard(rd.board);
+        if (fb) S.variantSeen = fb;
+        else if (sameBoard(rd.board, START_BOARD)) S.variantSeen = null;
+        return S.variantText || S.variantSeen || null;
+    }
+    function checkVariantText() {
+        const v = variantFromText(document.title + ' ' + location.pathname + ' ' + headlineText());
+        if (v !== (S.variantText || null)) {
+            S.variantText = v;
+            if (S.lastRd && !S.closed) onPosition(S.lastRd, false);
+        }
+    }
+    /** Ratings, clocks and the result box of the page. They cost a little, so they are looked at every so often. */
+    function pageInfo(rd) {
+        const now = Date.now();
+        if (now - S.tPage < 700) return;
+        S.tPage = now;
+        if (now - (S.tVariant || 0) > 3000) { S.tVariant = now; checkVariantText(); }
+        const meBottom = S.mine === rd.bottom;
+        try {
+            const c = readClocks(rd, meBottom);
+            S.clocks = {me: c.me, opp: c.opp};
+            if (!settings.hideDebug && now - (S.tDbgClock || 0) > 1500) { S.tDbgClock = now; updateDebug(); }
+        } catch (e) { /* no clocks on this page */ }
+        if (now - S.tRating > (S.rating.me ? 12000 : 2500)) {
+            S.tRating = now;
+            try {
+                const r = readRatings(rd, meBottom);
+                if (r.me !== S.rating.me || r.opp !== S.rating.opp) {
+                    S.rating = {me: r.me, opp: r.opp};
+                    updateDebug();
+                }
+            } catch (e) { /* no ratings on this page */ }
+        }
+        try {
+            const res = readResult();
+            if (res && !S.result) setResult(res, rd.board.join(''));
+        } catch (e) { /* no result box */ }
+    }
 
     /**
      * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the page is
@@ -2615,7 +4165,8 @@
         if (S.autoKey === key) return;
         if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
-        const wait = settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
+        const fast = lowClock(20);
+        const wait = fast ? 80 : settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
         sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
         setTimeout(async () => {
             if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
@@ -2661,19 +4212,84 @@
         panel.setStatus(text, null, true);
     }
 
+    // ---------------------------------------------------------------- my turn
+    const makeCtx = (fen, board, turn, cancelled, onInfo) => ({
+        fen, board: board.slice(), turn, seen, meter, cancelled, onInfo,
+        opts: {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, timeLeft: clockMe()}
+    });
+    const moveObj = (mv, kind, label, sub) => ({from: mv.from, to: mv.to, kind, label, sub});
+    /** The squares that stay free while "Block other squares" is on: the two squares of the move (and the whole file when a pawn promotes). */
+    function blockAllow(board, mv, uci) {
+        const allow = [mv.from, mv.to];
+        const pc = board[mv.from];
+        if (uci.length > 4 || ((pc === 'P' || pc === 'p') && (rankOf(mv.to) === 7 || rankOf(mv.to) === 0))) for (let r = 0; r < 8; r++) allow.push(idx(fileOf(mv.to), r));
+        return allow;
+    }
+    function applyBlocker(cur, board, mv, uci) {
+        if (settings.block > 0 && settings.enabled && !S.guessed && !S.hidden && !S.result) blocker.show(cur.el, cur.flipped, blockAllow(board, mv, uci), settings.block);
+        else blocker.clear();
+    }
+
+    /** Best / middle / worst move of the position: one more search over every legal move, shown a moment after the best move. */
+    async function rankPass(my, obs, bestMove, res, bestObj) {
+        if (!settings.three || lowClock(30)) return;
+        const T = Math.max(250, Math.min(2200, Math.round(thinkTime(THINK_MS[settings.thinkLevel], clockMe()) * 0.6)));
+        let r;
+        try {
+            r = await runEngines(['sf'], {fen: obs.fen, movetime: T, multipv: 64, cancelled: () => my !== S.job}, []);
+        } catch (e) { return; }
+        if (my !== S.job || S.closed) return;
+        const lines = r.res.lines.filter((l) => l.cp !== null || l.mate !== null);
+        if (lines.length < 2) return;
+        const topWin = winPct(lineScore(lines[0]));
+        const sub = (l) => 'acc ' + Math.round(moveAccuracy(Math.max(0, topWin - winPct(lineScore(l)))));
+        const worst = lines[lines.length - 1];
+        const midIdx = Math.floor(lines.length / 2);
+        let mid = lines[midIdx];
+        if (mid.move === worst.move || mid.move === bestMove) mid = lines.find((l, i) => i > 0 && i < lines.length - 1 && l.move !== bestMove && l.move !== worst.move && i >= midIdx - 1) || null;
+        const cur = S.lastRd;
+        if (!cur || cur.board.join('') !== bestObj.sig) return;
+        const list = [bestObj.obj];
+        if (mid && mid.move !== bestMove) {
+            const m = parseUci(mid.move);
+            if (m) list.push(moveObj(m, 'mid', winLabel(mid.cp, mid.mate), sub(mid)));
+        }
+        if (worst.move !== bestMove) {
+            const m = parseUci(worst.move);
+            if (m) list.push(moveObj(m, 'worst', winLabel(worst.cp, worst.mate), sub(worst)));
+        }
+        if (settings.block > 0 && blocker.active()) return;                         // while the other squares are blocked only the best move is shown
+        overlay.show(cur.el, cur.flipped, list);
+        refreshBadge();
+        storeEval(keyOf(bestObj.board, obs.turn), r.res.lines, r.res.depth);
+    }
+
     function analyze(rd, obs) {
         const my = ++S.job;
         S.autoNote = null;
-        S.thinking = true;
-        S.thinkMsg = 'Thinking…';
-        panel.setStatus(S.thinkMsg);
-        const ctx = {
-            fen: obs.fen, board: rd.board.slice(), turn: obs.turn, seen, meter,
-            opts: {think: settings.thinkLevel, elo: eloNumber(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws}
-        };
+        const key = keyOf(rd.board, obs.turn);
         const sig = rd.board.join('');
-        decide(ctx).then((res) => {
+        const hit = S.pre && S.pre.key === key ? S.pre : null;                    // the opponent played what I expected: my answer is (nearly) ready
+        if (!hit) {
+            if (S.pre) S.pre.dead = true;
+            S.pre = null;
+            stopAll();
+        }
+        S.thinking = true;
+        S.thinkMsg = hit ? 'Prediction was right: my answer is ready…' : 'Thinking…';
+        panel.setStatus(S.thinkMsg);
+        const ctx = makeCtx(obs.fen, rd.board, obs.turn, () => my !== S.job, (i) => {
+            if (my !== S.job || !S.thinking) return;
+            S.thinkMsg = 'Thinking… depth ' + i.depth + (i.nodes ? ' · ' + fmtNum(i.nodes) + ' nodes' : '') + (i.ms ? ' · ' + (i.ms / 1000).toFixed(1) + ' s' : '');
+            panel.setStatus(S.thinkMsg);
+        });
+        const got = hit ? hit.promise.then((r) => r || decide(ctx)) : decide(ctx);
+        got.then((res) => {
             if (my !== S.job || S.closed) return;
+            if (res.gameOver) {
+                mateResult(obs.turn, res.gameOver, rd);
+                return;
+            }
             S.trail = res.trail || [];
             const mv = parseUci(res.move);
             const pc = mv ? ctx.board[mv.from] : '.';
@@ -2681,21 +4297,78 @@
                 say('The engine answered with a move that does not fit the board (' + res.move + '). The page may have changed; trying again on the next move.', null, true);
                 return;
             }
+            if (hit) S.pre = null;
+            if (res.lines) storeEval(key, res.lines, res.info && res.info.depth);
+            classifyLatest();
             const cur = S.lastRd;
-            if (cur && cur.board.join('') === sig) overlay.show(cur.el, cur.flipped, mv.from, mv.to);
+            const bestObj = {obj: moveObj(mv, 'best', winLabel(res.cp, res.mate), res.accuracy !== null && res.accuracy !== undefined ? 'acc ' + Math.round(res.accuracy) : (res.kind === 'gambit' ? 'book' : 'best')), sig, board: ctx.board};
+            if (cur && cur.board.join('') === sig) {
+                overlay.show(cur.el, cur.flipped, [bestObj.obj]);
+                applyBlocker(cur, ctx.board, mv, res.move);
+                refreshBadge();
+            }
             S.expectBoard = applyUci(ctx.board, res.move);
             S.expectAcc = res.accuracy;
+            S.engineLine = engineText(res.info) + (hit ? ' (prepared while the opponent was thinking)' : '');
             const evalLine = evalText(res.cp, res.mate, obs.turn);
-            say([res.note, evalLine, res.engine ? 'Engine: ' + res.engine : ''].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv));
+            const lineLine = settings.lineShown && res.pv && res.pv.length > 1 ? 'Line: ' + lineText(ctx.board, res.pv, 6) : '';
+            say([res.note, evalLine, S.engineLine ? 'Engine: ' + S.engineLine : (res.engine ? 'Engine: ' + res.engine : ''), lineLine].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv),
+                !!(res.info && res.info.kind === 'cloud'));
             maybeAutoMove(my, sig, ctx, res, mv, obs);
+            rankPass(my, obs, res.move, res, bestObj);
         }).catch((e) => {
-            if (my !== S.job || S.closed) return;
+            if (my !== S.job || S.closed || (e && e.cancelled)) return;
             say('No answer: ' + errText(e), null, true);
         });
     }
 
+    // ---------------------------------------------------------------- the opponent's turn: rate my last move, predict the reply, prepare my answer
+    async function watch(rd, obs) {
+        const my = S.job;
+        const key = keyOf(rd.board, obs.turn);
+        if (!settings.enabled || S.guessed || lowClock(15) || (!settings.predict && !settings.review)) return;
+        let ev = S.evals.get(key);
+        if (!ev || ev.over || ev.depth < 10) {
+            const T = Math.max(250, Math.min(1000, Math.round(thinkTime(THINK_MS[settings.thinkLevel], clockMe()) * 0.4)));
+            let r;
+            try {
+                r = await runEngines(['sf', 'pat'], {fen: obs.fen, movetime: T, multipv: 3, cancelled: () => my !== S.job}, []);
+            } catch (e) {
+                if (e && e.gameOver && my === S.job) mateResult(obs.turn, kingAttacked(rd.board, obs.turn) ? 'mate' : 'stalemate', rd);
+                return;
+            }
+            if (my !== S.job || S.closed) return;
+            ev = storeEval(key, r.res.lines, r.res.depth);
+            classifyLatest();
+            refreshBadge();
+        }
+        if (!settings.predict || !ev || !ev.best || my !== S.job) return;
+        const predMove = parseUci(ev.best);
+        if (!predMove) return;
+        const next = other(obs.turn);
+        const pf = tracker.predictFen(rd.board, ev.best, next);
+        const pkey = keyOf(pf.board, next);
+        if (S.pre && S.pre.key === pkey) return;
+        if (S.pre) S.pre.dead = true;
+        const pre = {key: pkey, move: ev.best, dead: false, res: null, text: describeMove(rd.board, predMove)};
+        S.pre = pre;
+        const pctx = makeCtx(pf.fen, pf.board, next, () => pre.dead, null);
+        pre.promise = decide(pctx).then((res) => {
+            if (res && res.lines && !pre.dead) storeEval(pkey, res.lines, res.info && res.info.depth);
+            pre.res = res;
+            if (S.pre === pre && my === S.job) updateDebug();
+            return res;
+        }).catch(() => null);
+        if (my === S.job) say(S.lastText || '', S.lastMove);
+        S.predLine = 'Prediction: the opponent probably plays ' + pre.text.replace(/^Move the /, '') + '. My answer is being prepared in advance.';
+        if (my === S.job) panel.setStatus(waitText(obs), null, false);
+    }
+    const waitText = (obs) => 'Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') +
+        (S.predLine && S.pre ? '\n' + S.predLine : '') + autoNoteText();
+
     function onPosition(rd, fresh) {
         overlay.clear();
+        blocker.clear();
         S.job++;
         const obs = tracker.observe(rd.board, rd.last, rd.bottom);
         S.mine = settings.side === 'auto' ? rd.bottom : settings.side;
@@ -2704,6 +4377,21 @@
             say('Waiting: the position on the page does not look like a real position (a piece may be in the air).', null, true);
             return;
         }
+        const variant = detectVariant(rd);
+        if (variant) {
+            S.turn = obs.turn;
+            S.thinking = false;
+            say('This looks like ' + variant + '. My engines only know normal chess, so I do not suggest moves here: they could be illegal.\nVariants are not supported yet.');
+            if (S.variantAsked !== variant) {
+                S.variantAsked = variant;
+                panel.ask('This page looks like ' + variant + '. Stockfish 19 and Patricia only play normal chess, so their moves can be wrong or illegal here.\n\nIf this is a normal game, you can make the helper work anyway.', 'It is normal chess: work anyway', () => {
+                    S.variantIgnore = location.host + location.pathname;
+                    if (S.lastRd) onPosition(S.lastRd, false);
+                });
+            }
+            return;
+        }
+        S.variantAsked = null;
         S.turn = obs.turn;
         S.guessed = obs.turnGuessed;
         const key = rd.board.join('') + obs.turn;
@@ -2712,18 +4400,30 @@
                 meter.reset();
                 seen.clear();
                 S.expectBoard = null;
+                S.result = null;
+                S.pre = null;
             }
+            if (S.result && S.resultSig && S.resultSig !== rd.board.join('')) S.result = null;       // the game goes on (a take-back) or it is another game
             if (S.expectBoard && sameBoard(S.expectBoard, rd.board) && S.expectAcc !== null && S.expectAcc !== undefined) meter.add(S.expectAcc);
             S.expectBoard = null;
             if (S.lastPos !== key) seen.set(key, (seen.get(key) || 0) + 1);
             S.lastPos = key;
+            recordPosition(rd, obs);
+            classifyLatest();
+        }
+        refreshBadge();
+        if (S.result) {
+            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
+            return;
         }
         if (!settings.enabled) {
             say('The helper is OFF.');
             return;
         }
         if (!settings.both && obs.turn !== S.mine) {
-            say('Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') + autoNoteText());
+            if (S.pre && S.pre.dead) S.pre = null;
+            say(waitText(obs));
+            watch(rd, obs);
             return;
         }
         analyze(rd, obs);
@@ -2738,6 +4438,7 @@
         S.polls = (S.polls || 0) + 1;
         let delayMs = S.everFound ? 150 : Math.min(8000, 1500 + S.polls * 400);          // a page without a board is looked at less and less often
         try {
+            siteArrows.set(settings.hideArrows && S.everFound);
             if (document.hidden) {
                 delayMs = 1000;
             } else {
@@ -2745,7 +4446,10 @@
                 if (!rd) {
                     if (S.everFound) {
                         if (!S.lostSince) S.lostSince = Date.now();
-                        if (Date.now() - S.lostSince > 1500 && overlay.shown()) overlay.clear();
+                        if (Date.now() - S.lostSince > 1500) {
+                            if (overlay.shown() || overlay.badgeShown()) overlay.clear();
+                            if (blocker.active() || blocker.released()) blocker.clear();
+                        }
                         if (Date.now() - S.lostSince > 6000) {
                             if (!S.notFoundShown) {
                                 S.notFoundShown = true;
@@ -2768,8 +4472,10 @@
                         panel.mount();
                         panel.setStatus('Board found. Starting the engine…');
                         Engines.get(settings.aggressive ? 'pat' : 'sf').catch(() => {});
+                        Engines.get('sf').catch(() => {});
                     }
                     S.lastRd = rd;
+                    pageInfo(rd);
                     const sig = rd.board.join('') + (rd.flipped ? 'f' : 'n');
                     if (sig !== S.stableSig) {
                         S.stableSig = sig;
@@ -2791,9 +4497,56 @@
         setTimeout(tick, delayMs);
     }
 
+    // ---------------------------------------------------------------- Analysis game
+    async function startReview() {
+        if (S.reviewBusy) return;
+        const g = S.game;
+        if (g.moves.length < 2) {
+            panel.setStatus('Analysis game: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+            return;
+        }
+        S.reviewBusy = true;
+        S.reviewCancel = false;
+        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
+        panel.reviewProgress(0, snapshot.moves.length + 1);
+        try {
+            const eng = await Engines.get('sf');
+            const T = Math.max(250, Math.min(900, Math.round(THINK_MS[settings.thinkLevel] * 0.3)));
+            const analyzeFn = async (fen, mpv, ms, pos) => {
+                const r = await eng.analyze({fen, movetime: ms, multipv: mpv});
+                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
+                return r;
+            };
+            const result = await reviewGame(snapshot, analyzeFn, {
+                movetime: T, cancel: () => S.reviewCancel || S.closed,
+                cached: (pos) => { const e = S.evals.get(keyOf(pos.board, pos.turn)); return e && !e.over && e.depth >= 12 && e.pv && e.pv.length ? e : null; },
+                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
+                onProgress: (d, t) => panel.reviewProgress(d, t)
+            });
+            result.names = {me: S.mine};
+            for (let i = 0; i < snapshot.positions.length; i++) {
+                const p = snapshot.positions[i];
+                const ev = result.evs[i];
+                if (ev && !ev.over) S.evals.set(keyOf(p.board, p.turn), Object.assign({depth: 14}, ev));
+            }
+            S.review = result;
+            panel.showReview(result, S.mine, scoreOfGame());
+        } catch (e) {
+            if (!(e && e.message === 'cancelled')) panel.setStatus('Analysis game failed: ' + errText(e), null, true);
+            panel.hideReview();
+        } finally {
+            S.reviewBusy = false;
+        }
+    }
+    panel.onReview = startReview;
+
     panel.onChange = () => {                                         // a setting changed: look at the position again with the new setting
         S.actedSig = '';
         S.forceAgain = true;
+        if (S.pre) S.pre.dead = true;
+        S.pre = null;
+        blocker.clear();
+        siteArrows.set(settings.hideArrows && S.everFound);
         if (!settings.enabled) overlay.clear();
         if (settings.aggressive) Engines.get('pat').catch(() => {});
         updateDebug();
@@ -2801,13 +4554,27 @@
     panel.onClose = () => {
         S.closed = true;
         S.job++;
+        S.reviewCancel = true;
         overlay.clear();
         overlay.host.remove();
+        blocker.clear();
+        blocker.host.remove();
+        siteArrows.set(false);
         for (const k of ['sf', 'pat']) if (Engines[k].engine) Engines[k].engine.terminate();
     };
+    // Alt+H hides or shows the whole helper (the window, the boxes and the blocker)
+    window.addEventListener('keydown', (e) => {
+        if (!(e.altKey && !e.ctrlKey && !e.metaKey && String(e.key).toLowerCase() === 'h') || S.closed || !S.mounted) return;
+        S.hidden = !S.hidden;
+        panel.host.style.display = S.hidden ? 'none' : '';
+        overlay.host.style.display = S.hidden ? 'none' : '';
+        if (S.hidden) blocker.clear();
+        else { S.actedSig = ''; S.forceAgain = true; }
+        e.preventDefault();
+    }, true);
 
     try {
-        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; }      // for the tests
+        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; window.__chessHelperDebug.state = S; }      // for the tests
     } catch (e) { /* not available */ }
 
     if (window.top !== window.self) {                                // inside a frame: only act when this frame holds a chess board
