@@ -1,0 +1,29 @@
+// Stand-in for <thread>: the WebAssembly build runs ONE thread, so nothing is ever started (see fairy_patch.py).
+#pragma once
+#include <chrono>
+#include <functional>
+namespace std {
+class thread {
+   public:
+    class id {
+       public:
+        id() noexcept {}
+        bool operator==(const id&) const noexcept { return true; }
+        bool operator!=(const id&) const noexcept { return false; }
+    };
+    thread() noexcept {}
+    template<class F, class... A>
+    explicit thread(F&&, A&&...) {}
+    bool         joinable() const noexcept { return false; }
+    void         join() {}
+    void         detach() {}
+    id           get_id() const noexcept { return id(); }
+    static unsigned hardware_concurrency() noexcept { return 1; }
+};
+namespace this_thread {
+inline void yield() noexcept {}
+inline thread::id get_id() noexcept { return thread::id(); }
+template<class R, class P>
+void sleep_for(const chrono::duration<R, P>&) {}
+}  // namespace this_thread
+}  // namespace std

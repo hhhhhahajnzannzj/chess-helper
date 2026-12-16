@@ -29,6 +29,21 @@
         return Math.max(0, Math.min(100, a));
     }
 
+    /**
+     * How much a Human-Like slip may cost. The accuracy is only given away when the game is already clearly won: in an equal or a worse
+     * position every move is played (almost) as well as it can be, so a piece is never thrown away. Win chances are in percent points.
+     */
+    function safeLimits(elo, bestWin, bestCp) {
+        const k = elo <= 1000 ? 1.0 : elo >= 2400 ? 0.7 : 1.0 - 0.3 * (elo - 1000) / 1400;      // a stronger rating slips a little less
+        let cap, floor;
+        if (bestWin >= 85) { cap = 16; floor = 72; }
+        else if (bestWin >= 75) { cap = 11; floor = 64; }
+        else if (bestWin >= 60) { cap = 7; floor = 0; }
+        else if (bestWin >= 45) { cap = 4.5; floor = 0; }
+        else { cap = 2.5; floor = 0; }
+        return {cap: cap * k, floor, cp: bestCp > 500 ? 250 : 120};
+    }
+
     function clampElo(e) {
         return Math.max(ACC.ELO_MIN, Math.min(ACC.ELO_MAX, e));
     }
@@ -70,6 +85,7 @@
         reset() {
             this.sum = 0;
             this.n = 0;
+            this.target = ACC.LOW + 1 + Math.random() * 6;                            // every game has its own form (71..77 % aimed; what is reached is a little higher), so it does not always end at the same number
         }
 
         add(a) {
@@ -78,7 +94,7 @@
         }
 
         mean() {
-            return this.n === 0 ? ACC.TARGET : this.sum / this.n;
+            return this.n === 0 ? (this.target || ACC.TARGET) : this.sum / this.n;
         }
     }
 
@@ -110,11 +126,12 @@
         return best;
     }
 
-    function expectedAcc(ok, seen, prior, acc, t) {
+    /** The expected accuracy when a move is picked with the weight prior * exp(-slip * beta) (a negative beta even prefers the bigger slips). */
+    function expectedAcc(ok, seen, prior, acc, beta) {
         let s = 0, a = 0;
         for (let i = 0; i < ok.length; i++) {
             if (!ok[i]) continue;
-            const w = prior[i] * Math.exp(-seen[i] / t);
+            const w = prior[i] * Math.exp(-seen[i] * beta);
             s += w;
             a += w * acc[i];
         }
@@ -138,40 +155,41 @@
         if (sc[0] >= MATE_SCORE - 1) return {index: 0, accuracy: 100};
         const best = winPct(sc[0]);
         const loss = [], acc = [], seen = [], prior = [], ok = [];
-        let cap = lossCap(e);
         const bl = blurOf(e);
-        const over = meter.n >= 3 ? meter.mean() - ACC.TARGET : 0;
-        if (over > 6) cap = Math.min(85, cap * (1 + over / 20));          // far above the band (a won game): even a strong player has to let some of it go
+        const safe = safeLimits(e, best, sc[0]);
         let okCount = 0;
         for (let i = 0; i < n; i++) {
             loss[i] = Math.max(0, best - winPct(sc[i]));
             acc[i] = moveAccuracy(loss[i]);
-            ok[i] = i === 0 || (loss[i] <= cap && sc[i] > -MATE_SCORE + 200);
+            // a slip is allowed only when it keeps the game: small win-chance loss, no real material loss, never a mate against us
+            ok[i] = i === 0 || (loss[i] <= safe.cap && winPct(sc[i]) >= safe.floor && sc[0] - sc[i] <= safe.cp && sc[i] > -MATE_SCORE + 200);
             if (ok[i]) okCount++;
             seen[i] = Math.max(0, loss[i] + (i === 0 ? 0 : Rng.gauss(rnd) * bl));
             prior[i] = naturalness(board, cands[i].move) * (boost ? boost(cands[i].move) : 1);
         }
         if (okCount < 2) return {index: 0, accuracy: acc[0]};
         const gain = Math.min(8.0, 0.15 * meter.n);
-        let steer = ACC.TARGET + gain * (ACC.TARGET - meter.mean());          // behind the target: play more accurately
-        steer = Math.max(52, Math.min(99.5, steer));
-        let lo = Math.log(0.25), hi = Math.log(600), t;
-        const hiE = expectedAcc(ok, seen, prior, acc, Math.exp(lo));
-        const loE = expectedAcc(ok, seen, prior, acc, Math.exp(hi));
-        if (steer >= hiE) t = Math.exp(lo);
-        else if (steer <= loE) t = Math.exp(hi);
+        const tgt = meter.target || ACC.TARGET;
+        let steer = tgt + gain * (tgt - meter.mean());                        // behind the target: play more accurately
+        steer = Math.max(52, Math.min(99.5, steer));                         // only a short correction goes low: the target of the game itself is 74-81 %
+        // find the weight that gives the wanted accuracy (the accuracy grows with beta)
+        const BMIN = -0.3, BMAX = 4;
+        let beta;
+        if (steer >= expectedAcc(ok, seen, prior, acc, BMAX)) beta = BMAX;
+        else if (steer <= expectedAcc(ok, seen, prior, acc, BMIN)) beta = BMIN;
         else {
-            for (let k = 0; k < 40; k++) {
+            let lo = BMIN, hi = BMAX;
+            for (let k = 0; k < 45; k++) {
                 const mid = (lo + hi) / 2;
-                if (expectedAcc(ok, seen, prior, acc, Math.exp(mid)) > steer) lo = mid;
+                if (expectedAcc(ok, seen, prior, acc, mid) < steer) lo = mid;
                 else hi = mid;
             }
-            t = Math.exp((lo + hi) / 2);
+            beta = (lo + hi) / 2;
         }
         let total = 0;
         const w = [];
         for (let i = 0; i < n; i++) {
-            w[i] = ok[i] ? prior[i] * Math.exp(-seen[i] / t) : 0;
+            w[i] = ok[i] ? prior[i] * Math.exp(-seen[i] * beta) : 0;
             total += w[i];
         }
         let pick = 0;

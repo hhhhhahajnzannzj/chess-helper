@@ -1,11 +1,14 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', think: 1, elo: '', human: false, aggressive: false, fastMate: true, avoidDraws: false, automove: false,
+        enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false, gambit: 1, predict: true, hideArrows: true, review: true,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
-    const THINK_MS = [500, 1200, 3500];
-    const THINK_NAMES = ['Fast', 'Normal', 'Deep'];
+    const THINK_MS = [200, 900, 2500, 7000];
+    const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
+    const BLOCK_NAMES = ['OFF', 'Dim', 'Black'];
+    const GAMBIT_NAMES = ['OFF', 'Traps', 'Troll Gambit'];
+    const RATING_CYCLE = ['auto', '800', '1200', '1600', '2000', '2400'];
     const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
     const SF_FILES = [
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
@@ -50,13 +53,17 @@
         if (typeof v !== typeof DEFAULTS[k] && DEFAULTS[k] !== null) v = DEFAULTS[k];
         settings[k] = v;
     }
+    if (store.get('thinkLevel', null) === null) {                       // from version 2.1 and older: Fast/Normal/Deep were 0/1/2, Instant is new at 0
+        const old = store.get('think', null);
+        if (typeof old === 'number' && old >= 0 && old <= 2) settings.thinkLevel = old + 1;
+    }
+    settings.automove = false;                                         // Auto move starts OFF on every page (it is never remembered)
     const save = (k, v) => {
         settings[k] = v;
-        store.set(k, v);
+        if (k !== 'automove') store.set(k, v);
     };
-    /** The typed elo as a number (0 = none typed or off). */
-    const eloNumber = () => {
-        const n = parseInt(String(settings.elo).replace(/[^0-9]/g, ''), 10);
+    /** The rating the helper plays like: a rating picked by hand, or (auto) the one read from the page; 0 = unknown. */
+    const eloNumber = (pageRating) => {
+        const n = settings.rating === 'auto' ? Number(pageRating) : parseInt(settings.rating, 10);
         return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
     };
-

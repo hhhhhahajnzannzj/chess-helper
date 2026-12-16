@@ -1,11 +1,11 @@
-# Chess Helper userscript (version 2)
+# Chess Helper userscript (version 2.2)
 
 Install `chess-helper.user.js` in Tampermonkey or Violentmonkey, then open any chess game, puzzle or analysis page. The helper window opens by itself when a chess board is on the page (it stays hidden on other pages).
 
 * Reads the board and whose turn it is from the page (no screenshot, no AI, no manual board). chess.com and lichess.org have exact readers; other sites are read by recognising the pieces (image names, `data-piece`, class names, aria labels, background images or chess symbols) and laying them on the board's 8 x 8 grid. Boards drawn on a canvas cannot be read.
 * **Stockfish 19** (lite, WebAssembly, from cdn.jsdelivr.net or unpkg.com, 2 MB) and **Patricia 5.1** (built for the browser by `engines/build-patricia-wasm.sh`, 6 MB, from this repository) run in your browser. Both are kept in the browser after the first download.
-* On your turn: two blue boxes and an arrow on the site's board. After you move it waits for the opponent.
-* Window: Engine NORMAL/AGGRESSIVE, Fast Checkmate 100%, Avoid draws, Human-Like (accuracy of the whole game 70-85 %, with the typed elo if there is one), Hide debug, Type your elo, Think time, My piece, Both sides, Auto move, How to use, gear.
+* On your turn: two blue boxes and an arrow on the site's board (the best move). Yellow = a middle move, red = the worst move, each with its win chance and its accuracy. After you move it waits for the opponent.
+* Window: Engine NORMAL/AGGRESSIVE, Fast Checkmate 100%, Avoid draws, Human-Like, Hide debug, Rating (read from the page), Think time (Instant / Fast / Normal / Deep), My piece, Both sides, Auto move, Best / Mid / Worst boxes, Block other squares, Show best line, Traps and gambits (OFF / Traps / Troll Gambit), Predict the opponent, Move icons, Hide the site arrows, Analysis game, How to use, gear. The window scrolls.
 * If the page blocks Web Workers, Patricia runs in the page; if no engine can start, the Lichess cloud eval is asked. Hide debug OFF lists every engine's state and the reason of a failure.
 * Never moves a piece for you.
 
@@ -21,16 +21,40 @@ Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This s
 
 Not tried on the live sites or in a real userscript manager.
 
-## Auto move (new in 2.1)
 
-* The button "Auto move" is OFF at the start. When you tap it, the script asks first; it turns on only after you say yes.
-* It plays the suggested move on the page by itself, **only on your own turn**: it clicks the piece, then the square. If the page ignores clicks it tries dragging the piece, then a touch tap. After each try it looks at the board again and counts the move as played only when the board really changed.
+## What is new in 2.2
+
+All of this is tested on mock pages with the real Stockfish 19 and Patricia 5.1; **none of it is tried on the live sites or in a real userscript manager**.
+
+* **Best / Mid / Worst boxes.** One more search over every legal move: blue = best, yellow = the middle one, red = the worst. Each box has a dark label with the win chance (or `M3` = mate in 3) and `acc N` = the accuracy of that move.
+* **Move icons.** After each move Stockfish rates it (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) and the icon is drawn at the corner of the piece's square. The evaluations come from the searches the helper does anyway, so this costs nothing extra.
+* **Analysis game.** Reviews the whole recorded game with Stockfish 19 (reusing the evaluations it already has): graph, accuracy of White and Black, the number of each kind of move, a game rating estimate, and a board with the better move as a green arrow that you can step through. The numbers are the script's own (Lichess formulas) and can differ from chess.com's.
+* **Predict the opponent.** While the opponent thinks, the engine guesses his move and prepares your answer. If he plays it, the answer is there almost at once (256 ms in the test, against 2.5 s of thinking). The window says "Prediction: the opponent probably plays ...".
+* **Rating is read from the page.** The "Type your elo" box is gone. Human-Like plays like your rating (the Rating button can set 800 ... 2400 by hand). **Clocks** are read too: with little time left the helper thinks faster (2.8 s -> 0.8 s in the test).
+* **Result box.** Checkmate, resignation (also "the opponent gave up"), draw and time-out are read from the page and shown as GAME OVER.
+* **Block other squares** (OFF / Dim / Black). While a move is shown, every square except the two box squares is covered and cannot be touched (clicks, drags and touches); a piece dropped on a covered square goes back. It is free again as soon as the board changes. Four quick taps free it by hand; Alt+H hides the whole helper. When the helper is not sure whose turn it is, it does not block.
+* **Hide the site arrows** hides the green hint arrow of chess.com.
+* **Think time: Instant** (0.2 s) as well as Fast, Normal and Deep.
+* **Human-Like.** OFF = the real engine move, full strength. ON = a Stockfish-guided human of your rating; the whole-game accuracy is aimed at 71-77 % and lands between 70 and 85 % (not "always low": a game that is going well is not thrown away).
+* **Traps and gambits / Troll Gambit.** A book of 701 lines (989 moves, about 2,200 positions, 42 named openings such as Englund, Blackmar-Diemer, Danish, Latvian, Elephant, Fried Liver) generated with Stockfish 19 by `engines/build-gambit-book.js`. *Traps* plays only book moves that cost next to nothing (at most 0.30 pawns); *Troll Gambit* also plays sharper gambit moves (at most 1.10 pawns worse). Every book move is checked by the live engine before it is played: never when you are already winning by 4 pawns or more, never when you are losing, never a move worse than -1.2. **No gambit is unstoppable:** a strong player or engine can refute these lines; the book only picks sound-looking tricky lines to give them chances to go wrong. `engines/verify-gambit-book.js` replays the book with chess.js (all 6,469 moves legal).
+* **Variants.** Crazyhouse, Chess960, King of the Hill, Three-check, Antichess, Atomic, Horde and Racing Kings are recognised (page title, address, game headline, Chess960 and Horde boards); the helper then says that its engines only know normal chess and suggests no move. "It is normal chess: work anyway" overrides it. **Playing variants is not supported** (the ready-made Fairy-Stockfish build needs threads, which a normal page does not allow, and my own one-thread build is unfinished).
+* **Honest engine line.** "Engine: Stockfish 19 · depth 18 · 1.2M nodes · 0.9 s" shows the real search; with "Hide debug" OFF the window shows what the engine calls itself ("id name"). If no engine can start and the answer comes from the Lichess cloud database, the window says so with a warning (that answer is instant because it is not a search).
+* **Auto move** can be turned on in the window: it asks "is your opponent the computer?" inside the window (no browser pop-up), refuses games against people, and works on bot games, puzzles and offline boards.
+
+## Auto move (back in 2.2, with a page check)
+
+* **Only where it is allowed.** Auto move plays only on offline / local boards (`file:` pages, `localhost`), chess.com games against the computer (`/play/computer`), puzzles, lessons, practice and analysis pages, Lichess puzzles and analysis boards, and Lichess games against the computer or a BOT account. On every other page, including every game against a person, it refuses: the button does not turn on, and if the page changes to such a game while it is ON (single-page sites) it turns itself OFF and says why. A page that is not recognised is refused.
+* The button "Auto move" is OFF at the start, and OFF again on every page load (it is never remembered). When you tap it, the script asks first; it turns on only after you say yes.
+* It plays the suggested move by itself, **only on your own turn**: it clicks the piece, then the square. If the page ignores clicks it tries dragging the piece, then a touch tap. After each try it looks at the board again and counts the move as played only when the board really changed (or when the computer has answered already).
+* One move is never sent twice: only one move is played at a time, the same move on the same position is not sent again within 5 seconds, and if the board changes between the two clicks (the opponent or you moved) the second click is not sent.
+* A board that is partly outside the window is scrolled into view first. The helper window must not cover the board squares (drag the window away); the script's own "block" layer is clicked through.
 * With Human-Like ON it waits a random time of 0.7 to 2.2 seconds first. Without it, 0.15 to 0.4 seconds.
-* It makes one try for each position. If the page does not accept the clicks, the window says so and you play the move yourself (the arrow still shows it).
+* Debug log: with "Hide debug" OFF the window shows the page check and the last lines of the Auto move log (the plan, the squares it clicks, which way was tried, what the board did). The same lines go to the browser console as "debug" messages.
 * Promotion: it chooses the piece in the page's promotion box (queen when the engine says queen). If the box cannot be found it says so.
-* It does nothing when it is not sure whose turn it is (set "My piece"), and the helper window must not cover the board squares (drag the window away).
-* Fair play: use Auto move only against the computer, for practice or for analysis. Engine help or auto-play in a game against a person breaks the rules of chess websites and can get the account closed.
-* Not tried on the live sites: sites can check for real touches and refuse clicks made by a script. If that happens the window says "The page did not accept the clicks".
+* It does nothing when it is not sure whose turn it is (set "My piece").
+* **Why clicks failed on Lichess (the exact cause).** The Lichess board (the Chessground library) throws away every mouse or touch event that a script makes: its input code starts with `if (!(s.trustAllEvents || e.isTrusted)) return;` (chessground `drag.ts`), and a script can only make events with `isTrusted = false`. With that check switched off the same clicks play correctly for White and for Black at the bottom, so the coordinates, orientation and timing are right. A userscript cannot create real (trusted) input. On a Lichess game against the computer Auto move therefore first tries the page's own connection (`site.socket` / `lichess.socket`, the "move" message). This path is **not verified on the real Lichess** (it is tested only against a stand-in). On Lichess puzzles and analysis boards the clicks stay ignored: the arrow is shown, you play the move.
+* Chess.com: the clicks are made as a finger would make them; not verified on the live site (it may also refuse them).
+* Fair play: use Auto move only offline, in puzzles and against the computer. Engine help or auto-play in a game against a person breaks the rules of chess websites and can get the account closed.
 
 ## Human-Like with the Aggressive engine (fixed in 2.1)
 

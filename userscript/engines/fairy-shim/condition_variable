@@ -1,0 +1,19 @@
+// Stand-in for <condition_variable>: with one thread nobody else can ever change the condition, so waiting returns at once.
+#pragma once
+#include <chrono>
+#include <mutex>
+namespace std {
+enum class cv_status { no_timeout, timeout };
+class condition_variable {
+   public:
+    void notify_one() noexcept {}
+    void notify_all() noexcept {}
+    void wait(unique_lock<mutex>&) {}
+    template<class P>
+    void wait(unique_lock<mutex>&, P) {}
+    template<class R, class Pe>
+    cv_status wait_for(unique_lock<mutex>&, const chrono::duration<R, Pe>&) { return cv_status::timeout; }
+    template<class R, class Pe, class P>
+    bool wait_for(unique_lock<mutex>&, const chrono::duration<R, Pe>&, P p) { return p(); }
+};
+}  // namespace std

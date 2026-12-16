@@ -90,6 +90,7 @@
         }
 
         _line(l) {
+            if (l.indexOf('id name ') === 0 && !this.idName) this.idName = l.slice(8).trim();        // what the engine calls itself: shown in the debug as proof of what runs
             if (this.cur) this.cur(l);
             for (const w of this.waiters.slice()) {
                 if (w.pred(l)) {
@@ -115,7 +116,7 @@
             const ok = this.waitFor((l) => l === 'uciok', 20000, 'uci');
             this.t.post('uci');
             await ok;
-            await this.setOption('Hash', 32);
+            await this.setOption('Hash', 64);
             const ready = this.waitFor((l) => l === 'readyok', 20000, 'isready');
             this.t.post('isready');
             await ready;
@@ -137,14 +138,23 @@
 
         /** @param req {fen, movetime, multipv, mate} -> {best, lines:[{multipv, cp, mate, pv, depth}], label} */
         analyze(req) {
-            const run = () => this._analyze(req);
+            const run = () => {
+                if (req.cancelled && req.cancelled()) {                       // the position is no longer the one that was asked about: nothing is started
+                    const e = new Error('cancelled');
+                    e.cancelled = true;
+                    return Promise.reject(e);
+                }
+                return this._analyze(req);
+            };
             this.chain = this.chain.then(run, run);
             return this.chain;
         }
 
         async _analyze(req) {
             const lines = new Map();
-            let depthSeen = 0;
+            let depthSeen = 0, nodes = 0, nps = 0;
+            const t0 = Date.now();
+            let lastInfo = 0;
             const done = new Promise((resolve) => {
                 this.cur = (l) => {
                     if (l.indexOf('info ') === 0) {
@@ -158,6 +168,13 @@
                         if (bound && old) return;
                         lines.set(info.multipv, info);
                         depthSeen = Math.max(depthSeen, info.depth);
+                        const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
+                        if (mn && info.multipv === 1) nodes = Number(mn[1]);
+                        if (mp && info.multipv === 1) nps = Number(mp[1]);
+                        if (req.onInfo && info.multipv === 1 && Date.now() - lastInfo > 150) {          // live progress: the best move so far and the depth
+                            lastInfo = Date.now();
+                            try { req.onInfo({depth: info.depth, nodes, nps, ms: Date.now() - t0, move: info.move, cp: info.cp, mate: info.mate}); } catch (e) { /* the progress is optional */ }
+                        }
                     } else if (l.indexOf('bestmove') === 0) {
                         resolve(l.split(/\s+/)[1]);
                     }
@@ -168,8 +185,12 @@
                 this.t.post('position fen ' + req.fen);
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
-                const list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
-                return {best: best && best !== '(none)' ? best : (list[0] ? list[0].move : null), lines: list, label: this.label, depth: depthSeen};
+                let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
+                const ms = Date.now() - t0;
+                if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate
+                if (!list.length) list = [{multipv: 1, cp: null, mate: null, pv: [mv], move: mv, depth: 0}];   // an engine that sent no info line: the move alone
+                return {best: mv, lines: list, label: this.label, depth: depthSeen, nodes, nps: nps || (ms > 0 ? Math.round(nodes * 1000 / ms) : 0), ms};
             } catch (e) {
                 this.t.post('stop');
                 throw e;
@@ -367,7 +388,7 @@
             slot.promise = (kind === 'sf' ? startStockfish(note) : startPatricia(note)).then((eng) => {
                 slot.state = 'ready';
                 slot.engine = eng;
-                slot.note = 'ready (' + eng.mode + ')';
+                slot.note = 'ready (' + eng.mode + ')' + (eng.idName ? ' · the engine says: "' + eng.idName + '"' : '');
                 this.onChange();
                 return eng;
             }, (e) => {
