@@ -276,6 +276,81 @@ function nodeTransport(cmd, args) {
     ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 58, sacrifice: true}) === 'brilliant', 'a sacrifice that keeps the position = brilliant');
     ok(C.classifyMove({winBefore: 50, winAfter: 47, playedIsBest: false}) === 'good' && C.classifyMove({winBefore: 50, winAfter: 41, playedIsBest: false}) === 'inaccuracy', 'good / inaccuracy');
     ok(C.classifyMove({winBefore: 50, winAfter: 35, playedIsBest: false}) === 'mistake' && C.classifyMove({winBefore: 80, winAfter: 65, playedIsBest: false}) === 'miss' && C.classifyMove({winBefore: 50, winAfter: 20, playedIsBest: false}) === 'blunder', 'mistake / miss / blunder');
+    // ---- Tricky: the rule (chess.com: a Good move or an Inaccuracy that puts the opponent in a hard spot; a sacrifice or a threat; not a retreat, not a recapture)
+    {
+        const T = (o) => C.isTricky(Object.assign({cls: 'good', retreat: false, recapture: false, sacrifice: false, threat: 25, hardSpot: 20}, o));
+        ok(T({}) && T({cls: 'inaccuracy'}), 'a good or inaccurate move with a threat and an only reply is Tricky');
+        ok(!T({cls: 'best'}) && !T({cls: 'excellent'}) && !T({cls: 'mistake'}) && !T({cls: 'blunder'}) && !T({cls: 'book'}), 'only a Good move or an Inaccuracy can be Tricky');
+        ok(!T({retreat: true}) && !T({recapture: true}), 'a retreat or a simple recapture is never Tricky');
+        ok(!T({hardSpot: 4}) && !T({hardSpot: null}), 'no hard spot (several good replies) = not Tricky');
+        ok(!T({threat: 3}) && !T({threat: null}), 'no threat and no sacrifice = not Tricky');
+        ok(T({threat: null, sacrifice: true}), 'a sacrifice with an only reply is Tricky');
+        const kn = fromFen('4k3/8/8/8/8/2N5/8/4K3 w - - 0 1');
+        ok(C.isRetreat(kn, 'c3b1', 'w') && !C.isRetreat(kn, 'c3d5', 'w'), 'Nc3-b1 is a retreat, Nc3-d5 is not');
+        ok(!C.isRetreat(fromFen('4k3/8/8/8/8/4P3/8/4K3 w - - 0 1'), 'e3e4', 'w'), 'a pawn move is never a retreat');
+        ok(!C.isRetreat(fromFen('3rk3/8/8/8/8/2N5/8/4K3 w - - 0 1'), 'c3d5', 'w'), 'a forward move is not a retreat');
+        ok(!C.isRetreat(fromFen('8/8/8/3N4/8/8/4k3/K7 w - - 0 1'), 'd5c3', 'w') && C.isRetreat(fromFen('8/8/8/3N4/8/8/7k/K7 w - - 0 1'), 'd5c3', 'w'), 'a retreat that gives a check is not a retreat, one that does not is');
+        ok(C.isRetreat(fromFen('4k3/8/8/8/3n4/8/8/4K3 b - - 0 1'), 'd4b5', 'b') && !C.isRetreat(fromFen('4k3/8/8/8/3n4/8/8/4K3 b - - 0 1'), 'd4b3', 'b'), 'for Black "back" is towards the 8th rank');
+        const pre = fromFen('4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1');
+        ok(C.isRecapture(pre, 'e4d5', fromFen('3k4/8/8/3P4/8/8/8/4K3 b - - 0 1'), 'd8d5') === true, 'taking back on the square of the last capture is a recapture');
+        ok(C.isRecapture(pre, 'e4d5', fromFen('3k4/8/8/3P4/8/8/8/4K3 b - - 0 1'), 'd8e8') === false, 'a move to another square is no recapture');
+        ok(C.isRecapture(pre, 'e4d5', fromFen('8/8/8/8/8/8/8/4K2k b - - 0 1'), 'h1d5') === false, 'the same square without a capture is no recapture');
+        ok(C.isRecapture(fromFen('4k3/8/8/8/4P3/8/8/4K3 w - - 0 1'), 'e4e5', fromFen('3k4/8/8/4P3/8/8/8/4K3 b - - 0 1'), 'd8e8') === false, 'after a quiet move nothing can be recaptured');
+        ok(C.nullThreatFen('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 2', 'w') === 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2', 'the null move FEN gives the move back and clears en passant');
+        ok(C.shortMove(C.START_BOARD, 'e2e4') === 'e4' && C.shortMove(C.START_BOARD, 'g1f3') === 'Nf3', 'short notation: e4, Nf3');
+        ok(C.shortMove(fromFen('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1'), 'e1g1') === 'O-O' && C.shortMove(fromFen('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1'), 'e1c1') === 'O-O-O', 'short notation: castling');
+        ok(C.shortMove(fromFen('4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1'), 'e4d5') === 'exd5', 'short notation: a pawn capture');
+    }
+    // ---- the Analysis game with the real engine: 1.f3 e5 2.g4?? Qh4# (a blunder, then the mate)
+    {
+        const line = ['f2f3', 'e7e5', 'g2g4', 'd8h4'];
+        const tr = new C.PositionTracker();
+        let board = C.START_BOARD.slice(), o = tr.observe(board, [], 'w');
+        const positions = [{fen: o.fen, board: board.slice(), turn: 'w'}];
+        for (const u of line) { board = C.applyUci(board, u); o = tr.observe(board, [], 'w'); positions.push({fen: o.fen, board: board.slice(), turn: o.turn}); }
+        const analyzeFn = async (fen, mpv, ms, pos) => { const r = await sf.analyze({fen, movetime: ms, multipv: mpv}); if (r.none) return {over: C.kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'}; return r; };
+        let prog = 0;
+        const res = await C.reviewGame({positions, moves: line}, analyzeFn, {movetime: 300, nullMs: 300, onProgress: () => { prog++; }});
+        ok(res.plies.length === 4 && prog === 5, 'four moves are rated, five positions are searched (' + prog + ')');
+        ok(res.plies[2].cls === 'blunder' && res.plies[2].loss > 20, '2.g4?? is a Blunder: ' + res.plies[2].cls + ' (' + res.plies[2].loss.toFixed(1) + ' %)');
+        ok(res.plies[3].cls === 'best' || res.plies[3].cls === 'great', '2...Qh4# is the best move: ' + res.plies[3].cls);
+        ok(res.finalOver === 'mate', 'the game ends in a mate');
+        ok(res.counts.w.blunder === 1 && res.counts.b.blunder === 0, 'the table counts: White has 1 Blunder, Black none');
+        ok(res.accuracy.w < res.accuracy.b && res.accuracy.b > 90, 'accuracy: White ' + res.accuracy.w.toFixed(1) + ', Black ' + res.accuracy.b.toFixed(1));
+        const km = C.keyMoments(res);
+        ok(km.length >= 1 && km.some((p) => p.cls === 'blunder'), 'the key moments contain the blunder');
+        ok(res.plies[2].best && res.plies[2].best !== 'g2g4', 'the better move is known: ' + res.plies[2].best);
+        const rep = C.reviewReport(res, '0-1');
+        ok(/Game review/.test(rep) && /Accuracy: White/.test(rep) && /g4\?\?/.test(rep) && /Blunder/.test(rep) && /better: /.test(rep), 'the report: ' + JSON.stringify(rep.split('\n').slice(0, 3)));
+        ok(C.REVIEW_CLASSES.includes('tricky') && C.REVIEW_LABELS.tricky === 'Tricky' && C.REVIEW_MARKS.tricky === '!?', 'Tricky is one of the classes with the sign !?');
+        const cancelled = await C.reviewGame({positions, moves: line}, analyzeFn, {movetime: 100, cancel: () => true}).then(() => 'finished', (e) => e.message);
+        ok(cancelled === 'cancelled', 'a review can be cancelled');
+    }
+    // ---- Tricky on a real trap of the book: the Albin Counter Gambit trap (Nxd4 threatens a lot and leaves Black one reply). The same move as a plain recapture is never Tricky.
+    {
+        const entry = C.GAMBIT_DATA.find((e) => e[1] === 'Albin Counter trap' && / f3d4:/.test(' ' + e[2]));
+        ok(!!entry, 'the Albin Counter trap line is in the book');
+        if (entry) {
+            const line = [];
+            for (const tok of entry[2].split(' ')) { const u = tok.split(':')[0]; line.push(u); if (u === 'f3d4') break; }
+            const tr = new C.PositionTracker();
+            let board = C.START_BOARD.slice(), o = tr.observe(board, [], 'w');
+            const positions = [{fen: o.fen, board: board.slice(), turn: 'w'}];
+            for (const u of line) { board = C.applyUci(board, u); o = tr.observe(board, [], 'w'); positions.push({fen: o.fen, board: board.slice(), turn: o.turn}); }
+            const analyzeFn = async (fen, mpv, ms, pos) => { const r = await sf.analyze({fen, movetime: ms, multipv: mpv}); if (r.none) return {over: C.kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'}; return r; };
+            const n = positions.length;
+            const alone = await C.reviewGame({positions: [positions[n - 2], positions[n - 1]], moves: [line[line.length - 1]]}, analyzeFn, {movetime: 600, nullMs: 600});
+            const a1 = alone.plies[0];
+            console.log('  Albin f3d4 on its own: ' + a1.cls + ', loss ' + a1.loss.toFixed(1) + ' %, threat ' + (a1.threat === null ? '-' : a1.threat.toFixed(0)) + ' %, only-reply gap ' + (a1.hardSpot === null ? '-' : a1.hardSpot.toFixed(0)) + ' %');
+            ok(a1.threat !== null && a1.threat >= 25 && a1.hardSpot !== null && a1.hardSpot >= 8, 'the engine measures a big threat and an only reply');
+            const expect = a1.loss > 2 && a1.loss <= 10 && a1.hardSpot >= 10 && a1.threat >= 10 ? 'tricky' : null;
+            ok(expect === null || a1.cls === expect, 'the class follows the measurements (Tricky when a good/inaccurate move threatens and leaves one reply): ' + a1.cls);
+            const full = await C.reviewGame({positions, moves: line}, analyzeFn, {movetime: 400, nullMs: 400});
+            const prevCap = line.length > 1 && C.isRecapture(positions[n - 3].board, line[line.length - 2], positions[n - 2].board, line[line.length - 1]);
+            const f1 = full.plies[full.plies.length - 1];
+            ok(!prevCap || f1.cls !== 'tricky', 'in the game, where f3d4 takes back on the square of the last capture, it is never Tricky: ' + f1.cls + ' (recapture: ' + prevCap + ')');
+        }
+    }
     sf.terminate();
     console.log('logic tests ' + pass + ' passed ' + fail + ' failed');
     process.exit(fail ? 1 : 0);

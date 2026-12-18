@@ -20,6 +20,7 @@
         switch (cls) {
             case 'brilliant': t('!!', u * 11); break;
             case 'great': t('!', u * 13); break;
+            case 'tricky': t('!?', u * 11); break;
             case 'best': {
                 const pts = [];
                 for (let i = 0; i < 10; i++) {

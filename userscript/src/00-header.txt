@@ -2,7 +2,7 @@
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
 // @version      2.3.0
-// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, analysis settings like chess.com, traps and gambits (Troll Gambit with a move limit), Human-Like (plays below a stronger opponent), opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, Analysis game (review like the app, with Tricky), analysis settings like chess.com, traps and gambits (Troll Gambit with a move limit), Human-Like (plays below a stronger opponent), opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
 // @match        *://*/*

@@ -302,14 +302,14 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             const sel = style === 'chessboardjs' || style === 'bgdivs' || style === 'labels' || style === 'table' ? '#board' : '#stage';
             ov = await overlayInfo(page, sel);
             m = MV.exec(s);
-            ok(m && ov && ov.rects.length === 2 && toSq(ov.rects[0], false) === m[2] && toSq(ov.rects[1], false) === m[3] && ov.aligned, style + ': boxes on the right squares (' + (m && m[2] + '-' + m[3]) + ')');
+            ok(m && ov && ov.rects.length === 2 && toSq(ov.rects[0], false) === m[2] && toSq(ov.rects[1], false) === m[3] && ov.aligned, style + ': boxes on the right squares (' + (m && m[2] + '-' + m[3]) + ')' + (m && ov && ov.rects.length === 2 && toSq(ov.rects[0], false) === m[2] && toSq(ov.rects[1], false) === m[3] && ov.aligned ? '' : ' DIAG ' + JSON.stringify({s: s && s.split('\n').slice(0, 3), ov})));
             // Black at the bottom, mid-game position after 1.d4: it is Black's turn
             await mark(page);
             await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', true, ['d2', 'd4']));
             s = await waitStatus(page, /Move the/, 60000);
             ov = await overlayInfo(page, sel);
             m = MV.exec(s);
-            ok(m && ov && toSq(ov.rects[0], true) === m[2] && 'pnbrqk'.includes(pieceAt('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', m[2])), style + ': board flipped, a Black move: ' + (m && m[2] + '-' + m[3]));
+            ok(m && ov && toSq(ov.rects[0], true) === m[2] && 'pnbrqk'.includes(pieceAt('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', m[2])), style + ': board flipped, a Black move: ' + (m && m[2] + '-' + m[3]) + (m && ov && toSq(ov.rects[0], true) === m[2] && 'pnbrqk'.includes(pieceAt('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', m[2])) ? '' : ' DIAG ' + JSON.stringify({s: s && s.split('\n').slice(0, 3), ov})));
             // I play ...d5, wait for the opponent
             await mark(page);
             await page.evaluate(() => setPos('rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq d6 0 2', true, ['d7', 'd5']));
@@ -650,6 +650,95 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await ctx.close();
         }
 
+        if (want('review')) {
+            console.log('Analysis game: the review card (the layout of the app), key moments with a red and a blue arrow');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {three: false});
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            ok(!(await btnText(page, 'Analysis game')).startsWith('null'), 'there is an Analysis game button');
+            await clickBtn(page, 'Analysis game');
+            s = await waitStatus(page, /Analysis game: play at least two moves first/, 10000);
+            ok(/play at least two moves first/.test(s), 'with no moves played it says so: ' + JSON.stringify(s.split('\n')[0]));
+            const seq = [['rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1', ['62', '63']], ['rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPP1PP/RNBQKBNR w KQkq - 0 2', ['57', '55']],
+                ['rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2', ['72', '74']]];
+            const waitMoves = async (n) => {
+                const t1 = Date.now();
+                while (Date.now() - t1 < 40000) {
+                    const k = await page.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; return st && st.game ? st.game.moves.length : -1; });
+                    if (k >= n) return k;
+                    await page.waitForTimeout(200);
+                }
+                return -1;
+            };
+            for (let q = 0; q < seq.length; q++) {
+                await page.evaluate(([f2, l]) => setPos(f2, l, false), seq[q]);
+                ok((await waitMoves(q + 1)) === q + 1, 'the helper has recorded move ' + (q + 1) + ' of the game');
+            }
+            await waitStatus(page, /Move the|Waiting for the opponent/, 40000);
+            const cardText = () => page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev'); return c ? c.innerText : null; });
+            const cardHas = (sel) => page.evaluate((q) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return r.querySelectorAll(q).length; }, sel);
+            await clickBtn(page, 'Analysis game');
+            let txt = null, t0 = Date.now();
+            do { txt = await cardText(); if (txt && /Players/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
+            ok(txt && /Game review/.test(txt) && /Players/.test(txt) && /Accuracy/.test(txt), 'the summary card is there after ' + (Date.now() - t0) + ' ms: ' + JSON.stringify(txt && txt.replace(/\s+/g, ' ').slice(0, 120)));
+            const shot = async (name) => {
+                if (!process.env.SHOT) return;
+                await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; r.getElementById('body').style.maxHeight = 'none'; });
+                const vp = page.viewportSize();
+                await page.setViewportSize({width: vp.width, height: 2000});
+                await page.waitForTimeout(300);
+                await page.locator('.rev').screenshot({path: process.env.SHOT + '/' + name + '.png'});
+                await page.setViewportSize(vp);
+            };
+            await shot('review-summary');
+            for (const lab of ['Brilliant', 'Great move', 'Tricky', 'Best', 'Excellent', 'Good', 'Book', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder']) ok(txt && txt.indexOf(lab) >= 0, 'the table has the row ' + lab);
+            ok((await cardHas('.rev .tile')) === 2, 'two accuracy tiles (White, Black)');
+            const kingCount = await cardHas('.rev .king');
+            ok(kingCount === 2, 'a king icon for White and one for Black');
+            const blunders = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const lab = [...r.querySelectorAll('.rev .grid .lab')].find((x) => x.textContent === 'Blunder'); const w = lab && lab.nextElementSibling, b = w && w.nextElementSibling; return [w && w.textContent, b && b.textContent]; });
+            const dump = await page.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; return st && st.review ? st.review.plies.map((p) => [p.n, p.move, p.cls, +p.loss.toFixed(1), Math.round(p.winBefore), Math.round(p.winAfter), p.best]) : null; });
+            ok(parseInt(blunders[0], 10) >= 1, '2.g4?? is a Blunder of White (' + JSON.stringify(blunders) + ') ' + JSON.stringify(dump));
+            ok(await cardHas('.rev button') >= 5, 'the buttons Previous, Next, Summary, Copy report and Close review');
+            for (const b of ['Previous', 'Next', 'Summary', 'Copy report', 'Close review']) ok(!!(await btnText(page, b)), 'button ' + b);
+            // Next: the first key moment (the board shows the position BEFORE the move, red = played, blue = better)
+            await clickBtn(page, 'Next');
+            txt = await cardText();
+            ok(/key moment 1 of \d+/.test(txt) && /RED arrow = the move played/.test(txt), 'Next shows key moment 1: ' + JSON.stringify(txt.replace(/\s+/g, ' ').slice(0, 160)));
+            let guard = 0;
+            while (!/Blunder: this move gave away/.test(txt) && guard++ < 6) { await clickBtn(page, 'Next'); txt = await cardText(); }
+            ok(/Blunder: this move gave away \d+ % win chance/.test(txt) && /BLUE arrow = the better move: /.test(txt), 'the blunder step names the loss and the better move: ' + JSON.stringify(txt.replace(/\s+/g, ' ').slice(0, 200)));
+            await shot('review-blunder');
+            const arrows = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return [...r.querySelectorAll('.rev svg [data-arrow]')].map((l) => l.getAttribute('data-arrow')); });
+            ok(arrows.includes('#e0393e') && arrows.includes('#2f6fd0'), 'a red arrow (played) and a blue arrow (better) are on the little board: ' + JSON.stringify(arrows));
+            ok((await cardHas('.rev .tile')) === 0, 'while stepping, the summary table is hidden (like the app)');
+            await clickBtn(page, 'Previous');
+            await clickBtn(page, 'Summary');
+            txt = await cardText();
+            ok(/Players/.test(txt) && /Tap Next to see the \d+ key moment/.test(txt), 'Summary brings the table back');
+            // Copy report (the clipboard may be refused by the browser: the button must still answer)
+            await ctx.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
+            await clickBtn(page, 'Copy report');
+            await page.waitForTimeout(400);
+            const copied = await page.evaluate(() => navigator.clipboard.readText().catch(() => null));
+            ok(copied === null || (/Game review/.test(copied) && /Accuracy: White/.test(copied) && /Key moments:/.test(copied)), 'Copy report puts the report on the clipboard' + (copied === null ? ' (clipboard not readable here)' : ''));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            // Close review, then run it again, then a new game closes it by itself
+            await clickBtn(page, 'Close review');
+            await page.waitForTimeout(300);
+            ok((await cardText()) === null, 'Close review removes the card');
+            await clickBtn(page, 'Analysis game');
+            t0 = Date.now();
+            do { txt = await cardText(); if (txt && /Players/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
+            ok(txt && /Players/.test(txt), 'the review can be run again (the positions that were searched deeply are reused)');
+            await mark(page);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            ok((await cardText()) === null, 'a new game closes the review');
+            await ctx.close();
+        }
         if (want('anoff')) {
             console.log('Analysis engine OFF (stored setting) and the opponent rule');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));

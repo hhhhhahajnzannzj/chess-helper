@@ -2,7 +2,7 @@
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
 // @version      2.3.0
-// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, analysis settings like chess.com, traps and gambits (Troll Gambit with a move limit), Human-Like (plays below a stronger opponent), opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, Analysis game (review like the app, with Tricky), analysis settings like chess.com, traps and gambits (Troll Gambit with a move limit), Human-Like (plays below a stronger opponent), opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
 // @match        *://*/*
@@ -2252,7 +2252,7 @@
         }
 
         async _analyze(req) {
-            const lines = new Map();
+            const lines = new Map(), byMove = new Map();
             let depthSeen = 0, nodes = 0, nps = 0;
             const t0 = Date.now();
             let lastInfo = 0, lastLines = 0;
@@ -2268,6 +2268,8 @@
                         const old = lines.get(info.multipv);
                         if (bound && old) return;
                         lines.set(info.multipv, info);
+                        const om = byMove.get(info.move);
+                        if (!om || info.depth >= om.depth) byMove.set(info.move, info);
                         depthSeen = Math.max(depthSeen, info.depth);
                         const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
                         if (mn && info.multipv === 1) nodes = Number(mn[1]);
@@ -2291,6 +2293,12 @@
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
                 let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                if (list.length > 1 || (req.multipv || 1) > 1) {        // a depth that was not finished leaves older lines under the ranks the new ones took: every move keeps its deepest line (the lines of the deepest depth first, in their rank)
+                    const maxD = Math.max(...list.map((l) => l.depth));
+                    const all = Array.from(byMove.values());
+                    list = all.filter((l) => l.depth === maxD).sort((a, b) => a.multipv - b.multipv).concat(all.filter((l) => l.depth < maxD).sort((a, b) => lineScore(b) - lineScore(a)));
+                    list = list.slice(0, Math.max(1, req.multipv || 1));
+                }
                 const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
                 const ms = Date.now() - t0;
                 if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate
@@ -2736,12 +2744,12 @@
 
 
     // ====================================================================== the rating of one move (the icon next to the piece)
-    const REVIEW_CLASSES = ['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'];
-    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
+    const REVIEW_CLASSES = ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'];
+    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', tricky: 'Tricky', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
     /** The colours of the review icons (the same ones chess.com uses) and of the three move colours on the board. */
-    const REVIEW_COLORS = {brilliant: '#1baca6', great: '#5c8bb0', best: '#81b64c', excellent: '#96bc4b', good: '#96af8b', book: '#a88865', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
+    const REVIEW_COLORS = {brilliant: '#1baca6', great: '#5c8bb0', tricky: '#7b61e8', best: '#81b64c', excellent: '#96bc4b', good: '#96af8b', book: '#a88865', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
     const MOVE_COLORS = {best: '#22a7ff', mid: '#f5c518', worst: '#ff4d5e'};
-    const REVIEW_MARKS = {brilliant: '!!', great: '!', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
+    const REVIEW_MARKS = {brilliant: '!!', great: '!', tricky: '!?', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
      * Rates one move.
@@ -2763,10 +2771,181 @@
         return i.winBefore >= 65 ? 'miss' : 'mistake';
     }
 
+    // ---------------------------------------------------------------------- "Tricky": a good or inaccurate move that puts the opponent in a hard spot
+    /**
+     * chess.com (help page "How are moves classified"): a Tricky move is "a Good move or an Inaccuracy that puts your opponent in a hard spot": a sacrifice or a tactical
+     * threat (a fork, a checkmate threat) that most players would not play, and not a retreat or a simple recapture. chess.com does not publish how it measures this, so the
+     * script uses its own tests, all of them made with the engine:
+     *   - the move is rated Good or Inaccuracy,
+     *   - it is not a quiet retreat and not a simple recapture,
+     *   - it is a sacrifice (it gives away material that is not won back at once) OR a threat (if the opponent passed, the mover would gain at least 10 % win chance: the Mistake limit of chess.com),
+     *   - the opponent is in a hard spot: he has only one reply that keeps the game (the second best reply is at least 10 % worse for him, so it would be a Mistake).
+     * @param i {cls, retreat, recapture, sacrifice (bool), threat (percent points or null), hardSpot (percent points between his best and second best reply, or null)}
+     */
+    function isTricky(i) {
+        if (i.cls !== 'good' && i.cls !== 'inaccuracy') return false;
+        if (i.retreat || i.recapture) return false;
+        const tactic = !!i.sacrifice || (i.threat !== null && i.threat !== undefined && i.threat >= 10);
+        const hard = i.hardSpot !== null && i.hardSpot !== undefined && i.hardSpot >= 10;
+        return tactic && hard;
+    }
+    /** A quiet move of a piece back towards its own side without a capture or a check. */
+    function isRetreat(board, uci, mover) {
+        const mv = parseUci(uci);
+        if (!mv || board[mv.from] === '.' || board[mv.from].toLowerCase() === 'p') return false;
+        if (board[mv.to] !== '.' || givesCheck(board, uci)) return false;
+        return mover === 'w' ? rankOf(mv.to) < rankOf(mv.from) : rankOf(mv.to) > rankOf(mv.from);
+    }
+    /** The move takes back on the square where the opponent has just taken. */
+    function isRecapture(prevBoard, prevUci, board, uci) {
+        const a = prevUci ? parseUci(prevUci) : null, b = parseUci(uci);
+        return !!(a && b && prevBoard[a.to] !== '.' && b.to === a.to && board[b.to] !== '.');
+    }
+    /** The position after the move with the mover to move again (a "null move"): what would he threaten? Not possible when the opponent is in check. */
+    function nullThreatFen(fenAfter, mover) {
+        const f = String(fenAfter).split(' ');
+        if (f.length < 4) return null;
+        f[1] = mover;
+        f[3] = '-';
+        return f.join(' ');
+    }
+    // ====================================================================== Analysis game: every move of the game rated, like the review of chess.com
+    /** A rough "game rating" from the accuracy (only an estimate: the real sites use their own tables). */
+    function ratingFromAccuracy(acc) {
+        const t = [[100, 3000], [95, 2600], [90, 2300], [85, 2000], [80, 1700], [75, 1450], [70, 1200], [60, 800], [50, 500], [0, 100]];
+        for (let i = 1; i < t.length; i++) {
+            if (acc >= t[i][0]) {
+                const f = (acc - t[i][0]) / (t[i - 1][0] - t[i][0]);
+                return Math.round((t[i][1] + f * (t[i - 1][1] - t[i][1])) / 50) * 50;
+            }
+        }
+        return 100;
+    }
+    const REVIEW_BAD = {inaccuracy: 1, mistake: 1, miss: 1, blunder: 1};
+    const REVIEW_KEY = {brilliant: 1, great: 1, tricky: 1, inaccuracy: 1, mistake: 1, miss: 1, blunder: 1};
+
+    /**
+     * Reviews a whole game.
+     * @param game       {positions: [{fen, board, turn}], moves: [uci]} (moves[i] leads from positions[i] to positions[i + 1])
+     * @param analyzeFn  async (fen, multipv, movetime, pos) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
+     * @param opts       {movetime, nullMs, onProgress(done, total), cancel(), cached(pos) -> an earlier evaluation or null, isBook(pos, ply)}
+     */
+    async function reviewGame(game, analyzeFn, opts) {
+        const o = opts || {};
+        const n = game.moves.length;
+        const ev = [];                                                      // evaluation of every position (index 0..n)
+        for (let i = 0; i <= n; i++) {
+            if (o.cancel && o.cancel()) throw new Error('cancelled');
+            const pos = game.positions[i];
+            const hit = o.cached ? o.cached(pos) : null;                     // a position that was searched deeply while playing is not searched again
+            if (hit) {
+                ev.push({over: null, win: hit.win, cp: hit.cp, mate: hit.mate, best: hit.best, second: hit.second === undefined ? null : hit.second, pv: hit.pv || []});
+                if (o.onProgress) o.onProgress(i + 1, n + 1);
+                continue;
+            }
+            const r = await analyzeFn(pos.fen, 2, o.movetime || 300, pos);
+            if (r && r.over) {
+                ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: []});
+            } else {
+                const lines = (r && r.lines) || [];
+                const l0 = lines[0], l1 = lines[1];
+                ev.push({
+                    over: null, win: l0 ? winPct(lineScore(l0)) : 50, cp: l0 ? l0.cp : null, mate: l0 ? l0.mate : null,
+                    best: l0 ? l0.move : null, second: l1 ? winPct(lineScore(l1)) : null, pv: l0 && l0.pv ? l0.pv.slice(0, 6) : []
+                });
+            }
+            if (o.onProgress) o.onProgress(i + 1, n + 1);
+        }
+        const plies = [];
+        const sums = {w: 0, b: 0}, cnt = {w: 0, b: 0};
+        const counts = {w: {}, b: {}};
+        for (const c of REVIEW_CLASSES) counts.w[c] = counts.b[c] = 0;
+        for (let i = 0; i < n; i++) {
+            if (o.cancel && o.cancel()) throw new Error('cancelled');
+            const mover = game.positions[i].turn, opp = other(mover);
+            const before = ev[i], after = ev[i + 1];
+            const winBefore = before.win;
+            const winAfter = after.over === 'mate' ? 100 : (after.over === 'stalemate' ? 50 : 100 - after.win);       // the next position is scored for the other side
+            const played = game.moves[i];
+            const b0 = game.positions[i].board;
+            let sacrifice = false, giveAway = false;
+            if (i + 2 <= n) {                                                // material of the mover compared with the other side, before and after the reply
+                const b2 = game.positions[i + 2].board;
+                const d0 = materialOf(b0, mover) - materialOf(b0, opp), d2 = materialOf(b2, mover) - materialOf(b2, opp);
+                sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
+                giveAway = d0 - d2 >= 2;
+            }
+            const loss = Math.max(0, winBefore - winAfter);
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
+            if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
+            let threat = null, hardSpot = null, tricky = false;
+            if ((cls === 'good' || cls === 'inaccuracy') && !after.over) {
+                const retreat = isRetreat(b0, played, mover);
+                const recapture = i > 0 && isRecapture(game.positions[i - 1].board, game.moves[i - 1], b0, played);
+                hardSpot = after.second !== null && after.second !== undefined ? after.win - after.second : null;
+                if (!retreat && !recapture && hardSpot !== null && hardSpot >= 10) {
+                    if (!giveAway && o.nullMs && !givesCheck(b0, played)) {                  // would the mover threaten something if the opponent passed?
+                        const nf = nullThreatFen(game.positions[i + 1].fen, mover);
+                        if (nf) {
+                            const r = await analyzeFn(nf, 1, o.nullMs, game.positions[i + 1]);
+                            const l0 = r && r.lines && r.lines[0];
+                            if (l0) threat = winPct(lineScore(l0)) - winAfter;
+                        }
+                    }
+                    tricky = isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot});
+                }
+                if (tricky) cls = 'tricky';
+            }
+            const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
+            sums[mover] += acc;
+            cnt[mover]++;
+            counts[mover][cls]++;
+            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: b0, best: before.best, pv: before.pv,
+                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate, threat, hardSpot});
+        }
+        const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
+        const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
+        return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
+    }
+    /** The moves that the review steps through: the bad ones and the special ones (Brilliant, Great, Tricky). */
+    function keyMoments(res) {
+        return res.plies.filter((p) => REVIEW_KEY[p.cls]);
+    }
+    /** The readable report ("Copy report"). */
+    function reviewReport(res, scoreText) {
+        const lines = ['Game review (Stockfish 19, the script\'s own review: chess.com and Lichess may rate a move differently)'];
+        if (scoreText) lines.push('Result: ' + scoreText);
+        const acc = (v) => (v === null ? '-' : v.toFixed(1));
+        lines.push('Accuracy: White ' + acc(res.accuracy.w) + ' · Black ' + acc(res.accuracy.b));
+        lines.push('Game rating (an estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?'));
+        for (const side of ['w', 'b']) lines.push((side === 'w' ? 'White: ' : 'Black: ') + REVIEW_CLASSES.map((c) => REVIEW_LABELS[c] + ' ' + res.counts[side][c]).join(' · '));
+        const km = keyMoments(res);
+        lines.push(km.length ? 'Key moments:' : 'No key moments: every move was close to the best.');
+        for (const p of km) {
+            const mark = REVIEW_MARKS[p.cls];
+            let t = '  ' + Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + shortMove(p.board, p.move) + mark + '  ' + REVIEW_LABELS[p.cls];
+            if (REVIEW_BAD[p.cls]) t += ', gives away ' + p.loss.toFixed(0) + ' % win chance';
+            if (REVIEW_BAD[p.cls] && p.best && p.best !== p.move) t += '; better: ' + shortMove(p.board, p.best);
+            lines.push(t);
+        }
+        return lines.join('\n');
+    }
+    /** A short written form of a move (Nf3, exd5, O-O): without the check signs and without the "which piece" part, enough to read a list. */
+    function shortMove(board, uci) {
+        const mv = parseUci(uci);
+        if (!mv) return uci;
+        const pc = (board[mv.from] || 'p').toLowerCase();
+        if (pc === 'k' && Math.abs(fileOf(mv.to) - fileOf(mv.from)) === 2) return fileOf(mv.to) > fileOf(mv.from) ? 'O-O' : 'O-O-O';
+        const take = board[mv.to] !== '.' || (pc === 'p' && fileOf(mv.from) !== fileOf(mv.to));
+        const target = sqName(mv.to) + (mv.promo ? '=' + mv.promo.toUpperCase() : '');
+        if (pc === 'p') return (take ? sqName(mv.from)[0] + 'x' : '') + target;
+        return pc.toUpperCase() + (take ? 'x' : '') + target;
+    }
+
     const CORE = {START_BOARD, idx, fileOf, rankOf, sqName, sqFromName, colorOf, other, sameBoard, kingAttacked, moverOf, moverFromLast, boardIsSane,
         PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, variantFromText, variantFromBoard, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
         winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
-        autoPolicy, gambits, gambitChoice, GAMBIT_DATA, classifyMove, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
+        autoPolicy, gambits, gambitChoice, GAMBIT_DATA, classifyMove, isTricky, isRetreat, isRecapture, nullThreatFen, reviewGame, ratingFromAccuracy, keyMoments, reviewReport, shortMove, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
     if (typeof module !== 'undefined' && module.exports) {           // Node tests
         module.exports = CORE;
@@ -2796,6 +2975,7 @@
         switch (cls) {
             case 'brilliant': t('!!', u * 11); break;
             case 'great': t('!', u * 13); break;
+            case 'tricky': t('!?', u * 11); break;
             case 'best': {
                 const pts = [];
                 for (let i = 0; i < 10; i++) {
@@ -3465,7 +3645,7 @@
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['rating', 'Rating (read from the page)'], ['think', 'Think time'],
         ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'],
         ['line', 'Show variations (analysis lines)'], ['gambit', 'Traps and gambits'], ['troll', 'Troll Gambit: up to move'], ['predict', 'Predict the opponent'], ['icons', 'Move icons'], ['arrows', 'Hide the site arrows'],
-        ['anengine', 'Analysis engine'], ['antime', 'Analysis max time'], ['anlines', 'Analysis variations'], ['howto', 'How to use']
+        ['anengine', 'Analysis engine'], ['antime', 'Analysis max time'], ['anlines', 'Analysis variations'], ['review', 'Analysis game'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page. Scroll this window if it is long.\n\n' +
         '• It reads the board, whose turn it is, the ratings and the clocks from the page. On YOUR turn the boxes and the arrow show the move; after you play it waits for your opponent.\n' +
@@ -3474,7 +3654,8 @@
         '• Human-Like OFF: the real engine move, full strength. ON: a Stockfish-guided human: it plays like a person of YOUR rating (read from the page, or set it with the Rating button) and keeps the accuracy of the whole game between 70 and 85 %, without throwing the game away. If your opponent is rated higher than you, it plays 50 points below him instead (you 2000, he 2500: it plays like 2450). The line "Rating: ..." shows what it uses.\n' +
         '• Traps and gambits: Traps = sound moves from a book that set traps. Troll Gambit = sharp gambits and trap lines from the book. Type a number in the "troll" box next to Fast Checkmate to use the Troll book only up to that move number (empty or 0 = the whole book). Every book move is checked by the live engine first; no gambit is "unstoppable".\n' +
         '• Predict the opponent: while the opponent thinks, the engine guesses his move and prepares your answer, so it is shown at once when he plays it.\n' +
-        '• Move icons: after every move the icon (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) sits next to the piece. A first, lighter icon appears within about half a second; it is replaced by the final rating when the next search is deep enough. The limits follow the chess.com help page; the exact chess.com formula is not published, so an icon can differ from chess.com sometimes.\n' +
+        '• Analysis game: rates every move of the game with Stockfish 19 (about 1 s per move). The card shows the accuracy of both sides and the number of each kind of move (also the new Tricky = a Good move or an Inaccuracy that puts the opponent in a hard spot). Next / Previous step through the key moments: the small board shows the position before the move, red arrow = the move played, blue arrow = the better move. Summary, Copy report, Close review.\n' +
+        '• Move icons: after every move the icon (Brilliant, Great, Tricky, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) sits next to the piece. A first, lighter icon appears within about half a second; it is replaced by the final rating when the next search is deep enough. The limits follow the chess.com help page; the exact chess.com formula is not published, so an icon can differ from chess.com sometimes.\n' +
         '• Analysis: "Show variations" lists the best lines of the engine. Analysis engine, Max time and Variations work like the settings of the chess.com analysis board (Stockfish 19 Lite or Stockfish 19 95 MB, 3 to 30 s or Unlimited, 1 to 5 lines). The 95 MB engine is downloaded once, after it asks you. Chess.com may use more threads than a userscript can, so its numbers can differ.\n' +
         '• Block other squares (On or Black): while moves are shown, every square except the box squares is covered and cannot be touched, so you cannot misclick. A piece dropped on a covered square goes back to where it came from, and the cover stays however often you try. It is gone only when you play one of the shown moves. Turn the button OFF, or press Alt+H, to free the board. (Lichess ignores moves that a script sends, so there the piece may not go back by itself.)\n' +
         '• Auto move: plays the suggested move on the board by itself. ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on.\n' +
@@ -3502,9 +3683,15 @@
             'button.b,input{all:unset;box-sizing:border-box;background:#323A4D;color:#fff;border-radius:8px;padding:7px 8px;text-align:center;cursor:pointer;min-width:0;font-size:12.5px}' +
             'button.b.on{background:#1B4A24}input{cursor:text;background:#161a24;border:1px solid #3d4660;text-align:left}' +
             '.how{white-space:pre-wrap;font-size:12px;color:#cdd5e6;background:#161a24;border-radius:8px;padding:8px;max-height:260px;overflow-y:auto;overscroll-behavior:contain}.rate{font-size:12px;color:#9fd2ff;background:#161a24;border-radius:8px;padding:6px 8px}' +
+            '.rev{background:#262A36;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:7px}.rev h3{all:unset;display:flex;align-items:center;gap:7px;font-size:14px;font-weight:700;color:#00E000}' +
+            '.rev .grid{display:grid;grid-template-columns:1fr 66px 66px;align-items:center;row-gap:5px;font-size:13px}.rev .grid .h{font-weight:700;text-align:center;color:#fff}.rev .grid .lab{color:#9AA3B5}' +
+            '.rev .grid .c{display:flex;align-items:center;justify-content:center;gap:6px;font-weight:800;font-size:14px}.rev .king{width:34px;height:34px;border-radius:50%;margin:auto;display:flex;align-items:center;justify-content:center;font-size:23px;border:2px solid #555B6B}' +
+            '.rev .tile{background:#3C4150;border-radius:8px;padding:5px 0;text-align:center;font-size:17px;font-weight:800;color:#fff}.rev .rule{grid-column:1/4;height:1px;background:#3C4150;margin:2px 0}' +
+            '.rev .txt{white-space:pre-wrap;font-size:12.5px;background:#2A3042;border-radius:8px;padding:6px}.rev .ctl{display:flex;gap:6px}.rev .ctl>*{flex:1}' +
+            '.pbar{height:8px;border-radius:5px;background:#3C4150;overflow:hidden}.pbar i{display:block;height:100%;background:#00E000}.rev .sm{font-size:11px;color:#9aa4bd}' +
             '.pick{display:flex;flex-direction:column;gap:4px}.ask{background:#3b2f12;border:1px solid #c58b1c;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px}.ask .t{white-space:pre-wrap;font-size:12px;color:#ffe3a3}</style>' +
             '<div class="card"><div class="bar" id="drag"><b id="title">♞  Chess Helper</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
-            '<div class="body" id="body"><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div></div></div>';
+            '<div class="body" id="body"><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div><div id="rev"></div></div></div>';
         const $ = (id) => root.getElementById(id);
         const el = (tag, cls, text) => {
             const e = document.createElement(tag);
@@ -3515,6 +3702,7 @@
         const api = {host, onChange() {}, onClose() {}, debugLines: [], engineInfo: () => ''};
         const shown = (k) => settings.shown[k] !== false;
         let howOpen = false, choosing = false;
+        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', idx: -1, list: []};
         let asking = null;                                  // {text, yesLabel, onYes}: a question shown inside the window (a page dialog may be blocked)
 
         const btn = (label, on, fn) => {
@@ -3645,6 +3833,7 @@
                     shown('anlines') && btn('Variations: ' + settings.anLines, false, () => { save('anLines', settings.anLines % 5 + 1); changed(); }));
                 if (r5) f.appendChild(r5);
             }
+            if (shown('review')) f.appendChild(btn(reviewState.busy ? 'Analysis game: reviewing… ' + reviewState.done + '/' + reviewState.total : 'Analysis game', reviewState.busy, () => { if (!reviewState.busy) api.onReview(); }));
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));
@@ -3666,6 +3855,186 @@
             box.appendChild(d);
             if (settings.collapsed) { save('collapsed', false); api.refresh(); }
         };
+        // ---------------------------------------------------------------- Analysis game: the review card (the same plan as the review of the app)
+        const GLYPH = {k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟'};
+        api.onReview = () => {};
+        api.reviewProgress = (done, total) => {
+            reviewState.busy = true;
+            reviewState.done = done;
+            reviewState.total = total;
+            if (settings.collapsed) save('collapsed', false);
+            api.refresh();
+        };
+        api.hideReview = () => {
+            reviewState.busy = false;
+            reviewState.result = null;
+            reviewState.list = [];
+            reviewState.idx = -1;
+            api.refresh();
+        };
+        api.showReview = (result, mine, scoreText) => {
+            reviewState.busy = false;
+            reviewState.result = result;
+            reviewState.mine = mine;
+            reviewState.score = scoreText || '';
+            reviewState.list = keyMoments(result);
+            reviewState.idx = -1;
+            if (settings.collapsed) save('collapsed', false);
+            api.refresh();
+            try { $('rev').scrollIntoView({block: 'nearest'}); } catch (e) { /* not important */ }
+        };
+        const whiteWin = (res, i) => {
+            const ev = res.evs[i], t = res.positions[i].turn;
+            if (!ev) return 50;
+            if (ev.over) return ev.over === 'mate' ? (t === 'b' ? 100 : 0) : 50;
+            return t === 'w' ? ev.win : 100 - ev.win;
+        };
+        /** The position BEFORE the move (as in the app), the move played in red and, for a bad move, the better move in blue. */
+        function boardSvg(ply, flipped, showBetter) {
+            const svg = svgEl('svg', {viewBox: '0 0 8 8'});
+            svg.style.cssText = 'width:100%;max-width:280px;align-self:center;border-radius:4px;display:block';
+            const cellOf = (i) => [flipped ? 7 - fileOf(i) : fileOf(i), flipped ? rankOf(i) : 7 - rankOf(i)];
+            for (let i = 0; i < 64; i++) {
+                const [x, y] = cellOf(i);
+                svgEl('rect', {x, y, width: 1, height: 1, fill: (fileOf(i) + rankOf(i)) % 2 ? '#eeeed2' : '#769656'}, svg);
+            }
+            for (let i = 0; i < 64; i++) {
+                const pc = ply.board[i];
+                if (pc === '.') continue;
+                const [x, y] = cellOf(i), white = pc === pc.toUpperCase();
+                const t = svgEl('text', {x: x + 0.5, y: y + 0.77, 'text-anchor': 'middle', 'font-size': 0.82, fill: white ? '#fff' : '#1b1b1b', stroke: white ? '#1b1b1b' : '#fff', 'stroke-width': white ? 0.035 : 0.012, 'paint-order': 'stroke', 'font-family': '"Segoe UI Symbol","Noto Sans Symbols 2","DejaVu Sans",sans-serif'}, svg);
+                t.textContent = GLYPH[pc.toLowerCase()];
+            }
+            const arrow = (m, col, w) => {
+                const [fx, fy] = cellOf(m.from), [tx, ty] = cellOf(m.to);
+                const x1 = fx + 0.5, y1 = fy + 0.5, x2 = tx + 0.5, y2 = ty + 0.5, len = Math.hypot(x2 - x1, y2 - y1) || 1, ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+                const ex = x2 - ux * 0.34, ey = y2 - uy * 0.34;
+                svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.88, 'data-arrow': col}, svg);
+                svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.92}, svg);
+            };
+            const mv = parseUci(ply.move), bm = showBetter && ply.best && ply.best !== ply.move ? parseUci(ply.best) : null;
+            if (bm) arrow(bm, '#2f6fd0', 0.13);
+            arrow(mv, '#e0393e', 0.13);
+            const [bx, by] = cellOf(mv.to);
+            drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            return svg;
+        }
+        const momentText = (p) => {
+            const num = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + shortMove(p.board, p.move) + REVIEW_MARKS[p.cls];
+            let t = num + '   (' + (p.mover === 'w' ? 'White' : 'Black') + ')\n';
+            const bad = !!REVIEW_BAD[p.cls];
+            if (bad) {
+                t += REVIEW_LABELS[p.cls] + ': this move gave away ' + p.loss.toFixed(0) + ' % win chance.\nRED arrow = the move played.';
+                if (p.best && p.best !== p.move) t += '\nBLUE arrow = the better move: ' + shortMove(p.board, p.best);
+            } else if (p.cls === 'brilliant') {
+                t += 'Brilliant move! A real sacrifice that the analysis rates as the best or nearly the best move.\nRED arrow = the move played.';
+            } else if (p.cls === 'great') {
+                t += 'Great move: the only move that keeps the position; every other move was clearly worse.\nRED arrow = the move played.';
+            } else {
+                t += 'Tricky move: not the best (it gave away ' + p.loss.toFixed(0) + ' %), but it puts the opponent in a hard spot: a ' + (p.threat !== null && p.threat >= 10 ? 'threat of about ' + p.threat.toFixed(0) + ' % win chance' : 'sacrifice') +
+                    ' and he has only one good reply.\nRED arrow = the move played.';
+            }
+            return t;
+        };
+        api.renderReview = () => {
+            const box = $('rev');
+            box.textContent = '';
+            if (reviewState.busy) {
+                const c = el('div', 'rev');
+                c.appendChild(el('div', '', 'Analysis game: Stockfish 19 is rating every move… ' + reviewState.done + ' / ' + reviewState.total));
+                const bar = el('div', 'pbar'), i = el('i');
+                i.style.width = Math.round(100 * reviewState.done / Math.max(1, reviewState.total)) + '%';
+                bar.appendChild(i);
+                c.appendChild(bar);
+                const stop = btn('Cancel', false, () => api.onReviewCancel());
+                c.appendChild(stop);
+                box.appendChild(c);
+                return;
+            }
+            const res = reviewState.result;
+            if (!res) return;
+            const card = el('div', 'rev');
+            const h = el('h3');
+            const star = svgEl('svg', {viewBox: '0 0 24 24', width: 22, height: 22});
+            drawBadge(star, 'best', 12, 12, 11);
+            h.appendChild(star);
+            h.appendChild(document.createTextNode('Game review'));
+            card.appendChild(h);
+            const list = reviewState.list, idx = reviewState.idx;
+            if (idx < 0) {
+                // ---- the summary: the graph, the players, the accuracy and the grades
+                const n = res.evs.length, W = 300, H = 56;
+                const g = svgEl('svg', {viewBox: '0 0 ' + W + ' ' + H});
+                g.style.cssText = 'width:100%;height:56px;display:block;border-radius:6px;background:#3a3a3a';
+                const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - whiteWin(res, i) / 100 * H;
+                const pts = ['0,' + H];
+                for (let i = 0; i < n; i++) pts.push(X(i).toFixed(1) + ',' + Y(i).toFixed(1));
+                pts.push(W + ',' + H);
+                svgEl('polygon', {points: pts.join(' '), fill: '#f0f0f0'}, g);
+                svgEl('line', {x1: 0, y1: H / 2, x2: W, y2: H / 2, stroke: '#888', 'stroke-width': 0.6}, g);
+                res.plies.forEach((p, i) => { if (REVIEW_KEY[p.cls]) svgEl('circle', {cx: X(i + 1), cy: Y(i + 1), r: 2.6, fill: REVIEW_COLORS[p.cls]}, g); });
+                card.appendChild(g);
+                const grid = el('div', 'grid');
+                grid.appendChild(el('div', 'lab', 'Players'));
+                grid.appendChild(el('div', 'h', 'White'));
+                grid.appendChild(el('div', 'h', 'Black'));
+                grid.appendChild(el('div', 'lab', reviewState.score || ''));
+                for (const sd of ['w', 'b']) {
+                    const k = el('div', 'king', GLYPH.k);
+                    k.style.background = sd === 'w' ? '#F2F2F2' : '#1C1C1C';
+                    k.style.color = sd === 'w' ? '#222' : '#fff';
+                    grid.appendChild(k);
+                }
+                grid.appendChild(el('div', 'lab', 'Accuracy'));
+                for (const sd of ['w', 'b']) grid.appendChild(el('div', 'tile', res.accuracy[sd] === null ? '-' : String(Math.round(res.accuracy[sd]))));
+                grid.appendChild(el('div', 'rule'));
+                for (const cls of REVIEW_CLASSES) {
+                    const col = REVIEW_COLORS[cls];
+                    grid.appendChild(el('div', 'lab', REVIEW_LABELS[cls]));
+                    for (const sd of ['w', 'b']) {
+                        const c = el('div', 'c');
+                        const num = el('span', '', String(res.counts[sd][cls]));
+                        num.style.color = res.counts[sd][cls] ? col : '#e8e8e8';
+                        c.appendChild(num);
+                        const ic = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
+                        drawBadge(ic, cls, 12, 12, 10.5);
+                        c.appendChild(ic);
+                        grid.appendChild(c);
+                    }
+                }
+                card.appendChild(grid);
+                card.appendChild(el('div', 'sm', 'Game rating (an estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?') + '. chess.com and Lichess use their own formulas, so their numbers can differ.'));
+                card.appendChild(el('div', 'txt', list.length ? 'Tap Next to see the ' + list.length + ' key moment' + (list.length === 1 ? '' : 's') + '.' : 'No key moments: every move was close to the best.'));
+            } else {
+                const p = list[idx];
+                card.appendChild(boardSvg(p, reviewState.mine === 'b', !!REVIEW_BAD[p.cls]));
+                const t = el('div', 'txt', momentText(p));
+                t.style.color = REVIEW_COLORS[p.cls];
+                card.appendChild(t);
+                card.appendChild(el('div', 'sm', 'Review: key moment ' + (idx + 1) + ' of ' + list.length + '. The board shows the position BEFORE the move.'));
+            }
+            const go = (d) => { if (list.length) { reviewState.idx = Math.max(-1, Math.min(list.length - 1, reviewState.idx + d)); api.renderReview(); } };
+            const r1 = el('div', 'ctl');
+            r1.appendChild(btn('◀ Previous', false, () => go(-1)));
+            r1.appendChild(btn('Next ▶', false, () => go(1)));
+            card.appendChild(r1);
+            const r2 = el('div', 'ctl');
+            r2.appendChild(btn('Summary', false, () => { reviewState.idx = -1; api.renderReview(); }));
+            const copy = btn('Copy report', false, () => {
+                const text = reviewReport(res, reviewState.score);
+                const done = (ok) => { copy.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { copy.textContent = 'Copy report'; }, 1500); };
+                try { navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); } catch (e) { done(false); }
+            });
+            r2.appendChild(copy);
+            card.appendChild(r2);
+            const r3 = el('div', 'ctl');
+            const closeB = btn('Close review', false, () => api.hideReview());
+            closeB.style.background = '#8A2B2B';
+            r3.appendChild(closeB);
+            card.appendChild(r3);
+            box.appendChild(card);
+        };
+        api.onReviewCancel = () => {};
         api.setRatingLine = (rating, used, mine) => {
             const r = $('rate');
             if (!shown('rating')) { r.style.display = 'none'; return; }
@@ -3686,6 +4055,7 @@
             const d = $('dbg');
             d.style.display = settings.hideDebug ? 'none' : 'block';
             d.textContent = api.debugLines.join('\n');
+            api.renderReview();
         };
         api.setDebug = (lines) => {
             api.debugLines = lines;
@@ -3758,7 +4128,7 @@
         job: 0, stableSig: '', stableCount: 0, actedSig: '', lastPos: '', mounted: false, closed: false, lastRd: null, lostSince: 0,
         everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
         rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
-        game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
+        game: {positions: [], moves: []}, evals: new Map(), plies: [], tricky: new Map(), review: null, reviewBusy: false, reviewCancel: false, pre: null, predLine: '', engineLine: '', hidden: false,
         anJob: 0, an: {key: '', anKey: '', running: false, done: false, job: 0}, view: null, varText: '', live: null, anInfo: null, anNote: '', curKey: '', curBoard: null, curTurn: null, lastWarn: false, three: null
     };
     const sideName = (c) => (c === 'w' ? 'White' : 'Black');
@@ -3957,10 +4327,63 @@
         const loss = Math.max(0, winBefore - winAfter);
         let cls = classifyMove({winBefore, winAfter, playedIsBest: best === played, secondWin: second, sacrifice});
         if (loss <= 8 && gambits.isBook(p1.board, p1.turn) && i < 24) cls = 'book';
+        if (!prov && (cls === 'good' || cls === 'inaccuracy') && e1 && !e1.over) cls = trickyCheck(i, cls, e1, winAfter);
         const accuracy = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
         const old = S.plies[i];
         if (old && !old.prov && prov) return old;                                                       // a final rating is never replaced by a provisional one
         return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate, prov, depth});
+    }
+    /** The win chance gap between the opponent's best and second best reply (percent points), from the quick pass or from a search with two lines. */
+    function replyGap(e) {
+        if (e.moves && e.moves.size > 1) {
+            const w = [...e.moves.values()].map((x) => x.win).sort((a, b) => b - a);
+            return w[0] - w[1];
+        }
+        return e.second !== null && e.second !== undefined ? e.win - e.second : null;
+    }
+    /**
+     * Is this good or inaccurate move Tricky (see isTricky)? The cheap tests are made here at once; the threat test (what would the mover do if the opponent passed?)
+     * needs one short search by the analysis engine, which runs in the background and upgrades the icon when it is done.
+     */
+    function trickyCheck(i, cls, e1, winAfter) {
+        const g = S.game, p0 = g.positions[i], p1 = g.positions[i + 1], p2 = g.positions[i + 2], played = g.moves[i], mover = p0.turn;
+        const retreat = isRetreat(p0.board, played, mover);
+        const recapture = i > 0 && isRecapture(g.positions[i - 1].board, g.moves[i - 1], p0.board, played);
+        const gap = replyGap(e1);
+        if (retreat || recapture || gap === null || gap < 10) return cls;
+        let giveAway = false;
+        if (p2) {
+            const opp = other(mover);
+            giveAway = (materialOf(p0.board, mover) - materialOf(p0.board, opp)) - (materialOf(p2.board, mover) - materialOf(p2.board, opp)) >= 2;
+        }
+        let rec = S.tricky.get(i);
+        if (!rec && !giveAway && !givesCheck(p0.board, played) && settings.icons) {
+            rec = {state: 'pending', threat: null};
+            S.tricky.set(i, rec);
+            trickyThreat(i, rec, g, p1.fen, mover, winAfter);
+        }
+        const threat = rec && rec.state === 'done' ? rec.threat : null;
+        return isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot: gap}) ? 'tricky' : cls;
+    }
+    /** One short search of the position after the move with the mover to move again: how much would he gain if the opponent passed? */
+    async function trickyThreat(i, rec, g, fenAfter, mover, winAfter) {
+        const gone = () => S.game !== g || S.closed;
+        try {
+            const eng = Engines.an.state === 'ready' ? Engines.an.engine : null;
+            const nf = nullThreatFen(fenAfter, mover);
+            if (!eng || !nf) { rec.state = 'failed'; return; }
+            const r = await eng.analyze({fen: nf, movetime: 300, multipv: 1, cancelled: gone});
+            if (gone()) return;
+            const l0 = r && r.lines && r.lines[0];
+            if (!l0 || (r.depth || 0) < 8) { rec.state = 'failed'; return; }          // a search that was stopped early says nothing
+            rec.threat = winPct(lineScore(l0)) - winAfter;
+            rec.state = 'done';
+            classifyPly(i);
+            refreshBadge();
+            updateDebug();
+        } catch (e) {
+            rec.state = 'failed';
+        }
     }
     function classifyLatest() {
         const n = S.game.moves.length;
@@ -3981,7 +4404,9 @@
         if (sameBoard(rd.board, START_BOARD)) {                                  // a new game
             S.game = {positions: [cur], moves: []};
             S.plies = [];
+            S.tricky = new Map();
             S.evals.clear();
+            forgetReview();
             return;
         }
         const last = g.positions[g.positions.length - 1];
@@ -4005,7 +4430,15 @@
         } else {                                                                 // a jump: another game, two moves at once. Start again from here.
             S.game = {positions: [cur], moves: []};
             S.plies = [];
+            S.tricky = new Map();
+            forgetReview();
         }
+    }
+    /** A review belongs to one game: a new game (or a jump to another one) closes it. */
+    function forgetReview() {
+        S.review = null;
+        S.reviewCancel = true;
+        panel.hideReview();
     }
 
     // ---------------------------------------------------------------- the end of the game
@@ -4020,7 +4453,7 @@
         overlay.clear();
         blocker.clear();
         const w = resultWords(r);
-        say('GAME OVER: ' + w.line + '.');
+        say('GAME OVER: ' + w.line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
     }
     function mateResult(turn, kind, rd) {
         const sig = rd ? rd.board.join('') : '';
@@ -4223,9 +4656,10 @@
 
     // ---------------------------------------------------------------- the analysis engine: a quick look at every legal move, then the long analysis of the settings
     const QUICK_MS = 350;
+    const REVIEW_MS = 1000, REVIEW_NULL_MS = 400;                 // the Analysis game: about 1 s per position, 0.4 s for the Tricky check
     const anKeyOf = () => settings.anEngine + ':' + settings.anTime + ':' + settings.anLines;
     const anName = () => (settings.anEngine === 'full' ? 'Stockfish 19 (95 MB)' : 'Stockfish 19 Lite');
-    const wantAnalysis = () => settings.enabled && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
+    const wantAnalysis = () => settings.enabled && !S.reviewBusy && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
     function abortAnalysis() {
         const e = Engines.an.engine;
         if (e && e.abort) e.abort();
@@ -4248,6 +4682,7 @@
     }
     function refreshStatus() {
         if (S.thinking || !S.lastText) return;
+        if (S.lastRd && S.curBoard && S.lastRd.board.join('') !== S.curBoard.join('')) return;     // the page shows another position than the text is about: the old text is not shown again
         panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, S.lastWarn);
     }
     let varTimer = 0;
@@ -4519,7 +4954,7 @@
         refreshBadge();
         if (S.result) {
             blocker.clear();
-            say('GAME OVER: ' + resultWords(S.result).line + '.');
+            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
             return;
         }
         if (!settings.enabled) {
@@ -4621,8 +5056,60 @@
         if (settings.aggressive) Engines.get('pat').catch(() => {});
         updateDebug();
     };
+    // ---------------------------------------------------------------- Analysis game
+    const scoreOfGame = () => (S.result ? resultWords(S.result).line : '');
+    async function startReview() {
+        if (S.reviewBusy) return;
+        const g = S.game;
+        if (g.moves.length < 2) {
+            panel.setStatus('Analysis game: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+            return;
+        }
+        S.reviewBusy = true;
+        S.reviewCancel = false;
+        S.anJob++;                                                  // the live analysis stops: the review needs the analysis engine
+        abortAnalysis();
+        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
+        panel.reviewProgress(0, snapshot.moves.length + 1);
+        try {
+            let eng = null, name = 'Stockfish 19 Lite';
+            if (settings.anEngine !== 'off') {
+                try {
+                    eng = await Engines.analysis(settings.anEngine);
+                    name = anName();
+                } catch (e) { eng = null; }
+            }
+            if (!eng) eng = await Engines.get('sf');
+            const cancel = () => S.reviewCancel || S.closed;
+            const analyzeFn = async (fen, mpv, ms, pos) => {
+                const r = await eng.analyze({fen, movetime: ms, multipv: mpv, cancelled: cancel});
+                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
+                return r;
+            };
+            const result = await reviewGame(snapshot, analyzeFn, {
+                movetime: REVIEW_MS, nullMs: REVIEW_NULL_MS, cancel,
+                cached: (pos) => { const e = S.evals.get(keyOf(pos.board, pos.turn)); return e && !e.over && e.depth >= 12 && e.pv && e.pv.length && e.second !== null && e.second !== undefined ? e : null; },
+                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
+                onProgress: (d, t) => panel.reviewProgress(d, t)
+            });
+            result.engineName = name;
+            S.review = result;
+            panel.showReview(result, S.mine, scoreOfGame());
+        } catch (e) {
+            if (!(e && (e.message === 'cancelled' || e.cancelled))) panel.setStatus('Analysis game failed: ' + errText(e), null, true);
+            panel.hideReview();
+        } finally {
+            S.reviewBusy = false;
+            S.an.key = '';
+            if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
+        }
+    }
+    panel.onReview = startReview;
+    panel.onReviewCancel = () => { S.reviewCancel = true; };
+
     panel.onClose = () => {
         S.closed = true;
+        S.reviewCancel = true;
         S.job++;
         overlay.clear();
         overlay.host.remove();

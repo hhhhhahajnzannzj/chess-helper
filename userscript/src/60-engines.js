@@ -152,7 +152,7 @@
         }
 
         async _analyze(req) {
-            const lines = new Map();
+            const lines = new Map(), byMove = new Map();
             let depthSeen = 0, nodes = 0, nps = 0;
             const t0 = Date.now();
             let lastInfo = 0, lastLines = 0;
@@ -168,6 +168,8 @@
                         const old = lines.get(info.multipv);
                         if (bound && old) return;
                         lines.set(info.multipv, info);
+                        const om = byMove.get(info.move);
+                        if (!om || info.depth >= om.depth) byMove.set(info.move, info);
                         depthSeen = Math.max(depthSeen, info.depth);
                         const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
                         if (mn && info.multipv === 1) nodes = Number(mn[1]);
@@ -191,6 +193,12 @@
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
                 let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                if (list.length > 1 || (req.multipv || 1) > 1) {        // a depth that was not finished leaves older lines under the ranks the new ones took: every move keeps its deepest line (the lines of the deepest depth first, in their rank)
+                    const maxD = Math.max(...list.map((l) => l.depth));
+                    const all = Array.from(byMove.values());
+                    list = all.filter((l) => l.depth === maxD).sort((a, b) => a.multipv - b.multipv).concat(all.filter((l) => l.depth < maxD).sort((a, b) => lineScore(b) - lineScore(a)));
+                    list = list.slice(0, Math.max(1, req.multipv || 1));
+                }
                 const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
                 const ms = Date.now() - t0;
                 if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate

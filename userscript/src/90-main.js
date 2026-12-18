@@ -6,7 +6,7 @@
         job: 0, stableSig: '', stableCount: 0, actedSig: '', lastPos: '', mounted: false, closed: false, lastRd: null, lostSince: 0,
         everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
         rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
-        game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
+        game: {positions: [], moves: []}, evals: new Map(), plies: [], tricky: new Map(), review: null, reviewBusy: false, reviewCancel: false, pre: null, predLine: '', engineLine: '', hidden: false,
         anJob: 0, an: {key: '', anKey: '', running: false, done: false, job: 0}, view: null, varText: '', live: null, anInfo: null, anNote: '', curKey: '', curBoard: null, curTurn: null, lastWarn: false, three: null
     };
     const sideName = (c) => (c === 'w' ? 'White' : 'Black');
@@ -205,10 +205,63 @@
         const loss = Math.max(0, winBefore - winAfter);
         let cls = classifyMove({winBefore, winAfter, playedIsBest: best === played, secondWin: second, sacrifice});
         if (loss <= 8 && gambits.isBook(p1.board, p1.turn) && i < 24) cls = 'book';
+        if (!prov && (cls === 'good' || cls === 'inaccuracy') && e1 && !e1.over) cls = trickyCheck(i, cls, e1, winAfter);
         const accuracy = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
         const old = S.plies[i];
         if (old && !old.prov && prov) return old;                                                       // a final rating is never replaced by a provisional one
         return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate, prov, depth});
+    }
+    /** The win chance gap between the opponent's best and second best reply (percent points), from the quick pass or from a search with two lines. */
+    function replyGap(e) {
+        if (e.moves && e.moves.size > 1) {
+            const w = [...e.moves.values()].map((x) => x.win).sort((a, b) => b - a);
+            return w[0] - w[1];
+        }
+        return e.second !== null && e.second !== undefined ? e.win - e.second : null;
+    }
+    /**
+     * Is this good or inaccurate move Tricky (see isTricky)? The cheap tests are made here at once; the threat test (what would the mover do if the opponent passed?)
+     * needs one short search by the analysis engine, which runs in the background and upgrades the icon when it is done.
+     */
+    function trickyCheck(i, cls, e1, winAfter) {
+        const g = S.game, p0 = g.positions[i], p1 = g.positions[i + 1], p2 = g.positions[i + 2], played = g.moves[i], mover = p0.turn;
+        const retreat = isRetreat(p0.board, played, mover);
+        const recapture = i > 0 && isRecapture(g.positions[i - 1].board, g.moves[i - 1], p0.board, played);
+        const gap = replyGap(e1);
+        if (retreat || recapture || gap === null || gap < 10) return cls;
+        let giveAway = false;
+        if (p2) {
+            const opp = other(mover);
+            giveAway = (materialOf(p0.board, mover) - materialOf(p0.board, opp)) - (materialOf(p2.board, mover) - materialOf(p2.board, opp)) >= 2;
+        }
+        let rec = S.tricky.get(i);
+        if (!rec && !giveAway && !givesCheck(p0.board, played) && settings.icons) {
+            rec = {state: 'pending', threat: null};
+            S.tricky.set(i, rec);
+            trickyThreat(i, rec, g, p1.fen, mover, winAfter);
+        }
+        const threat = rec && rec.state === 'done' ? rec.threat : null;
+        return isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot: gap}) ? 'tricky' : cls;
+    }
+    /** One short search of the position after the move with the mover to move again: how much would he gain if the opponent passed? */
+    async function trickyThreat(i, rec, g, fenAfter, mover, winAfter) {
+        const gone = () => S.game !== g || S.closed;
+        try {
+            const eng = Engines.an.state === 'ready' ? Engines.an.engine : null;
+            const nf = nullThreatFen(fenAfter, mover);
+            if (!eng || !nf) { rec.state = 'failed'; return; }
+            const r = await eng.analyze({fen: nf, movetime: 300, multipv: 1, cancelled: gone});
+            if (gone()) return;
+            const l0 = r && r.lines && r.lines[0];
+            if (!l0 || (r.depth || 0) < 8) { rec.state = 'failed'; return; }          // a search that was stopped early says nothing
+            rec.threat = winPct(lineScore(l0)) - winAfter;
+            rec.state = 'done';
+            classifyPly(i);
+            refreshBadge();
+            updateDebug();
+        } catch (e) {
+            rec.state = 'failed';
+        }
     }
     function classifyLatest() {
         const n = S.game.moves.length;
@@ -229,7 +282,9 @@
         if (sameBoard(rd.board, START_BOARD)) {                                  // a new game
             S.game = {positions: [cur], moves: []};
             S.plies = [];
+            S.tricky = new Map();
             S.evals.clear();
+            forgetReview();
             return;
         }
         const last = g.positions[g.positions.length - 1];
@@ -253,7 +308,15 @@
         } else {                                                                 // a jump: another game, two moves at once. Start again from here.
             S.game = {positions: [cur], moves: []};
             S.plies = [];
+            S.tricky = new Map();
+            forgetReview();
         }
+    }
+    /** A review belongs to one game: a new game (or a jump to another one) closes it. */
+    function forgetReview() {
+        S.review = null;
+        S.reviewCancel = true;
+        panel.hideReview();
     }
 
     // ---------------------------------------------------------------- the end of the game
@@ -268,7 +331,7 @@
         overlay.clear();
         blocker.clear();
         const w = resultWords(r);
-        say('GAME OVER: ' + w.line + '.');
+        say('GAME OVER: ' + w.line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
     }
     function mateResult(turn, kind, rd) {
         const sig = rd ? rd.board.join('') : '';
@@ -471,9 +534,10 @@
 
     // ---------------------------------------------------------------- the analysis engine: a quick look at every legal move, then the long analysis of the settings
     const QUICK_MS = 350;
+    const REVIEW_MS = 1000, REVIEW_NULL_MS = 400;                 // the Analysis game: about 1 s per position, 0.4 s for the Tricky check
     const anKeyOf = () => settings.anEngine + ':' + settings.anTime + ':' + settings.anLines;
     const anName = () => (settings.anEngine === 'full' ? 'Stockfish 19 (95 MB)' : 'Stockfish 19 Lite');
-    const wantAnalysis = () => settings.enabled && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
+    const wantAnalysis = () => settings.enabled && !S.reviewBusy && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
     function abortAnalysis() {
         const e = Engines.an.engine;
         if (e && e.abort) e.abort();
@@ -496,6 +560,7 @@
     }
     function refreshStatus() {
         if (S.thinking || !S.lastText) return;
+        if (S.lastRd && S.curBoard && S.lastRd.board.join('') !== S.curBoard.join('')) return;     // the page shows another position than the text is about: the old text is not shown again
         panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, S.lastWarn);
     }
     let varTimer = 0;
@@ -767,7 +832,7 @@
         refreshBadge();
         if (S.result) {
             blocker.clear();
-            say('GAME OVER: ' + resultWords(S.result).line + '.');
+            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
             return;
         }
         if (!settings.enabled) {
@@ -869,8 +934,60 @@
         if (settings.aggressive) Engines.get('pat').catch(() => {});
         updateDebug();
     };
+    // ---------------------------------------------------------------- Analysis game
+    const scoreOfGame = () => (S.result ? resultWords(S.result).line : '');
+    async function startReview() {
+        if (S.reviewBusy) return;
+        const g = S.game;
+        if (g.moves.length < 2) {
+            panel.setStatus('Analysis game: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+            return;
+        }
+        S.reviewBusy = true;
+        S.reviewCancel = false;
+        S.anJob++;                                                  // the live analysis stops: the review needs the analysis engine
+        abortAnalysis();
+        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
+        panel.reviewProgress(0, snapshot.moves.length + 1);
+        try {
+            let eng = null, name = 'Stockfish 19 Lite';
+            if (settings.anEngine !== 'off') {
+                try {
+                    eng = await Engines.analysis(settings.anEngine);
+                    name = anName();
+                } catch (e) { eng = null; }
+            }
+            if (!eng) eng = await Engines.get('sf');
+            const cancel = () => S.reviewCancel || S.closed;
+            const analyzeFn = async (fen, mpv, ms, pos) => {
+                const r = await eng.analyze({fen, movetime: ms, multipv: mpv, cancelled: cancel});
+                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
+                return r;
+            };
+            const result = await reviewGame(snapshot, analyzeFn, {
+                movetime: REVIEW_MS, nullMs: REVIEW_NULL_MS, cancel,
+                cached: (pos) => { const e = S.evals.get(keyOf(pos.board, pos.turn)); return e && !e.over && e.depth >= 12 && e.pv && e.pv.length && e.second !== null && e.second !== undefined ? e : null; },
+                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
+                onProgress: (d, t) => panel.reviewProgress(d, t)
+            });
+            result.engineName = name;
+            S.review = result;
+            panel.showReview(result, S.mine, scoreOfGame());
+        } catch (e) {
+            if (!(e && (e.message === 'cancelled' || e.cancelled))) panel.setStatus('Analysis game failed: ' + errText(e), null, true);
+            panel.hideReview();
+        } finally {
+            S.reviewBusy = false;
+            S.an.key = '';
+            if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
+        }
+    }
+    panel.onReview = startReview;
+    panel.onReviewCancel = () => { S.reviewCancel = true; };
+
     panel.onClose = () => {
         S.closed = true;
+        S.reviewCancel = true;
         S.job++;
         overlay.clear();
         overlay.host.remove();
