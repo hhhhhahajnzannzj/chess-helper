@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.3.0
-// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Best / mid / worst boxes, move icons, Analysis game (review like the app, with Tricky), analysis settings like chess.com, traps and gambits (Troll Gambit with a move limit), Human-Like (plays below a stronger opponent), opponent prediction, block other squares, optional Auto move. The helper window opens by itself.
+// @version      2.6.0
+// @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Fast move icons (11 classes incl. Tricky), chess.com-style Game Review that restarts when the engine changes (Stockfish 19 Lite/full, total max time or Unlimited deep analysis, variations), Troll Gambit toggle with a live T:N box and 10,000 custom numbered Troll moves (T:1–T:10000), Traps and gambits, Human-Like (elo adapts to a higher-rated opponent), opponent prediction, block other squares, Auto move with site detection (chess.com / lichess.org / other) and an exact delay on any page, Turn sound, Copy FEN, Copy PGN, opening name, PC / Mobile layout. The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
 // @match        *://*/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -27,11 +27,12 @@
  *    on chess.com and lichess.org and on other chess websites whose board is made of HTML/SVG pieces (not a canvas picture).
  *  - Stockfish 19 (lite, WebAssembly, one thread, the build Chess.com sponsors) and Patricia 5.1 (built for the browser from
  *    this project's repository) run IN YOUR BROWSER. They are downloaded once and kept in the browser.
- *  - On YOUR turn the blue boxes and the arrow show the move. After you play it, the helper waits for your opponent.
- *  - It never moves a piece for you and sends nothing about you anywhere. On a page without a chess board it does nothing.
+ *  - On YOUR turn the blue boxes and the arrow show the move. With Auto move ON the helper also plays the suggested move on the
+ *    board by itself, on any page that has a board (the switch is remembered on this browser). After your move it waits for your opponent.
+ *  - It sends nothing about you anywhere. On a page without a chess board it does nothing.
  *
- * Fair play: use it for analysis, puzzles, practice and games against the computer. The big chess sites forbid engine help in
- * games against other people.  Stockfish.js is GPL-3.0 (c) the Stockfish developers and Chess.com, LLC; Patricia is MIT (c) Adam Kulju.
+ * Use it at your own risk: the big chess sites forbid engine help and auto-play in games against other people, and can close the account.
+ * Stockfish.js is GPL-3.0 (c) the Stockfish developers and Chess.com, LLC; Patricia is MIT (c) Adam Kulju.
  */
 (function () {
     'use strict';
@@ -407,6 +408,26 @@
 
     function clampElo(e) {
         return Math.max(ACC.ELO_MIN, Math.min(ACC.ELO_MAX, e));
+    }
+
+    /**
+     * The rating Human-Like plays like. When the opponent's rating (read from the page) is higher than mine, it plays just below
+     * the opponent's (enemy 2500, me 2000 -> 2450); otherwise like my own rating. 0 = not known.
+     */
+    function humanEloFor(me, opp) {
+        const m = Number(me) >= ACC.ELO_MIN ? clampElo(Number(me)) : 0;
+        const o = Number(opp) >= ACC.ELO_MIN ? clampElo(Number(opp)) : 0;
+        if (o > 0 && (m === 0 || o > m)) return clampElo(Math.max(m, o - 50));
+        return m;
+    }
+
+    /** The rating the helper plays like: a rating picked by hand wins; otherwise (auto) the page's ratings, adapted to the opponent. */
+    function effectiveElo(me, opp, ratingSetting) {
+        if (ratingSetting && ratingSetting !== 'auto') {
+            const n = parseInt(ratingSetting, 10);
+            return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
+        }
+        return humanEloFor(me, opp);
     }
 
     /** The noise (centipawns) the typed elo adds to every move's score. */
@@ -1103,53 +1124,6 @@
         }
         return null;
     }
-    // ====================================================================== where Auto move is allowed
-    /**
-     * Auto move may only play on offline / local boards, against the computer (bots), in puzzles and on analysis boards. Never in a game
-     * against a person: engine help or auto-play there breaks the rules of chess sites.
-     *
-     *  - known game-against-a-person pages (chess.com live / daily games, Lichess games against a person): refused, nothing can change that
-     *  - known computer / puzzle / analysis / offline pages: allowed at once
-     *  - a page that is not recognised (another URL of a bot game, another website, an unreadable opponent): `ask` is set, so the window asks the
-     *    person "is your opponent the computer?" once; with a yes (`attested`) it is allowed for that page only
-     * @param f {protocol, hostname, pathname, attested, opponent: {name, profileLink, botTitle, botWord} | null}
-     * @returns {ok, kind: 'offline'|'bot'|'puzzle'|'analysis'|null, why, ask}
-     */
-    function autoPolicy(f) {
-        const host = String((f && f.hostname) || '').toLowerCase().replace(/^\[|\]$/g, '');
-        const path = String((f && f.pathname) || '/');
-        const attested = !!(f && f.attested);
-        const o = (f && f.opponent) || null;
-        const yes = (kind, why) => ({ok: true, kind, why});
-        const no = (why) => ({ok: false, kind: null, why});
-        const maybe = (why) => (attested ? yes('bot', 'you said the opponent on this page is the computer') : {ok: false, kind: null, ask: true, why});
-        if (f && f.protocol === 'file:') return yes('offline', 'a file on this computer');
-        if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost')) return yes('offline', 'a local page');
-        const on = (d) => host === d || host.endsWith('.' + d);
-        const botByName = !!(o && o.botWord && !o.profileLink);                 // the opponent's name area says bot / engine / computer and is not a profile link
-        if (on('chess.com')) {
-            if (/^\/(game\/(live|daily|archive)|live|daily|play\/online|events|arena|tournament|club\/match)(\/|$)/i.test(path)) return no('This chess.com page is a game against a person (live or daily), a tournament or a match.');
-            if (/^\/(play\/computer|game\/computer|computer|play\/bots?|bots?)(\/|$)/i.test(path)) return yes('bot', 'a game against the computer');
-            if (/^\/(puzzles?|lessons?|drills?)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle or lesson page');
-            if (/^\/(practice|analysis|explorer|library|learn)(\/|$)/i.test(path)) return yes('analysis', 'a practice or analysis page');
-            if (botByName) return yes('bot', 'the opponent is a bot or engine (' + (o.name || '').slice(0, 40) + ')');
-            return maybe('This chess.com page is not one that is known to be a game against the computer.');
-        }
-        if (on('lichess.org')) {
-            if (/^\/(training|streak|storm|racer)(\/|$)/i.test(path)) return yes('puzzle', 'a puzzle page');
-            if (/^\/(analysis|editor|practice|study|learn)(\/|$)/i.test(path)) return yes('analysis', 'an analysis, practice or study board');
-            if (/^\/[A-Za-z0-9]{8}([A-Za-z0-9]{4})?(\/(white|black))?\/?$/.test(path)) {            // a game: only when the opponent is the computer or a BOT account
-                if (!o) return maybe('Lichess game: the opponent could not be read.');
-                if (o.botTitle) return yes('bot', 'a game against a BOT account');
-                if (!o.profileLink && /stockfish|fairy|level\s*\d|\bai\b|computer/i.test(o.name || '')) return yes('bot', 'a game against the computer');
-                return no('The opponent on this Lichess game looks like a person.');
-            }
-            return maybe('This Lichess page is not a game against the computer, a puzzle or an analysis board.');
-        }
-        if (botByName) return yes('bot', 'the opponent is a bot or engine (' + (o.name || '').slice(0, 40) + ')');
-        return maybe('This website is not recognised as an offline board, a puzzle, an analysis board or a game against the computer.');
-    }
-
     // ====================================================================== traps and gambits (the "Troll Gambit" book)
     /**
      * Every line: [side that plays the gambit, name, moves]. Our moves carry a letter: t = at most 0.30 pawns worse than the engine's best
@@ -1862,54 +1836,10185 @@
     ];
     // </book>
 
+    // <custom-troll> 10,000 custom Troll Gambit moves (T:1..T:10000), generated from the gambit book plus legal continuations.
+    // Every line: "w e2e4:g c7c5 ..." = the side the gambit is played for, then UCI moves (:g marks a Troll Gambit move).
+    const CUSTOM_TROLL_RAW = `
+b e2e4 e7e5:t g1f3 g8f6:t h2h4 f8e7:g e1e2 f6e4:g e2e1 d7d5:g f1c4 e7f8:g f3g1 c8g4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1f4 f7f6:g f1d3 c3b2:g
+b e2e4 e7e5:t h2h4 f7f5:g f1a6 f5e4:g a2a3 d8g5:g c2c3 g5g2:g a3a4 g2h3:g d1f3
+b d2d4 f7f5:g e2e4 f5e4:t f1d3 d7d5:g d3a6 g7g5:g d1e2 f8h6:g g1h3 h6f8:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 g8f6:g d2d3 a7a5:g d1e2 c6e7:g g2g4 f6e4:g f1g2 d7d5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1b5 d8d7:g b5c6 b7c6:g b1a3 g8f6:g d5c6 b8c6:g e1f1 h7h5:g
+w d2d4:t a7a5 b1a3:g h7h5 b2b4:g g8f6 b4a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 d1e2:g f5e4 a2a3:g e7e6 e2f3:g e4e3 b2b4:g e3e2 g2g3:g e2f1q
+w e2e4:t e7e5 g1f3:t f8a3 f1a6:g d8f6 f3e5:g f6f2 e1f2:g
+w e2e4:t a7a5 d2d3:g b7b5 g1h3:g g8f6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8f5 f1e2:g e7e5 d1a4:g d8d7 b2b4:g f5h3 a4d7:g b8d7 g1h3:g
+b e2e4 c7c5:t h2h4 c5c4:g b1a3 b8a6:g g1h3 h7h6:g h3f4 f7f5:g f4d3 c4d3:g c2c4
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 c7c6:g c1f4 f7f5:g c3d5 c8d7:g d5e7 e5d4:g e7c6 a7a5:g
+b d2d4 g8f6:t c1f4 f6g8:g e1d2 h7h6:g f4d6 c7d6:g f2f3 g7g5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h6 d2d4:g e7e5 d4e5:g g7g5 d1d7:g c8d7 c1e3:g g5g4
+w e2e4:t e7e6 g1h3:g a7a5 b1a3:g h7h5 f1b5:g
+w e2e4:t e7e5 f2f4:x f7f5 h2h3:g e8f7 g1f3:g d8h4 e1e2:g f5e4 f4f5:g f8d6 f5f6:g f7g6
+w e2e4:t b8c6 h2h4:g d7d6 g1f3:g c8g4
+b d2d4 g8f6:t c1h6 g7h6:g c2c4 d7d5:g b1a3
+b e2e4 c7c5:t d2d4 c5d4:t h2h4 h7h5:g f1d3 b8a6:g d1f3 h8h7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1h3 f8d6:g h3f4 f6g4:g h1g1 d6f4:g c4d5 f4d2:g e1d2
+b d2d4 d7d5:t c2c4 e7e6:t c1e3 g7g5:g e3f4 b8a6:g c4d5 a6b8:g f4d6 d8d7:g
+b d2d4 d7d5:t c2c4 e7e6:g d1b3 f8b4:g b3b4 a7a5:g c4c5
+b e2e4 c7c5:t g1f3 d7d6:t a2a3 c8d7:g c2c3 g7g5:g f3g5 b8c6:g f2f4 g8f6:g
+w e2e4:t d7d5 f2f4:g c8d7 e4d5:g a7a5 e1f2:g g7g5 b2b3:g d7a4
+b e2e4 e7e5:t c2c4 g7g5:g f2f3 h7h6:g
+w e2e4:t c7c5 h2h3:g c5c4 f1c4:g b8c6 f2f4:g d7d6
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 b7b5:g b1a3 b5c4:g h6c1 f6g4:g f2f4 e5f4:g d1d3
+w e2e4:t d7d6 d2d4:g e7e5 e1e2:g g7g5 e2f3:g g8f6
+b e2e4 c7c5:t e1e2 d7d5:g g2g3 g7g6:g f1g2 f7f6:g
+w e2e4:t e7e5 f2f4:x g8h6 d1h5:g b7b5 h5h3:g h6g8 h3h7:g d7d5 c2c4:g f8d6 h2h4:g
+b d2d4 f7f5:g e2e4 f5e4:t d1f3 e4e3:g f3e2 c7c6:g e2h5 g7g6:g f1e2 g8f6:g e2d3 d8b6:g
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 f6d7:g d2d3 g7g6:g c1d2 a7a5:g e2g4 e7e6:g
+b e2e4 c7c5:t b1c3 f7f5:g f2f4 a7a6:g c3d5 a6a5:g g2g4 b7b6:g d5f6
+b e2e4 d7d5:g b1c3 c7c5:g d2d3 e8d7:g g2g3 d8a5:g
+w e2e4:t e7e5 g1f3:t b7b6 f3g1:g f8a3 b2a3:g c7c6
+w e2e4:t e7e5 g1f3:t e8e7 f3d4:g a7a6 f1e2:g e7f6
+w e2e4:t e7e6 g2g4:g f8d6 c2c3:g d6f4
+b d2d4 d7d5:t f2f4 g7g6:g e2e3 d8d6:g d1d2 d6c5:g g1h3
+w e2e4:t e7e5 g1f3:t d8e7 c2c4:g f7f6 d1a4:g h7h6 f3d4:g
+w e2e4:t d7d5 f1b5:g b8c6 d1f3:g c8f5 b5d3:g d8c8
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f7f5 d1d4:g a7a5 f3g1:g d8f6
+w e2e4:t e7e6 g1f3:g a7a5 b2b4:g b7b5 c1a3:g f8b4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8d7 b2b4:g g8e7 c1b2:g e8d8 c4f7:g b8a6
+b e2e4 e7e5:t g1f3 d7d5:g d2d3 g8f6:g b1a3 c8e6:g f3d4 d8c8:g g2g3 e5d4:g c1e3 g7g5:g
+w e2e4:t e7e5 g1f3:t b8a6 f1e2:g g8h6 g2g4:g f8c5 e1f1:g d8e7 f3e5:g
+b e2e4 e7e5:t g1f3 c7c6:g f3g5 f8c5:g f1c4 c5f2:g
+w d2d4:t e7e6 h2h4:g g8h6 d1d3:g h6f5 b2b4:g b7b6 b1c3:g
+w d2d4:t b8c6 f2f3:g g8h6 b1a3:g c6e5 c2c4:g e5g6 g1h3:g d7d6 f3f4:g a8b8
+w e2e4:t a7a6 g2g4:g g8f6 b2b4:g b7b6 a2a4:g b6b5 d1e2:g c7c5 b1c3:g d7d5
+b e2e4 d7d5:g e4d5 g8f6:t d1h5 g7g5:g h5g5 c7c5:g d2d4 a7a5:g f1d3 c5d4:g g5f6 b7b6:g f6d6
+w e2e4:t b8c6 a2a3:g g8f6 g1e2:g f6e4
+b e2e4 c7c5:t f1b5 b7b6:g d2d4 c5d4:g b2b3 g7g5:g h2h4 e7e5:g c1e3
+b e2e4 e7e5:t d1g4 c7c6:g g4d7 e8d7:g f1a6
+w e2e4:t e7e5 g1f3:t f8c5 a2a4:g b7b6 f1d3:g c5f2 e1f1:g f2d4
+w e2e4:t f7f6 f1c4:g c7c5 g1h3:g a7a6 c4f1:g a6a5 d2d3:g b8c6 d1h5:g g7g6
+b e2e4 c7c5:t d1g4 e7e5:g g4e6 d7e6:g a2a3 b7b5:g f2f4 d8d2:g e1d2 e8d8:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 a7a5:g b1c3 f7f5:g d3f1 f5f4:g c3b1 d8b6:g f1e2 a5a4:g
+b e2e4 e7e5:t g1f3 f7f5:g c2c3 e8e7:g d2d3 a7a5:g f3d4 f5e4:g
+w e2e4:t c7c6 c2c3:g g8h6 d2d3:g d7d5 c1h6:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t e2e3 d8a5:g c1d2 c8b7:g d2a5 b5b4:g
+w d2d4:t f7f5 g2g4:g g7g5 a2a4:g h7h5 g4f5:g e7e6 f5f6:g
+b e2e4 e7e5:t f2f4 d7d5:g b2b3 c7c5:g c1a3 d8b6:g a3b2 b6d6:g f4e5 d6e5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6h5 c4d3:g h5f4 c3d5:g f8c5 d5f6:g g7f6 d1h5:g f4h5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 b1c3:g d8b6 e4d5:g b6f6 f1a6:g
+b e2e4 e7e5:t f1a6 c7c5:g g1e2 h7h6:g a6c4 a7a5:g c4b5 h8h7:g b5d7
+w e2e4:t e7e5 b1c3:t d7d6 b2b4:g h7h6 h2h4:g b8c6 g2g4:g g8f6 c3d5:g f6h5 b4b5:g c8e6
+w e2e4:t e7e5 f2f4:x g8h6 a2a4:g b7b6 e1e2:g c7c5 e2f3:g d7d5 f1a6:g
+w d2d4:t e7e5 d1d3:g f8d6 d3e4:g a7a5 e4h4:g b7b6 c2c4:g h7h6 h4e7:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6b4 d4e5:g c7c5 f1b5:g b4d5 e4d5:g
+w e2e4:t e7e5 b1c3:t f8a3 c3e2:g a7a6 e2d4:g f7f5 b2b3:g c7c5
+w e2e4:t e7e5 g1f3:t f8a3 b2a3:g a7a5 h2h3:g g8f6 h1g1:g e8f8 b1c3:g f6g4
+b e2e4 d7d5:g e4d5 g8f6:t g2g3 a7a5:g d1f3 b7b6:g f1b5 f6d7:g
+b e2e4 c7c5:t b1c3 e7e5:g f1c4 d8h4:g c4d5 f7f6:g d5c6 c5c4:g c3a4
+w e2e4:t e7e5 b2b3:g g8e7 a2a3:g b8a6 g1f3:g f7f6 c1b2:g e7f5
+w e2e4:t c7c5 d2d4:t d8a5 c2c3:g a5a2 a1a2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b8c6 b1c3:g f8a3 b2b4:g e8e7 c3e2:g b7b5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8d6 c2c3:g c7c5 b2b4:g f7f6 h4h5:g e8e7 f3e5:g f6e5 d1g4:g
+b d2d4 g8f6:t d4d5 e7e5:g c1e3 e5e4:g b1a3
+w d2d4:t g8f6 c2c3:g h7h6 c1e3:g f6h7 g2g4:g b7b5 c3c4:g
+w d2d4:t d7d5 c2c4:t b7b6 f2f4:g g8h6 d1a4:g b8d7 a4d7:g c8d7 a2a4:g
+b e2e4 e7e5:t f2f3 c7c5:g e1e2 d8a5:g c2c4 g8f6:g b2b3 d7d6:g d2d3
+w d2d4:t b7b5 e2e3:g b8a6 e3e4:g a6b4 f1b5:g b4d3 c2d3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b6 f1a6:g g8h6 c3d5:g h8g8 c2c4:g d8d5 c1g5:g c8d7
+b d2d4 d7d5:t h2h3 b7b6:g a2a3 c8h3:g h1h3 e7e5:g c1e3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b1a3 d8e7:g c2c3 e7a3:g f1d3 e4d3:g d1f3 b7b5:g f3d3 a3b2:g d3e3
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t e4e5 b7b5:g f3d4 d8c7:g d1f3 c8h3:g f3f6 e8d7:g c2c3
+b d2d4 f7f5:g g2g3 e7e5:g d4d5 b8a6:g e2e3 g8f6:g d1h5 e8e7:g
+b d2d4 g8f6:t g2g4 f6e4:g c2c4 d7d6:g d4d5 c8f5:g b2b4 e7e5:g
+w e2e4:t c7c6 c2c4:g g7g6 d2d4:g e7e6 d1a4:g d7d5 a4a7:g
+w d2d4:t g8h6 b2b3:g b8c6 c1h6:g g7h6 h2h3:g d7d5
+w e2e4:t h7h6 b2b4:g c7c6 f2f4:g d8b6
+b e2e4 e7e5:t f1b5 f7f6:g b5a6 b8a6:g g1e2
+b e2e4 e7e5:t b1c3 d7d5:g d1h5 c8e6:g f2f3 d8d6:g
+b e2e4 c7c5:t d2d4 c5d4:g g2g3 f7f6:g d1f3 b7b5:g e1d1 e7e5:g f3f5 d7d5:g f5e6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1a3 f7f5:g d1c2 a7a5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 c7c6:g g5h6 f6g8:g h6f4 e4e3:g f1a6 b7a6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f7f6 d2d3:g b7b6 f3h4:g d7d6 c1f4:g c8b7 e1d2:g d6d5 a2a4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f6 c3a4:g g7g6 g2g3:g c8d7 d4d5:g f6f5 d1f3:g g8f6 b2b3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f6 a2a3:g d7d6 b2b3:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 c8e6:g e1e2 e6c8:g c4c5 c8h3:g b2b3 f6e4:g g2g4 e4c3:g e2e3
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1h3 h7h6:g d1b3 c7c6:g b3a4 f8d6:g a4b4 d6b4:g c4d5 a7a5:g
+b e2e4 e7e5:t g1e2 f8e7:g e2d4 g8h6:g d1e2 e7f8:g e2c4 f7f5:g c4c5 f5e4:g c5f8
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d1e2 d7d5:g e1g1 c8g4:g e2e3
+b d2d4 d7d5:t d1d2 g8h6:g d2h6 a7a6:g h6g5 c8g4:g g5e7 d8e7:g f2f4
+w d2d4:t f7f5 f2f3:g g8f6 h2h3:g h7h6 c2c4:g b7b5
+w e2e4:t a7a6 h2h4:g d7d5 e4d5:g c8e6 g2g4:g a8a7 a2a3:g g8f6 g1f3:g
+b d2d4 g8f6:t b1a3 e7e5:g f2f4 d7d5:g c2c4 d8d7:g a1b1 d5c4:g g1f3 d7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 a7a6:g f1a6 h7h5:g h1f1 h8h6:g a6c4 b7b5:g
+w e2e4:t e7e5 d1f3:g f7f5 f3f5:g e8e7 f5f7:g e7d6 d2d4:g g8f6 f7e6:g
+w e2e4:t e7e5 b1c3:t a7a5 f1c4:g c7c6 d1e2:g d8h4 e2d1:g g7g6 d2d4:g
+w e2e4:t b8c6 g2g3:g c6b4 d1h5:g b4c2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 c4f7:g e8e7 f7c4:g e7d6
+w e2e4:t b8c6 d1h5:g e7e6 h2h3:g c6d4 h5e2:g d4c6 d2d3:g g8f6 c1g5:g f8a3
+b e2e4 e7e5:t g1f3 f7f6:g d2d4 f8c5:g f1e2 h7h6:g f3e5 d8e7:g e5d7 e8d7:g
+w e2e4:t f7f5 f1d3:g e8f7 d3f1:g h7h5 c2c4:g f5e4 b1a3:g b8a6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t g2g4 d8e7:g a1b1 c6b8:g f3d4 e7a3:g d4b5 a3c3:g b5c3 a7a5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 a7a5:g b1d2 c7c5:g d1b3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t h7h6 f3e5:g b7b6 c1g5:g f8c5 e1e2:g f6e4
+b e2e4 e7e5:t g1f3 d7d5:g f3e5 h7h6:g e5f7 c8e6:g e4d5 h8h7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 f3e5:g d8e7 f2f4:g e7c5 c4f7:g e8e7 f7g8:g d4b5
+w e2e4:t e7e5 f2f4:x b8c6 a2a3:g g7g6 f4e5:g c6e5 d2d4:g f8b4 d1d2:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f3d4:g g7g5 d4c6:g b7b5
+w e2e4:t e7e5 b1c3:t c7c6 g1e2:g f8a3 b2a3:g d8f6 h1g1:g f6d6 c3a4:g f7f6
+b d2d4 g8f6:t e2e3 a7a6:g b1c3 h7h5:g f2f4 e7e6:g g1h3 f8b4:g a2a3 d7d6:g a1b1
+b d2d4 g8f6:t c2c4 c7c5:g a2a4 b7b6:g g1f3 f6d5:g h2h3 d5e3:g c1d2 g7g6:g
+b d2d4 d7d5:t c2c4 e7e6:t h2h4 b7b6:g h1h3 c7c6:g e2e3 e8d7:g g1e2 d8g5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 a2a3:g c6b8 d1e2:g f6d5 f2f4:g
+w e2e4:t c7c5 d2d4:t b7b6 c1h6:g g7h6 b2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4b3:g h7h6 e1g1:g f5f4 b3d5:g d7d6 f3e5:g d8g5 g2g3:g
+w e2e4:t g8f6 b2b4:g f6g8 c1a3:g g7g5 f2f4:g h7h6 f4g5:g
+w e2e4:t f7f5 a2a4:g h7h5 e4e5:g g7g5 h2h4:g d7d5 d2d3:g e7e6 g1f3:g f8a3
+w e2e4:t a7a5 a2a4:g g8h6 d1f3:g b8a6
+b e2e4 e7e5:t f2f4 g7g6:g d2d3 f8d6:g c2c3 a7a6:g g1f3
+w e2e4:t b7b6 f1b5:g b8a6 b5f1:g c7c6
+w e2e4:t c7c5 d2d4:g d8b6 d1d2:g c5d4 e1e2:g b6e6 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 g2g4:g e7g6 a2a4:g c7c5 c4a2:g d8f6 b2b4:g
+w d2d4:t d7d5 c2c4:t f7f5 c1h6:g g7g5 h6f8:g c8d7 a2a4:g e8f8 c4c5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t b8d7 f1e2:g e4f3 g1f3:g d7b8
+w e2e4:t c7c6 g1e2:g d8b6 d2d4:g b6d8 b1c3:g d7d6 e2g3:g f7f5
+b e2e4 e7e5:t f1e2 g8f6:g b1c3 b7b5:g e2b5 c7c5:g g1f3 c8a6:g b5f1 a6e2:g
+w e2e4:t f7f6 g1f3:g g7g5 b2b4:g b7b6 f3h4:g g8h6 f2f4:g c7c6 d1h5:g h6f7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d8b6 f1e2:g b6f2 e1f2:g d7d6 e2f1:g e7e5
+w e2e4:t b8c6 g2g4:g a8b8 g1h3:g c6a5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h5 f1c4:g h8h6 c4d5:g h6b6 b2b4:g c8h3 d1h5:g b6e6 e1f1:g
+b e2e4 e7e5:t g1f3 d7d5:g d1e2 g8e7:g d2d4 b7b6:g b2b4 d8d6:g e2e3 d5e4:g e3c3
+w e2e4:t f7f5 d2d3:g e8f7 g1f3:g g8h6 d3d4:g f5e4
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 b7b5:g a4a6 c8a6:g g2g3 b5c4:g a2a3 g7g5:g
+b e2e4 d7d5:g h2h3 d5e4:g f1c4 d8d2:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 c7c6:g c4e2 d8c7:g g1h3 c8f5:g
+w d2d4:t d7d5 e2e4:x c8f5 c2c3:g f5e4 b1d2:g c7c5 d2e4:g d5e4
+w e2e4:t d7d6 d1f3:g c8e6 e4e5:g a7a5
+w e2e4:t e7e5 d2d4:t c7c6 b1d2:g e5d4 c2c4:g d7d6 a1b1:g f8e7 g1e2:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1f3 e8d7:g g2g4 f6e4:g h2h4
+w e2e4:t e7e5 f2f4:x c7c5 h2h4:g e8e7 g2g4:g e7e6 f4e5:g b7b6 c2c3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 a2a4:g b7b6 c1g5:g c6e5 g5e3:g e5g4 d1d7:g c8d7
+w e2e4:t e7e5 g1f3:t f8e7 c2c4:g g7g5 b1a3:g b7b5 b2b4:g c8b7 d1e2:g
+b e2e4 e7e5:t d2d4 h7h6:g h2h3 d7d5:g g1f3 d8d7:g
+b d2d4 d7d5:t b1c3 e7e5:g e2e3 c7c5:g c3b5 h7h5:g d4e5 e8d7:g g1e2 f7f5:g e5e6
+b e2e4 e7e5:t g1e2 d8h4:g g2g4 c7c5:g a2a4 h4h2:g h1h2
+w e2e4:t b8c6 f2f3:g e7e5 d2d4:g c6b8 c2c3:g b7b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g5 e4e5:g c7c6 c1d2:g g8f6 d1f3:g d4d3 f3h3:g f8h6 g1e2:g a7a6
+w e2e4:t c7c5 d2d4:t d7d6 e1d2:g g7g6 d4c5:g
+b e2e4 c7c5:t g1f3 d7d6:t b1a3 b8c6:g c2c3 c6e5:g f1c4
+b d2d4 d7d5:t d1d2 b8d7:g d2d1 a7a5:g c1e3 e7e6:g g2g3
+w e2e4:t c7c5 b2b4:g a7a5 b1a3:g a8a7 g2g4:g g8h6 b4b5:g h6f5
+b e2e4 e7e5:t g1e2 f8b4:g f2f3 b8c6:g e2d4 b4a3:g d4f5
+w d2d4:t d7d5 b1a3:g c8h3 c2c4:g b7b5 a3b5:g b8d7
+b e2e4 c7c5:t g1f3 g8f6:g g2g4 f6e4:g c2c3 d8a5:g c3c4 a5a2:g b2b4
+b e2e4 d7d5:g f1b5 c7c6:g b5e2 b7b5:g e2f1 d8b6:g
+w e2e4:t e7e5 g1f3:t f8d6 c2c4:g d6f8 h2h3:g f8a3 d2d4:g d8f6 f3d2:g f6d6 d2b3:g
+w e2e4:t c7c5 f2f3:g g8h6 a2a3:g c5c4
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1b5 b8c6:g c1d2 c8h3:g d2f4 h3c8:g c2c3 h7h5:g f4g5
+b e2e4 e7e5:t c2c3 d7d5:g d2d3 f7f5:g f2f3 d5e4:g c1d2
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t e1g1 b7b5:g a2a4 b5a4:g f3e5 c6b4:g d1f3 c8b7:g c4f7
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c4c5:g d8d7 a2a3:g f8c5 f2f3:g c5e7 c3e4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g a7a5 d2d4:g a8a6 e1e2:g f8c5 b2b3:g d8g5 g2g3:g g8f6
+w e2e4:t d7d6 f1d3:g b8c6 f2f4:g g8h6
+w e2e4:t b8a6 d1g4:g c7c6 b1c3:g d8a5 f2f4:g f7f6 g2g3:g a5c3 f1c4:g
+b e2e4 d7d5:g e4d5 g8f6:t e1e2 f6d5:g e2f3 f7f6:g d1e2 d5b6:g d2d3 c8g4:g
+b d2d4 e7e5:x c1d2 f7f6:g d4d5 e5e4:g g1f3 e4f3:g b2b4
+b e2e4 e7e5:t g1f3 d7d5:g f3g5 c7c6:g d1f3 f7f5:g f1d3 g8e7:g c2c4 b8d7:g d3c2
+w e2e4:t e7e5 g2g4:g f8c5 g1f3:g d7d5
+w e2e4:t a7a5 g2g3:g h7h6 b1c3:g h6h5 a2a4:g g8f6 c3d5:g f6d5 f1h3:g d5b6
+w e2e4:t e7e5 f2f4:x e5f4 b1a3:g b8a6 a3b5:g h7h6 c2c3:g f7f5
+b e2e4 c7c5:t d2d4 c5d4:t d1f3 d7d5:g f3f7 e8f7:g f1c4 g8f6:g e1f1 h8g8:g c4d5 f6d5:g
+w d2d4:t d7d5 c2c4:t d8d6 g2g4:g b8d7 e1d2:g d6a3 b2b4:g a3b2 c1b2:g d7c5
+w e2e4:t b8c6 d2d4:g c6b8 h2h4:g a7a5 a2a4:g b7b5 f1b5:g a8a7
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 f8e7:g d3a6 g7g5:g e1g1 h7h5:g f1e1 c6b4:g
+w e2e4:t e7e5 f2f4:g b7b6 f4f5:g e8e7 g1h3:g e7d6 g2g3:g
+w d2d4:t d7d5 c2c4:t c8f5 c4d5:g b8a6 f2f4:g f5d7 e1d2:g d7h3 d2d3:g a8c8 g1h3:g
+w e2e4:t e7e5 f2f4:g d8g5 c2c4:g g5h6 g1f3:g
+w e2e4:t d7d5 b1a3:g d5e4 g1f3:g c8h3 f1b5:g c7c6 a1b1:g g8f6 d2d3:g h3g2
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1d2 c7c5:g g1f3 f8d6:g f3h4 g7g5:g f2f4
+w d2d4:t d7d5 c2c4:t g8h6 a2a4:g h6g8 d1b3:g b7b5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 f3g5:g d6d5 e1g1:g g8f6 g5f7:g f6e4 a2a4:g
+b e2e4 d7d5:g f1d3 b8a6:g d1g4 b7b6:g c2c4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1d3 d5c4:g g1h3 f8a3:g c3d5 b8d7:g d5e7 a7a5:g c1f4 g7g5:g d3b3
+w e2e4:t c7c6 f1d3:g b7b5 d3e2:g g7g5 d2d4:g f8h6 c1g5:g c8b7 e2b5:g d7d6
+b e2e4 e7e5:t f2f4 g8h6:g d1e2 e5f4:g e4e5 b7b5:g g1f3 d8f6:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 d7d5:g b1c3 g8f6:g d2d3 f8c5:g f3e5 c5b6:g e1d2 g7g5:g
+b e2e4 e7e5:t b1a3 g7g6:g h2h4 c7c5:g f2f3 b7b6:g g2g3
+w e2e4:t e7e5 g1f3:t h7h6 f1c4:g f8c5 c4d3:g d7d6 f3d4:g d6d5 g2g4:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8a3 c4d3:g c7c5 d3c4:g h8g8 g1f3:g d8e7 f3e5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 d8a5:g d1d2 h7h6:g d2b4
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t g2g4 c6d4:g f3e5 b7b5:g d2d3 d4f3:g d1f3
+w e2e4:t e7e5 a2a4:g h7h5 d1g4:g f8d6 g4f3:g f7f6 d2d3:g d6b4 e1e2:g
+w e2e4:t a7a5 h2h4:g c7c6 e1e2:g h7h5 b1a3:g d8c7 e2e3:g f7f6 f2f4:g
+b e2e4 e7e5:t f1d3 d8h4:g c2c3 h4e4:g d3e2 a7a5:g b1a3 c7c5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f6:g c2c3 e8f7:g f3d4 f8d6:g
+w d2d4:t d7d5 c2c4:t e7e5 b2b3:g d8d7 g2g3:g e5d4 c4d5:g d7d8
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c8d7:g b5f1 e7e5:g f2f4 c7c6:g f1d3 f6g8:g f4f5 e8e7:g
+w d2d4:t h7h5 h2h4:g b8c6 f2f4:g b7b6 a2a3:g g7g6 c2c3:g c8b7 g1f3:g
+b d2d4 g8f6:t d1d3 h8g8:g f2f4 c7c5:g g1f3 g7g6:g d3e3 b8c6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b8a6 d2d3:g f7f5 f3d2:g f8a3 b1a3:g c7c6 h1g1:g
+w e2e4:t e7e5 g1f3:t h7h5 b1c3:g f8e7 d2d3:g b8c6 d1d2:g a7a6
+w e2e4:t c7c5 d2d4:t e7e5 b2b4:g g8f6 c2c4:g d7d5 a2a3:g c8h3 g2h3:g f8e7 b4c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 b2b3:g c6d4 b1c3:g d4c6
+w e2e4:t e7e5 f1b5:g d8e7 f2f4:g h7h5 g2g3:g b8a6
+w e2e4:t h7h5 g1h3:g b8c6 f2f3:g c6b4 d1e2:g
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 f7f5:g e4f5 b7b5:g d1e1 e5e4:g b1a3 c6e7:g f3d4 c7c6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f8b4:g d1d2 g7g6:g a2a4 b4c5:g a4a5 c5f2:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1h3 b7b5:g g2g3 h8g8:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g c6b8 f3g1:g e8e7 c1g5:g g8f6 h2h4:g c7c6
+b d2d4 g8f6:t c2c4 e7e5:g g1h3 e5e4:g c1d2 f8d6:g h3f4 d8e7:g f4e6 g7g5:g
+w e2e4:t e7e5 g1f3:t c7c5 f3e5:g d8b6 e5d3:g f7f5 f1e2:g
+w e2e4:t c7c5 d2d4:t g8h6 e1e2:g d8b6 c1f4:g
+b e2e4 e7e5:t b2b3 h7h5:g d2d4 g7g6:g a2a4 h5h4:g c2c4
+b d2d4 d7d5:t c2c4 c8g4:g f2f3 d5c4:g e2e4 g7g5:g f1e2 c7c5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d6 a3a4:g d8d7 c2c4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8e7 f2f4:g b7b5 b2b4:g f7f5 d1d5:g e7d5 e2e3:g f8c5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g7g6 e1e2:g a7a6 d5d6:g c8g4 e2e3:g b4a3 c1a3:g g8f6
+w e2e4:t c7c5 f2f3:g g7g6 f1c4:g b8a6 g1h3:g f8h6 c4f7:g e8f7 e1f2:g h6e3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g6 f2f4:g a7a5 f4f5:g b4a3 c2c4:g e7e6 g2g3:g a8a7
+b e2e4 c7c5:t b1c3 g7g6:g e1e2 d7d5:g e2e3 f8h6:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 f7f5:g g2g4 e8f7:g g4f5 f8b4:g
+w e2e4:t e7e5 f2f4:x c7c6 f4f5:g f7f6 f1d3:g a7a6 b2b4:g e8f7 d1g4:g
+b e2e4 d7d5:g d1e2 a7a6:g a2a4 e7e5:g g1h3 c7c5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1g5 d8f6:g d1d4 f6g5:g e1d1 a7a5:g e2e3 g5h5:g d1c2 h5e5:g
+b d2d4 f7f5:g e2e4 f5e4:t f2f4 e7e5:g f1a6 e5f4:g
+w e2e4:t g8f6 c2c4:g f6d5 f1e2:g g7g6 d2d4:g d5e3 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 f3g5:g c6b4 c4g8:g d8e7 g5f3:g b4d5 h2h4:g e7d8 e4d5:g
+b e2e4 e7e5:t b1c3 h7h5:g d1f3 d7d5:g c3b1 d5e4:g f1b5 d8d7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:g b1c3 a7a6:g c3b1 f6g8:g h1g1 f8a3:g h2h3 a6b5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d5c4 c1h6:g e8d7 d1d2:g g8h6
+w e2e4:t e7e6 g1h3:g d8e7 c2c4:g e7f6 a2a3:g f6f2 h3f2:g f8b4 f2d3:g b4a3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f8c5:g c1f4 f6e4:g d1d5
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 d7d5:g d1f3 b7a6:g e4d5 d8d5:g c1f4
+b d2d4 e7e5:x c2c4 d7d5:g d1d2 e8d7:g d2c2 b7b5:g c2b3 c7c5:g h2h4
+b e2e4 e7e5:t c2c4 g8f6:g f2f4 b8c6:g c4c5 h8g8:g f1d3 e5f4:g d1f3
+b e2e4 d7d5:g g2g3 e7e5:g f1h3 c7c5:g e4d5 f8d6:g h3d7 e8d7:g
+w e2e4:t e7e6 c2c4:g d7d5 g1f3:g d5d4 d1a4:g d8d7 g2g4:g e8e7 a4d1:g
+b e2e4 e7e5:t b1a3 e8e7:g d2d4 g8h6:g c1e3 a7a6:g d4d5 h6f5:g e3g5 e7d6:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 c7c6:g g2g4 f8d6:g f1g2 g8f6:g g2f1 c6c5:g c2c3
+w e2e4:t e7e5 f2f4:g b8c6 f4e5:g b7b6 f1e2:g f7f6 d2d4:g c8b7 e2d3:g g8h6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f6h5:g f1a6 b7b5:g c1h6 d7d6:g d1d3
+b e2e4 c7c5:t f1e2 b7b6:g h2h4 b6b5:g c2c3 g7g6:g d1a4
+w e2e4:t e7e5 g1f3:t c7c6 h2h3:g f8b4 g2g4:g d8e7
+b e2e4 d7d5:g d2d3 c7c6:g g1f3 d5d4:g b1c3 d8b6:g d1e2 a7a5:g
+b e2e4 e7e5:t e1e2 f7f5:g d1e1 f5e4:g g2g4
+b e2e4 d7d5:g d2d3 g8f6:g g1e2 f6g4:g b1d2 c7c5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t c7c5 e1f1:g g4f3 c4e2:g d8e7 e2f3:g g8f6 d2d4:g h7h6 f3h5:g
+w e2e4:t e7e5 g1f3:t b7b5 c2c4:g d7d5 g2g3:g g8f6 e4d5:g d8d5 c4d5:g b8d7 f3g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1d3:g a8b8 a2a4:g d8g5 d3a6:g
+w e2e4:t e7e5 b1c3:t f7f6 d2d3:g h7h5 f2f4:g f8d6 d1g4:g g7g6 g4d7:g
+w e2e4:t c7c5 e4e5:g d7d6 c2c3:g e8d7 b2b3:g d8c7 e5e6:g
+b e2e4 c7c5:t g1f3 d7d6:t f3e5 f7f5:g e4f5 a7a6:g f1b5 a6b5:g e1e2 d6e5:g e2f3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8h6 d1f3:g g7g5 f1d3:g d7d5
+w e2e4:t e7e5 c2c3:g d7d6 g2g4:g h7h6 h2h3:g d8f6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 e7e5:g f2f3 d8b6:g e1d2 f6e4:g d2c2 b6b2:g c2b2 e4g5:g c1g5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5f2 e1f2:g h7h6 h1g1:g h6h5 c4f1:g g7g5 f3h4:g h8h6
+w e2e4:t e7e5 g1f3:t c7c5 g2g4:g h7h5 f3e5:g d8g5 e5c4:g h8h7
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d4 d1d2:g e7e5 b2b4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 d1d4:g f6d5 d4c5:g d8b6 c5d4:g b6a6
+w e2e4:t e7e5 g1f3:t e8e7 a2a4:g f7f6 c2c4:g d7d5 e4d5:g g7g6 f3g1:g c7c5 f2f4:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 h8g8:g f3g5 b7b5:g h1g1 f8b4:g b1c3 b4c3:g b2c3
+w d2d4:t d7d5 e2e4:x e7e5 f1a6:g c8g4 a6f1:g a7a6 f1d3:g d5e4 c1f4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t f2f3 d8h4:g g2g3 c7c5:g d1d7 c8d7:g c1g5 b8c6:g f3g4
+b e2e4 d7d5:g e4d5 g8f6:t b1c3 f6e4:g f2f3 b7b5:g
+b d2d4 g8f6:t d1d3 a7a6:g d3a3 h7h5:g a3e7 f8e7:g b1c3 c7c5:g d4d5
+b e2e4 e7e5:t f1e2 d8f6:g g1h3 g7g5:g h3f4 h7h5:g e2c4 c7c5:g f2f3
+b e2e4 d7d5:g e4d5 g8f6:t d1f3 h7h5:g f3d3 h8h7:g f2f3 c7c5:g g1h3
+w e2e4:t e7e5 g1f3:t c7c5 a2a4:g d8e7 g2g4:g
+w e2e4:t h7h5 f1b5:g f7f5 e4f5:g b8c6 d2d4:g
+b d2d4 g8f6:t c2c4 e7e5:g g1f3 c7c5:g g2g4 d7d5:g
+b e2e4 e7e5:t a2a4 g8e7:g b2b4 b7b5:g g1f3 c7c5:g b1a3
+w e2e4:t e7e5 g1f3:t g8e7 d2d3:g f7f5 c1d2:g g7g5 d2c1:g f5e4
+w e2e4:t h7h6 g2g3:g g8f6 b1a3:g f6g4 a3b1:g
+w e2e4:t e7e5 b1c3:t f8e7 f1d3:g e7h4 d1e2:g e8e7 c3d5:g e7e8 e2f3:g h7h5 f3g3:g
+b d2d4 d7d5:t c2c4 e7e6:t c1f4 f8d6:g g2g4 e8f8:g b2b3 e6e5:g f4h6 d6e7:g c4d5
+b e2e4 c7c5:t g1f3 g8f6:g d2d3 h8g8:g e1e2 f6d5:g c1d2 d7d6:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 g7g6:g f1d3 g6g5:g h2h4
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 h7h5:g c1h6 d8b6:g d1d4 b6b4:g e1d1 g7h6:g d4g4
+w e2e4:t e7e5 g1f3:t g8e7 g2g3:g g7g5 a2a4:g c7c5
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1e2 b8c6:g g2g4 c6d4:g d1d4 d5b4:g d4d5 e7e6:g c1d2
+b d2d4 d7d5:t g1f3 b8d7:g b1d2 f7f5:g h2h3 d7b6:g
+w e2e4:t e7e5 f2f4:x f8e7 f1b5:g e7h4 e1f1:g g7g6 c2c3:g h7h5
+w e2e4:t g7g5 a2a4:g f8h6 f1a6:g b7a6 d1e2:g c7c6 b2b4:g c6c5 c2c4:g b8c6
+w e2e4:t e7e6 d1f3:g g8h6 f3d3:g g7g5 a2a4:g e6e5 d3d7:g e8d7 b1c3:g
+b e2e4 c7c5:t f1d3 g7g5:g b1a3 b7b5:g f2f3 f8h6:g c2c4
+w d2d4:t g8f6 g1h3:g d7d6 c1f4:g g7g5 h3g5:g e7e5 f4c1:g e5d4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a6 g1f3:g b4a3 g2g4:g d7d6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 c8h3:g c2c3 h3f5:g d1d2 b7b6:g
+b d2d4 d7d5:t c2c4 e7e6:t e2e3 f7f5:g h2h4 f8b4:g e1e2 d5c4:g f2f4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d8g5 f3d2:g b7b5 b2b4:g f8d6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t f2f3 f8a3:g d1d2 a7a5:g
+w e2e4:t a7a5 h2h3:g b7b6 b1a3:g a5a4 d2d4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g c6e5 f3d4:g f8e7 h2h4:g d7d5 c1e3:g e5d3
+w e2e4:t a7a5 f2f4:g f7f5 g1f3:g g7g5 f3h4:g f5e4 d1h5:g
+w e2e4:t e7e5 f2f4:g b8a6 c2c4:g d8f6 h2h4:g
+b e2e4 c7c5:t g1f3 d7d6:t f3d4 e7e6:g b2b3 f7f5:g h2h4 f5e4:g
+w e2e4:t h7h6 d1f3:g e7e6 f3a3:g h6h5 a3e3:g g8e7 a2a4:g e7d5
+b d2d4 g8f6:t b1a3 g7g5:g a1b1 d7d5:g h2h3 h7h6:g c2c3 c8f5:g c1e3 a7a5:g b1c1
+b e2e4 c7c5:t g1f3 d7d6:t a2a4 e8d7:g b1c3 d8c7:g c3d5 h7h6:g f1c4 d7d8:g e1g1 g7g5:g d2d3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e1d2 d6f4:g d2e1 f4e3:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1e3 d8d5:g d1d4 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6d4 f3d4:g h7h5 d4f3:g a8b8
+w d2d4:t a7a5 e2e4:g c7c5 g1h3:g g8h6 d4c5:g d8b6 c1g5:g
+b e2e4 c7c5:t g1f3 d7d6:t c2c3 e7e6:g d1b3 g8h6:g d2d4 d8b6:g f3g5 f8e7:g b3a3 b6c7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g a7a6 h1g1:g b7b5 d2d4:g b5b4 d1d3:g
+b d2d4 f7f5:g d1d2 d7d5:g b1c3 g7g5:g d2g5 c8d7:g c3d5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t f7f5 d1h5:g g7g6 c3b1:g h7h6 h5g6:g
+w e2e4:t h7h5 f1d3:g b7b5 h2h4:g c7c5 b1c3:g d7d5
+b d2d4 g8f6:t c2c4 e7e5:g g2g4 e5d4:g c1f4 d7d6:g f4e3 c7c5:g a2a3 g7g6:g b1d2 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g e8e7 f3e5:g g8f6 c3c4:g h8g8 c4c5:g b7b5 f2f4:g
+b d2d4 g8f6:t c1e3 h7h6:g f2f3 b7b5:g e3g5 h6h5:g d1d2
+w e2e4:t g8h6 d1f3:g b8c6 d2d4:g h6g4 f3f4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t a7a6 f3e5:g b8c6 d2d4:g c6b8 f2f4:g
+w e2e4:t e7e5 d2d4:g f8b4 d1d2:g c7c6 c2c4:g
+b e2e4 e7e5:t c2c3 a7a5:g f1c4 e8e7:g c4f7 d7d6:g a2a3 e7f7:g g1h3 b8a6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g a7a6 b2b4:g e8e7 c1a3:g g8h6 f3e5:g d4c3
+b e2e4 c7c5:t e4e5 d8c7:g d2d4 f7f6:g e1e2 h7h6:g e5f6 c7e5:g c1e3 c5d4:g
+w e2e4:t f7f6 g1f3:g b8c6 h2h4:g c6b4 f1d3:g b7b6
+b e2e4 e7e5:t g1f3 g8f6:t f3g5 c7c6:g f1a6 e8e7:g f2f3 d7d5:g e1f2 d5e4:g
+b e2e4 c7c5:t g1h3 h7h5:g f2f3 g7g6:g f1d3 b7b5:g e1g1 f7f6:g f1e1 c8a6:g b1a3
+w e2e4:t e7e5 f2f4:x h7h6 f4e5:g b8a6 f1a6:g f8a3 b2b4:g
+b e2e4 e7e5:t f2f4 d7d5:g f1c4 d8d6:g c4d5 b8c6:g d1e2 a7a6:g
+w e2e4:t e7e5 d2d4:t g8e7 f1a6:g e7g8 d1h5:g b8a6 f2f4:g d8h4 h5h4:g g8f6
+w e2e4:t e7e5 f2f4:g f8c5 f1c4:g e8f8 d1f3:g c5e3 d2e3:g d7d6 h2h4:g d8h4
+w e2e4:t c7c6 g2g3:g f7f5 e4f5:g h7h5 f1d3:g e7e5 f2f4:g d7d5 c2c3:g d8f6
+b d2d4 g8f6:t c2c4 e7e5:g d1d3 d8e7:g d3f5 e5d4:g f5f6 c7c5:g f6h6
+b d2d4 d7d5:t c1g5 d8d7:g b1d2 g8h6:g f2f3 h6f5:g a2a3 e8d8:g c2c4
+b e2e4 c7c5:t g1f3 d8b6:g a2a3 b6e6:g d2d3 e6c4:g f3d4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t c6d4 h2h4:g e7h4 c1f4:g d8g5 d1d2:g
+w d2d4:t b8c6 g2g4:g c6d4 f2f3:g d4f3 e2f3:g d7d5 c2c4:g a7a5 d1d5:g c8f5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f2f4 g7g5:g c1e3 g5f4:g b2c3 f8g7:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 d8g5:g h4f3 g5d2:g d1d2
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:g f8d6 e1e2:g b7b6 c1g5:g g8e7 a2a3:g d6a3 c2c3:g e8g8
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8e7 f1a6:g f7f5 b2b4:g b7b6 a6c8:g c6d4 f3d4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 f6d5:g d1d5 g7g5:g d5d2
+w e2e4:t g8f6 f2f4:g h7h5 d2d3:g f6g4 d1e2:g a7a6 c2c4:g h5h4 e2f2:g d7d6
+b e2e4 e7e5:t g1h3 g7g5:g h3f4 g8e7:g c2c3 b7b5:g
+w e2e4:t e7e5 g1f3:t d8h4 d2d3:g f7f6 f3h4:g g8h6
+w e2e4:t c7c5 g1f3:g c5c4 d2d4:g d8b6 f3g1:g b6b2 d1d2:g b2b6 h2h4:g
+w e2e4:t d7d5 f1d3:g d5d4 b2b4:g d8d6 c2c4:g d6c6 a2a4:g c6b5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d6 g1e2:g e7e5 e2g3:g d8c7 d1d4:g c7c6 d4d3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t a7a6 g1f3:g g7g6 e1d2:g c8d7 c3a4:g b8c6
+w e2e4:t e7e5 d2d4:t h7h6 f1b5:g g8e7 h2h4:g e7f5 e1f1:g
+w e2e4:t e7e5 g1f3:t a7a6 e1e2:g c7c5 f3e5:g h7h5 e2e3:g d8b6
+b d2d4 d7d5:t c1g5 b7b5:g h2h4 g8f6:g d1c1 c8f5:g
+w e2e4:t g7g6 d1f3:g a7a5 f1b5:g g8h6 d2d3:g c7c5 c1d2:g d8c7 f3f7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8h4 e1e2:g h4g5 a2a4:g g5h6 e4e5:g f8e7 a4a5:g d7d6
+w d2d4:t d7d5 e2e4:x b8c6 g1h3:g c6e5 d1d3:g c8d7 c1g5:g a7a6 e1d1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 b2b4:g c6b8 f3d4:g e5d4 f2f4:g b8a6
+b d2d4 f7f5:g e2e4 f5e4:t f1c4 a7a6:g b1c3 e4e3:g c3b1 d7d5:g d1h5
+w e2e4:t e7e5 g1f3:t f7f5 g2g4:g b8c6 g4f5:g f8d6 b2b4:g d6b4
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g d7d5 e5d3:g g8f6 h2h4:g b7b6 c2c4:g
+b d2d4 f7f5:g e2e4 f5e4:t d1h5 g7g6:g h2h3 g6h5:g g1e2 d7d5:g c1f4 a7a6:g f4e3 d8d6:g
+b e2e4 e7e5:t d2d4 d7d5:g d4e5 f7f5:g g1h3 c7c6:g
+w e2e4:t c7c5 d2d4:t e7e5 d4e5:g f7f6 f2f3:g f6e5 b2b4:g g7g6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c2c3 h7h5:g c4e6 d4b5:g g2g3 b5c3:g
+w e2e4:t c7c5 d2d4:t e7e5 g1f3:g c5d4 f1b5:g d8f6 c1f4:g f6h4 b5e2:g
+b e2e4 c7c5:t f1a6 h7h5:g e1e2 d8b6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t b8d7 c4d5:g f7f6 e5f6:g h7h6 c1g5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t g7g6 h2h4:g b8d7 a2a4:g
+b d2d4 d7d5:t c2c4 c7c5:g f2f4 d5c4:g g1f3 g8h6:g d1b3 d8d6:g c1e3 b8c6:g e1d1
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c8f5:g g2g4 g8e7:g g1f3 f5d3:g c1d2 c7c5:g d2g5 d8d6:g c2d3
+w e2e4:t e7e5 g1f3:t c7c6 d2d3:g d8f6 b2b4:g f8e7
+w d2d4:t h7h5 e2e4:g d7d6 h2h3:g f7f5 b1a3:g c7c6 c2c4:g c6c5 c1d2:g
+b e2e4 e7e5:t g2g3 b7b6:g a2a4 f8d6:g g1e2 a7a5:g a1a2 a8a7:g f1h3 d8f6:g
+b e2e4 d7d5:g d2d3 h7h5:g e1d2 f7f5:g d2e1 d8d6:g c1g5 d5e4:g d3e4 d6e6:g
+w e2e4:t e7e5 g1f3:t c7c5 f1c4:g d8c7 h2h3:g g8h6 g2g4:g g7g6 c4f7:g e8e7
+b e2e4 c7c5:t f1d3 h7h5:g b1a3 d7d5:g c2c3 b8c6:g a3c2 d8c7:g
+b e2e4 e7e5:t g1h3 g8f6:g h1g1 f8e7:g b1a3 e8g8:g b2b3 f6h5:g
+w e2e4:t b7b5 g2g4:g c7c5 g1e2:g e7e6 f1g2:g c5c4 g4g5:g d7d5 a2a4:g
+b e2e4 e7e5:t d1f3 c7c6:g f3f6 g8e7:g f1a6
+w d2d4:t f7f6 d4d5:g b8c6 f2f3:g g8h6 h2h4:g
+w e2e4:t e7e5 g2g4:g b8a6 b2b3:g f7f6 c2c4:g f8d6 d2d3:g a6c5 g1e2:g a7a5
+w e2e4:t e7e5 f2f4:g e5f4 g2g4:g f8d6 b2b3:g d8f6 f1d3:g d6a3 e1e2:g f4f3 e2f2:g d7d5
+w e2e4:t d7d6 a2a4:g g7g6 a1a3:g b8c6 a3h3:g c8f5 f2f4:g f5g4 f1d3:g
+b d2d4 d7d5:t h2h4 c8g4:g b1d2 a7a6:g a2a3 c7c5:g
+w d2d4:t d7d5 c2c4:t d5c4 f2f3:g f7f6 c1f4:g c7c5 d1b3:g g8h6 b3b5:g c8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t d2d3 g7g5:g e1f1 f7f6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b4a3 g2g3:g d8d6 g3g4:g d6c6
+w e2e4:t c7c6 d1h5:g e7e6 h5f5:g g7g5 f5e5:g f7f6 h2h4:g e8f7 e5f6:g
+b e2e4 c7c5:t f1d3 h7h5:g d3f1 b7b5:g c2c3 g7g6:g g1e2 d8c7:g
+b d2d4 e7e5:x d4e5 c7c5:g d1d7 e8d7:g e2e4 h7h6:g b2b4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 f7f6:g c1e3 d7d5:g d1f3 d5d4:g e3h6 c3b2:g d3a6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3e5 d7d5:g e5f7 g8f6:g d2d3
+b d2d4 d7d5:t b1a3 b7b5:g b2b3 a7a5:g h2h4 b8c6:g c1e3 c8f5:g e3f4 f5d7:g
+b d2d4 d7d5:t c2c4 e7e5:g e1d2 c7c6:g g1f3 g7g5:g b1c3
+w e2e4:t e7e5 g1f3:t f8d6 f3g1:g f7f6 b1a3:g g8e7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f7f6 f1c4:g h7h5 e1g1:g c6d4 c4g8:g b7b5
+b d2d4 d7d5:t c2c4 e7e5:g c1g5 c7c5:g d1a4 c8d7:g a4a5
+b e2e4 d7d5:g e4d5 a7a6:g f1a6 b7a6:g d2d4 h7h5:g e1e2 c8g4:g e2d3 c7c6:g d3c3
+w e2e4:t e7e5 g1f3:t f8c5 h2h3:g d8g5 f3g1:g g5d2 b1d2:g
+b d2d4 e7e5:x d4e5 b8c6:t c2c3 g7g5:g d1d7 e8d7:g e2e4
+b e2e4 e7e5:t h2h4 f7f5:g f1c4 g8f6:g e4f5 a7a5:g b1c3
+b e2e4 e7e5:t b1c3 g8f6:t c3d5 c7c6:g d5f6 d8f6:g g1h3 d7d5:g g2g3 f8c5:g d1f3 e8e7:g
+b d2d4 d7d5:t c2c4 e7e5:g e2e3 c8e6:g c4d5 f7f6:g d1g4 e6f7:g g4g7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 f7f6:g e1e2 c8d7:g f3g5 d7h3:g d1d3 e7e5:g d4e5 h3e6:g g5h7
+w e2e4:t e7e6 h2h3:g d7d5 e1e2:g d5e4 h3h4:g d8h4 b2b4:g
+w e2e4:t e7e5 d1h5:g c7c5 c2c4:g d7d6 h5f7:g e8f7 h2h4:g b8a6
+w e2e4:t c7c6 g1e2:g e7e6 a2a4:g f8b4 b1c3:g d7d6 h1g1:g d8d7
+w e2e4:t c7c5 d2d4:t d7d5 b1c3:g c5d4 d1d4:g b8a6 a2a4:g
+w d2d4:t b8c6 c1e3:g b7b5 f2f4:g g8f6 g2g4:g b5b4
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3h4 b7b6:g g2g3 e7e6:g e1e2 d8f6:g h4f5 c8b7:g a2a3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 g2g4:g a7a6 a2a4:g h7h5 b2b4:g f6g8 f1c4:g c6b4 d1c2:g b4c2
+w e2e4:t c7c6 d1f3:g c6c5 f3f7:g e8f7 g1e2:g g8f6 f2f4:g d7d5 e4d5:g c8d7
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 d8e7:g c3d5 f7f5:g d5e7 f8e7:g
+b e2e4 c7c5:t a2a3 d8a5:g a1a2 a5d2:g c1d2 b8c6:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d7 e8d7:g e2e4 d7e7:g g1f3 d8d1:g e1d1 g7g6:g g2g4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 g2g4:g f8d6 c4f7:g e8f7
+w e2e4:t e7e5 g1f3:t h7h6 h2h3:g f8c5 f1a6:g g7g5 d1e2:g b8a6 f3g5:g c5b4 g5f3:g e8e7
+w e2e4:t b8a6 g1f3:g b7b5 a2a3:g g7g5 d2d4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b2b3 g7g5:g b1c3 g8h6:g c1d2 g5g4:g a2a4 e8d7:g c3d5
+w e2e4:t e7e5 b1c3:t f8d6 c3a4:g d8f6 g2g4:g f6f2 e1f2:g a7a6 f2g2:g d6e7
+b e2e4 e7e5:t g1f3 b8c6:t g2g4 f7f6:g f1a6 b7a6:g e1e2
+w e2e4:t c7c5 d2d3:g a7a5 g1h3:g d8c7 h3f4:g c5c4 f4e6:g f7f6 e6f8:g
+w e2e4:t e7e5 h2h4:g d8h4 f1d3:g f7f5 d3b5:g h4f6 a2a4:g f6d8 c2c4:g
+b e2e4 c7c5:t f1d3 d7d5:g b1c3 d5e4:g g2g3 c8f5:g a2a3 g8h6:g g1h3 d8d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 h7h5:g d2d4 f7f5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3h4 g7g6:g e1d2 a7a5:g f1d3 b7b5:g h2h3 c8a6:g a2a4
+w e2e4:t e7e5 g1f3:t d7d6 a2a4:g h7h5 f1b5:g c8d7 f3e5:g d8h4 c2c4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f5 b2b4:g d8d4 f2f3:g e8d8 d1d4:g
+w e2e4:t g8f6 d2d4:g g7g6 g1f3:g b7b6 c1g5:g c7c5 h1g1:g f8g7 d1d3:g e7e5
+w e2e4:t c7c5 h2h4:g b8a6 g2g4:g a6c7
+b d2d4 d7d5:t h2h3 c8h3:g b2b3 b8a6:g c1b2 e7e6:g e2e4 f8b4:g
+w e2e4:t e7e5 d2d4:t c7c6 d4e5:g c6c5 c2c4:g d8h4 f1d3:g h4g4
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g d8f6 h2h4:g g8e7
+w e2e4:t d7d6 h2h4:g b8a6 b1a3:g e7e6 d2d4:g c7c5 d4c5:g
+w e2e4:t c7c5 d2d4:t g8h6 c1h6:g f7f5 h2h3:g f5e4 d4c5:g g7h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g7g5 e1f1:g f8a3 f2f4:g f7f6 c1d2:g h7h5 d1e2:g a7a6 d2c3:g
+w e2e4:t e7e5 g1f3:t d7d5 e1e2:g f7f5 f3g5:g f5e4 c2c4:g e8e7 b1c3:g c8g4 g5f3:g g4f3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 f2f3:g b8a6 h2h4:g d8b6 d1e2:g d4c3 e1d1:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b3 c6b4:g f1c4 b4c6:g d1e2
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g c6d4 f3h4:g e8e7 h4f5:g e7e8 f5e3:g d7d5
+b e2e4 e7e5:t e1e2 f8c5:g e2f3 g7g5:g f3g4
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 b7b5:g h2h4 f7f6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f8a3 g2g3:g d8f6 f3d2:g a8b8 d2f3:g a3b4 g3g4:g b4a5 c1f4:g
+w e2e4:t f7f5 c2c3:g d7d5 d1g4:g e8d7
+w e2e4:t e7e5 d2d4:t b8c6 h2h4:g d7d6 g1h3:g c8f5 a2a3:g f5g6 f1d3:g
+w e2e4:t e7e5 d2d4:t d7d6 c2c4:g b7b6 g2g3:g d8e7 b2b4:g g8f6 d1d3:g g7g5 d3f3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 d8d5:g f3h4
+b d2d4 d7d5:t g1f3 e7e5:g c1h6 a7a5:g
+w e2e4:t e7e6 d1h5:g f8c5 h5f7:g e8f7 h2h3:g c5d4 b2b4:g d4c3 g2g4:g d8e8
+w e2e4:t b7b6 f2f4:g a7a6 g2g4:g e7e5 g1e2:g b8c6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g g7g6 d1d3:g f8a3 f3e5:g h7h5 d3e2:g f6e4
+b d2d4 e7e5:x h2h4 d7d5:g f2f3 f8a3:g b1c3 c8h3:g f3f4 d8h4:g g2g3 h3g4:g
+b e2e4 e7e5:t g1f3 d7d5:g h2h3 f8c5:g f3e5 b7b5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a5 d1c2:g b8a6 c2d2:g g7g6 f2f4:g
+w e2e4:t e7e5 g1f3:t f8b4 h2h4:g f7f5 f3e5:g g8h6 d1f3:g d8h4 c2c4:g h4f4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g8f6 d1f3:g f6d5 f3d5:g d8d5 f2f4:g d5e6 d4d5:g e6f5
+w e2e4:t f7f5 f2f3:g g7g5 c2c3:g g5g4 h2h4:g b8c6 e4e5:g a7a6
+w d2d4:t d7d5 c2c4:t c7c6 g2g3:g d5c4 c1g5:g g8f6 g5c1:g d8a5 c1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t h2h3 f8a3:g b5c6 g7g6:g b1c3 f6g4:g d2d4 a7a6:g
+b d2d4 g8f6:t f2f4 h7h5:g b2b3 e7e5:g a2a3
+b d2d4 g8f6:t c1e3 h8g8:g e1d2 f6g4:g g1f3 g7g5:g f3h4 c7c5:g
+w e2e4:t d7d6 c2c4:g b8c6 d1e2:g c6b8 g1f3:g g8f6 e4e5:g c7c5
+w e2e4:t e7e5 b1c3:t d8f6 g1e2:g b7b5 c3d5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8e7 b2b3:g f7f6 c2c3:g h7h6 c1a3:g e7d8 d2d3:g b7b6 d1d2:g a7a5
+b d2d4 d7d5:t c2c4 e7e5:g a2a4 c8h3:g a1a3 a7a5:g g2h3 g8h6:g c1h6
+b d2d4 e7e5:x b1c3 a7a5:g d1d2 f7f5:g g1h3 h7h5:g d4e5
+w e2e4:t f7f6 f1a6:g b7a6 d2d4:g h7h6 g1f3:g a6a5 b1c3:g c7c5
+w e2e4:t e7e5 f2f4:g g7g6 e1f2:g b7b5 a2a3:g a7a5 c2c4:g f8g7 f2e3:g d8h4
+w e2e4:t c7c5 d1e2:g f7f6 e2c4:g a7a5 e1d1:g f6f5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b2b3 f8d6:g c1e3 g8h6:g e3d2 e8g8:g g1h3 f7f5:g f2f4
+b e2e4 e7e5:t c2c4 c7c5:g d1f3 g8h6:g f1d3 b7b5:g h2h4 c8b7:g f3h5 b7e4:g d3e4
+w d2d4:t d7d5 c2c4:t a7a6 f2f3:g f7f6 c4c5:g g8h6 e2e4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t c8g4 a3b4:g g4e6 e1e2:g f7f5 e2e3:g f5f4 e3d3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 b2b4:g g5g2 f3g1:g g2g6 d1f3:g e8e7 f3f7:g g6f7 a2a3:g
+w e2e4:t g7g6 f2f4:g f7f6 d2d4:g h7h6 h2h4:g
+b e2e4 e7e5:t f1e2 c7c5:g f2f4 b7b5:g g1f3 a7a5:g b1c3 f7f5:g
+b e2e4 c7c5:t g1f3 h7h5:g f3d4 c5d4:g f2f3
+w e2e4:t e7e5 d2d4:t f8c5 d1f3:g c5b4 e1d1:g a7a5 c1f4:g c7c6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 d8f6:g d1d4 a7a6:g e5f6 g8f6:g d4d8
+w e2e4:t e7e5 g1f3:t f7f5 f3e5:g d7d6 b2b3:g d6e5 f1b5:g
+w e2e4:t c7c5 d2d4:t f7f5 e1d2:g h7h5 d2e3:g h5h4 d1d3:g h8h7 a2a4:g e7e6 g2g4:g
+b e2e4 e7e5:t g1h3 b8c6:g c2c4 d8f6:g d2d4 f6f5:g d4e5 f5e4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b6 g1f3:g c8h3 e1e2:g h3g2 d1a4:g d8d7 b1c3:g
+w e2e4:t e7e5 g1f3:g f8e7 f1d3:g a7a5 g2g4:g b8c6 d3a6:g g8f6 f3e5:g
+b e2e4 c7c5:t b2b3 f7f6:g f2f4 b7b6:g h2h3
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 d8d6:g b2b3 d6e6:g d5d6
+b d2d4 d7d5:t c2c4 e7e5:g b1d2 d5c4:g d2c4 c7c5:g g2g3 d8d5:g c4d6 d5d6:g g1f3
+w d2d4:t c7c6 e2e4:g e7e5 c1d2:g g8f6 g1f3:g f8a3
+w e2e4:t e7e5 g1f3:t b8c6 h2h4:g c6a5 f1d3:g c7c5 b2b4:g f7f5
+w e2e4:t g7g6 f2f4:g e7e6 d1e2:g c7c5 g1h3:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1f4 e8e7:g e2e3 b8a6:g e3e4 b7b6:g f4h6 d4d3:g
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 h7h6:g e1d2 b8a6:g h2h4 e7e5:g d4c5 a6c7:g d1e1
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c6 e4e5:g b7b5 f1b5:g f8d6 c2c3:g d8c7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 f8d6:g e2e4 d6e5:g d1d2 d8e7:g
+w d2d4:t d7d5 e2e4:x d5e4 d1f3:g c8g4 c2c4:g e7e5 f3f7:g e8f7 f1d3:g
+w e2e4:t c7c6 d2d4:g d7d5 g1h3:g c8d7 c1h6:g d8b6 h6d2:g e8d8 d1g4:g
+w e2e4:t e7e5 f2f4:x d8h4 e1e2:g f7f6 g1f3:g g7g6 h2h3:g f8d6 c2c4:g h4h3 g2h3:g f6f5
+b e2e4 d7d5:g d2d3 c8f5:g e4f5 b7b5:g h2h3 d5d4:g
+w e2e4:t g7g5 e1e2:g g8h6 e2e3:g h8g8 f2f4:g
+w e2e4:t e7e5 f2f4:g f8e7 g2g3:g e7g5 f4g5:g d7d6 b1c3:g g8h6 b2b4:g b8a6 g1e2:g
+w e2e4:t b8a6 d1h5:g e7e5 f1d3:g f8d6 g2g4:g d8g5 c2c4:g g5e3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8h4 d1b3:g f8a3 f1d3:g c7c5 g1f3:g g7g6
+w e2e4:t g8h6 b2b4:g f7f5 g1f3:g h6g4 c2c4:g b7b6 d1a4:g c8a6 a4d7:g
+w e2e4:t e7e5 b1c3:t d8h4 b2b3:g h4f2 e1f2:g d7d6 d1e1:g b7b5 f1b5:g e8e7 c3d5:g
+b e2e4 e7e5:t d1f3 c7c5:g f3f7 e8f7:g c2c4 h7h6:g d2d4 h8h7:g b1a3
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1e3 e7e5:g e3c1 g8e7:g b1c3 e5d5:g d1d2 f7f6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 f8b4:g d4f3 d8f6:g f3g1
+b e2e4 e7e5:t d2d4 a7a5:g c1d2 g7g5:g g1f3 g8e7:g
+w e2e4:t f7f6 d2d4:g e7e5 c1d2:g g8h6 c2c3:g f8a3 b2b4:g e5d4 g2g4:g h8g8
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f2f4 b8c6:g d1b3 g7g5:g b2c3 c6d4:g g1e2 h7h6:g f4f5 e7e5:g
+w e2e4:t e7e5 g1f3:t h7h6 g2g4:g c7c5 a2a4:g d8a5 f1g2:g b7b5 a4b5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3d4:g f8c5 d4f3:g f6g8 f3e5:g d8e7 f2f4:g c5d4
+b e2e4 d7d5:g d1g4 h7h5:g g4c8 b8c6:g c8f5 d5e4:g b2b4 d8d3:g f5c5 e4e3:g
+b e2e4 e7e5:t b2b4 h7h5:g f1d3 f8e7:g
+b d2d4 d7d5:t g1h3 h7h5:g f2f3 d8d6:g e2e3 d6a3:g g2g3 a3c3:g c1d2
+b e2e4 d7d5:g g1h3 b7b5:g e4d5 f7f6:g f2f3 d8d5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1e2 d5e3:g g2g3 h7h6:g h2h3
+w e2e4:t e7e5 c2c3:g f8d6 g2g4:g g7g6 g1f3:g
+b d2d4 g8f6:t c2c4 c7c5:g h2h4 b8a6:g h1h3 d7d5:g g1f3 d5c4:g b1c3 c8g4:g a1b1 g7g5:g
+w e2e4:t c7c5 d2d4:t c5d4 a2a4:g a7a6 g2g4:g d8a5 c2c3:g g7g5 d1e2:g a5d8 b2b4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1a4 f6d7:g e1d1 d5c4:g a4b4 f7f5:g f2f4
+b d2d4 d7d5:t c2c4 e8d7:g c1g5 a7a5:g d1a4 b7b5:g b1c3 g7g6:g g5f6 c7c5:g f6e7
+w e2e4:t g8f6 a2a3:g b8c6 f1c4:g b7b5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8g5 f3g5:g h7h5 b2b4:g h8h6 d1e2:g
+w d2d4:t d7d5 c2c4:t g7g5 g1f3:g f8h6 c1g5:g c7c6
+w e2e4:t e7e5 f2f4:x d8h4 e1e2:g b8c6 d2d4:g h4g4
+w e2e4:t b8a6 g1h3:g a6c5 e4e5:g c5e6 f1d3:g a8b8 d3g6:g g8f6 d1h5:g
+w e2e4:t c7c6 g2g4:g e7e5 f2f3:g h7h6 a2a4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 d7d5:g h5g5 d8d6:g g5d5 g7g6:g d5d4 d6h2:g g1f3 h2h4:g
+b e2e4 d7d5:g d1g4 b8d7:g f1b5 h7h6:g g4h3 d5d4:g a2a3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 b8d7:g c4c5 a7a6:g f3d4 c7c6:g f2f4 f8d6:g a2a3 h7h6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 g7g6:g b1a3 g8f6:g d2d3 h7h5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 b8c6:g c1f4 g7g5:g
+b e2e4 e7e5:t f2f4 d7d5:g g1h3 e8e7:g g2g4 e5f4:g b1c3 a7a6:g h3g1 b7b5:g
+w e2e4:t c7c5 b2b4:g d8a5 b4c5:g a5d8 h2h3:g b7b5
+b e2e4 d7d5:g e4d5 b7b5:g f1c4 c8e6:g c4f1 e6d5:g d1e2 a7a5:g
+w e2e4:t a7a6 f1d3:g e7e6 a2a4:g b8c6 e1e2:g f8a3 b1a3:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 c4a6:g c8g4 f3g5:g
+b d2d4 g8f6:t c1d2 b7b6:g g2g3 b8c6:g f2f3 d7d6:g d2h6 f6g8:g
+w d2d4:t d7d5 c2c4:t c7c5 c4d5:g g7g6 a2a4:g g8h6 d1d3:g c8h3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 c4b5:g g8h6 f3g1:g g7g5 d1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 f3e5:g b7b6 e5g4:g d7d6 c4d5:g c6b8 c2c4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 c3d4:g b8a6 c1e3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 c4f1:g g7g6 b2b3:g f7f6 h1g1:g f5e4 e1e2:g a7a5 c1a3:g b7b5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t a7a6 a3b4:g c8e6 b4b5:g d8d6
+w e2e4:t e7e5 g1f3:t g8e7 b1c3:g c7c6 f3e5:g h8g8 e5c6:g h7h5 h2h3:g d7c6 f1a6:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f8b4 c4d5:g b4c3 b2c3:g
+w d2d4:t b7b6 f2f4:g f7f6 c1e3:g a7a5 c2c3:g f6f5 g2g3:g a5a4 e3c1:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h5 f1b5:g g8f6 d1b3:g d8c7 c3d4:g c7a5 b1c3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8c5 d2d3:g d8f6 e1e2:g c7c6 d3d4:g h7h5 e4e5:g f6e5 d4e5:g c5e3
+b e2e4 c7c5:t c2c4 d8b6:g a2a3 b6a5:g d1f3 e7e6:g h2h4 b8a6:g f3f5 h7h5:g
+w e2e4:t a7a6 d2d4:g f7f5 a2a4:g g8f6 d1h5:g f6h5
+w e2e4:t e7e5 b1c3:t g7g5 d1e2:g f7f5 g2g4:g d8f6
+b e2e4 e7e5:t d1f3 d7d6:g d2d4 d6d5:g b1d2 h7h6:g b2b4 b8d7:g f3f7 e8f7:g
+w d2d4:t d7d5 c2c4:t d5c4 d4d5:g c8e6 c1f4:g d8d6 f4g3:g b8c6 f2f3:g d6g3
+b d2d4 e7e5:x a2a4 b8c6:g e2e3 g8h6:g c2c4 d7d5:g f1d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 c4f7:g e8f7 c2c4:g d7d5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t a7a6 d2d3:g b7b6 f3e5:g c7c5 d1f3:g
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 h7h6:g c3e2 g7g5:g h2h4 g5h4:g f3g1 a7a6:g h1h4
+b e2e4 c7c5:t d2d4 g8h6:g b1c3 c5d4:g g2g3 g7g5:g f1e2 f7f6:g e2f3
+b e2e4 e7e5:t b2b4 g8e7:g a2a4 b8c6:g g1f3 c6b4:g f1b5
+b e2e4 e7e5:t f2f4 d7d5:g f1b5 e8e7:g d1e2 c8f5:g b5c6 h7h5:g c6d5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b1c3 d7d5:g c3b5 a7a5:g c1g5 f6g4:g b5c7
+b d2d4 e7e5:x d4e5 d7d6:t f2f3 d6e5:g e2e3 f8a3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 f2f4:g b8a6 b1c3:g d7d5 c3d5:g c8h3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f5 b2b4:g f8d6 c1e3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h6 h2h4:g f7f5 e4f5:g b4b3 f2f4:g a7a5 a1a2:g
+w e2e4:t e7e5 f2f4:g f7f5 c2c4:g d8f6 b2b3:g f8d6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 f3h4:g c8f5 e1e2:g a7a5 e2f3:g f5e6 d1a4:g
+b d2d4 d7d5:t c1e3 g7g5:g a2a3 b7b6:g a1a2 f7f5:g e3f4 g5f4:g a3a4 b8c6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f7f5 f2f4:g a7a5 d1b3:g f8b4 b3b4:g b8c6 b4b7:g d5c4
+w e2e4:t e7e5 d2d4:g g8f6 a2a3:g f8e7 g1h3:g b7b5
+w e2e4:t f7f5 e4f5:g g7g6 b2b4:g g8h6 f1d3:g e8f7 h2h4:g
+w e2e4:t e7e5 g1f3:t d8h4 f3e5:g h4g3 d2d4:g g3f2 e1f2:g b8c6
+w e2e4:t e7e5 d2d4:t d8h4 c1f4:g f8b4 d1d2:g h7h6 f1c4:g c7c5 a2a3:g b4d2 b1d2:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 f8a3:g f4e5 e8e7:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 c8d7:g c1g5 d7h3:g c2c4 d8d5:g c4c5 d5e4:g e1d2
+w e2e4:t e7e6 f1c4:g f7f5 b2b3:g f5e4 c4e6:g g8e7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8c5 d2d3:g d7d5 e1e2:g
+b e2e4 e7e5:t f1b5 a7a5:g g1e2 f8e7:g d2d4 e5d4:g e2d4 e7b4:g e1e2
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 h7h5:g d4b3 e7e6:g b1c3 b7b6:g a2a4
+w e2e4:t e7e5 f2f4:x e5f4 d1h5:g g8f6 h5h6:g b8a6 h6f6:g f8c5 f1c4:g c7c6
+w e2e4:t e7e5 h2h4:g a7a5 f2f4:g f8c5 d2d4:g c5a7 f4f5:g a7b6 d4d5:g
+b d2d4 d7d5:t c2c3 c8d7:g d1a4 f7f5:g a4d7 d8d7:g h2h3 b7b5:g c1f4 a7a5:g
+b d2d4 g8f6:t e2e4 d7d6:g c1g5 c8h3:g d1d2 a7a6:g f1b5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1h6 f7f5:g b2b3 c8d7:g e1d2 d7c6:g h6f4 f8b4:g
+w e2e4:t d7d5 c2c4:g c8h3 d1h5:g h3g2 h5h7:g b7b5 f1g2:g
+b e2e4 c7c5:t d2d3 e7e5:g g1e2 d8a5:g b1c3 h7h5:g c1g5
+w e2e4:t g7g6 b2b4:g g8f6 h2h3:g e7e5 f1b5:g
+w e2e4:t b8a6 d2d3:g g8h6 c1f4:g d7d5
+w e2e4:t e7e5 d2d4:t d7d6 b1d2:g b8d7 a1b1:g g8e7 b2b4:g f7f5 f2f4:g d7b8
+w e2e4:t e7e6 g1h3:g c7c5 d1f3:g c5c4 b2b4:g d8g5 f3a3:g f7f6 h3g5:g
+b d2d4 d7d5:t g1h3 g7g5:g c1f4 g5g4:g c2c3
+b e2e4 e7e5:t f1d3 d8h4:g b1a3 b8a6:g b2b3 f8a3:g e1f1 a6b4:g c1a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 f3g1:g f7f5 d2d4:g g5e3 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5f2 e1e2:g c6d4 e2f2:g d8f6 d2d3:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8e7 c4d5:g b7b5 c3b5:g f6g8 d5e6:g c7c6
+b d2d4 g8f6:t c2c4 e7e5:g f2f4 c7c5:g f4f5 g7g5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g2g4 d8d7:g g1f3 g7g6:g b1d2 f7f6:g f3d4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8c5 c4f7:g e8e7 f2f3:g e7f7
+w d2d4:t d7d5 c2c4:t f7f6 g1h3:g c8f5 d1a4:g f5d7 c4c5:g d7a4 f2f4:g b8d7
+b e2e4 d7d5:g b1a3 b8c6:g b2b4 c8h3:g f1b5 e7e5:g f2f4 h3f5:g
+b d2d4 e7e5:x d4e5 b8c6:t c1e3 g7g5:g b2b4 f8b4:g c2c3 d7d6:g c3b4 c6b4:g e3a7 e8d7:g e5e6
+w e2e4:t c7c5 d2d4:t g7g6 c1d2:g d7d6 f2f3:g c8g4 h2h3:g g6g5 d2a5:g d8b6 h1h2:g g4h3
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 f8b4:g b1c3 b4c3:g d1d2 c7c5:g
+b d2d4 g8f6:t d4d5 b7b5:g g1f3 c7c6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1f4 b7b6:g f4h6 a7a5:g c3b5 c7c5:g
+w e2e4:t e7e5 g1f3:t g8f6 c2c4:g b7b6 f3h4:g f6d5 b2b4:g h7h6 h1g1:g d5b4
+w e2e4:t c7c5 c2c4:g g7g6 b2b4:g d8a5 b4c5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 d8h4:g g2g3 h7h6:g f1c4
+b e2e4 e7e5:t b1c3 g8f6:g f1c4 h7h5:g g1e2 h8h7:g f2f4 c7c6:g c4f7 e8f7:g
+w d2d4:t g8f6 b1c3:g h8g8 a1b1:g a7a6 f2f4:g
+b d2d4 e7e5:x g2g3 b8c6:g b2b4 b7b5:g e2e4 f8c5:g c1e3 h7h5:g
+w e2e4:t e7e6 f2f4:g d8g5 h2h3:g g5g2 f1g2:g h7h6 e4e5:g d7d6 a2a3:g h8h7
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t d1f3 f7f5:g h2h3 d5e3:g f3g4 h7h5:g f1a6 e3f1:g
+b d2d4 g8f6:t c2c4 c7c5:g g1f3 g7g5:g d1c2 c5d4:g e2e4
+w e2e4:t e7e5 f2f4:g g7g5 c2c4:g h7h5 a2a4:g a7a6
+w e2e4:t e7e5 a2a3:g d8h4 g2g4:g g7g6
+w e2e4:t f7f6 a2a4:g b8a6 c2c3:g e7e6 h2h4:g a6b4 d1b3:g b4d3
+b e2e4 e7e5:t f2f4 a7a5:g g2g3 f8d6:g e1f2
+w e2e4:t e7e5 d2d4:t g8e7 d1h5:g b8c6 d4e5:g g7g5 c1f4:g b7b5 h5h6:g c6a5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t g7g6 h1g1:g c6b8 c1f4:g f7f6 c4d3:g a7a5
+b d2d4 d7d5:t b1d2 e7e5:g c2c4 d8e7:g a2a4 c8f5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t g1f3 g4h2:g e2e4 h2f3:g g2f3 d8f6:g f1e2 c7c6:g d1d6 f6e5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g5g4 c2c3:g b8c6 d1c2:g g4f3
+b d2d4 g8f6:t g1f3 b7b6:g f3e5 c7c5:g b1c3 b8c6:g d4c5 c6d4:g e5g6 d4c2:g
+b d2d4 f7f5:g e2e4 f5e4:t a2a3 d7d6:g a1a2 g8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8c5 d4c5:g c6d4 f1d3:g h7h5
+w e2e4:t h7h6 b2b4:g h8h7 f1c4:g b7b6 c4d5:g
+w d2d4:t d7d5 e2e4:x e7e6 a2a3:g d5e4 c1g5:g d8d7 g5d2:g e4e3 f1c4:g d7d6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 d1a4:g e8e7 e2e3:g b8d7 a4a6:g b7b5 h2h4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8g4 g1f3:g g4d7 d1d3:g d7c6 f1e2:g d8d6 h1f1:g e8d8 d3e4:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 e5d4:g e2e3 f7f5:g d1f3 g8f6:g f3d1 f6d5:g f1c4
+w e2e4:t c7c5 d2d4:t h7h6 e1d2:g f7f5 e4e5:g h6h5 a2a3:g b8c6 g2g4:g h8h7
+b e2e4 e7e5:t g1f3 g8f6:t f1d3 f8b4:g c2c4 c7c5:g f3g5 b7b6:g h1f1 f6g4:g b1c3
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g f3g5 d7d6:g g5f7 b7b6:g d1d5 c8b7:g f7d6 e7d6:g d5d3 c6e7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b1c3 a6b5:g e1f1 a8a5:g c3b5 g8e7:g b5c3 a5a4:g d1e2 a4a2:g f3d4
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b7b6 d2d4:g d8h4 e1e2:g f8a3 d1d3:g a3c5 h1g1:g f7f5 d3a6:g
+w d2d4:t d7d5 c2c4:t d8d6 c1f4:g a7a6 d1d3:g h7h6
+b d2d4 d7d5:t e2e4 c8h3:g a2a4 g7g6:g e4d5 h3g2:g d5d6
+b e2e4 c7c5:t d2d4 c5d4:g f1e2 f7f5:g d1d3 g7g6:g g1f3 e7e5:g
+w e2e4:t e7e5 g1f3:t g7g5 d2d4:g e8e7 b2b4:g b8c6
+b e2e4 d7d5:g g1f3 g7g6:g e1e2 c8f5:g b2b3 c7c5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d4 g8f6:g h2h4 h7h6:g c2c3 f6h5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t e4e5 d8c7:g c1d2 c3d2:g d1d2 e7e6:g d2e3 e8d8:g
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 c7c5:g b1c3 f8d6:g h1g1 f6e4:g a2a4 a7a5:g f3h4 d8f6:g b5c6
+w e2e4:t e7e5 g1e2:g d7d6 e2f4:g b7b5 h2h4:g c7c5 h4h5:g d8b6 b2b4:g c8d7
+b e2e4 e7e5:t g1h3 f7f6:g e1e2 h7h5:g f2f4 c7c6:g h3g1 f8d6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 g8h6:g d1a4 e7e6:g c1h6 d8f6:g b2b4 d4c3:g
+w e2e4:t f7f5 b2b4:g b7b6 h2h3:g g8h6 f2f3:g g7g6
+w e2e4:t e7e5 b1c3:t f8e7 e1e2:g e7d6 d2d4:g g8h6 g2g4:g
+b d2d4 g8f6:t c2c4 e7e5:g b2b3 h7h5:g c1d2 c7c5:g d4d5
+b d2d4 e7e5:x c2c3 b7b6:g a2a3 c7c5:g g1h3 f7f5:g a1a2 c8a6:g c1f4
+w e2e4:t e7e5 d2d4:t f8a3 c1e3:g a7a5 f2f3:g d7d5 f1b5:g e8e7 b5e8:g b8a6 d1e2:g
+w e2e4:t e7e5 g1f3:t h7h5 f3d4:g d7d6 d4c6:g b7b6 f2f4:g b8d7 d1h5:g g8f6 a2a3:g
+b d2d4 d7d5:t e2e3 c7c5:g d1d2 b7b5:g f1c4 a7a5:g d2a5
+w e2e4:t e7e5 g1f3:t f8a3 b1a3:g b8a6 g2g4:g b7b6 h2h4:g d7d5 a1b1:g
+w e2e4:t c7c6 f1e2:g d8b6 d2d4:g g7g5 c1f4:g e7e6 f4b8:g f8b4
+b e2e4 e7e5:t f2f4 b7b5:g d1f3 g7g6:g f3f2 g6g5:g f2e2 a7a5:g d2d4 e5f4:g b1a3
+b e2e4 e7e5:t g1f3 c7c5:g f3d4 c5d4:g f1e2 d8a5:g e2d3 a5d2:g e1d2 f7f5:g
+w e2e4:t e7e5 f2f4:g h7h6 g2g4:g d8e7 b2b3:g b8c6 f4e5:g h6h5
+w d2d4:t e7e6 a2a3:g f8a3 b2b4:g c7c5 f2f3:g d8f6 c1e3:g f6d8 b1a3:g
+b e2e4 e7e5:t a2a4 f7f5:g h2h4 h7h6:g f2f3 d8h4:g h1h4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b6 g2g3:g b6b5 f1b5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8a3 c1f4:g f7f5 d1d2:g
+w e2e4:t e7e5 g1f3:t d7d6 a2a3:g f7f6 f3g5:g d6d5 e4d5:g
+w e2e4:t e7e5 g1f3:t a7a5 f1e2:g h7h6 f3e5:g c7c5
+b d2d4 e7e5:x b2b3 f8c5:g d4e5 c5b6:g a2a4 d7d5:g c1e3
+b e2e4 d7d5:g f1c4 b7b5:g c4b5 c7c6:g b5e2 f7f5:g g1h3 b8d7:g e2f3 a7a5:g
+b d2d4 f7f5:g a2a4 c7c5:g d4c5 b7b5:g f2f4 a7a5:g c1e3 a8a7:g g2g4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1f3 d8f6:g f3b3 f8c5:g h2h3 c5a3:g g2g3 f6h4:g f1d3 c8h3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8d6 c1d2:g c3b2 g2g3:g d6c5 a2a4:g
+w e2e4:t d7d5 d1e2:g f7f5 e2b5:g b8c6 b5c4:g
+b d2d4 f7f5:g e2e4 f5e4:t h2h4 e4e3:g h1h2 e3f2:g e1f2 b8c6:g c1e3 c6d4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t d2d3 f6g8:g b1c3 f8b4:g a2a4
+b e2e4 c7c5:t d2d4 c5d4:t b1c3 d4c3:g c1f4 f7f5:g g1f3
+w e2e4:t c7c5 d2d4:t c5c4 a2a4:g c4c3 b1c3:g d8c7 c1e3:g g7g5 b2b4:g
+w e2e4:t g7g6 a2a4:g h7h6 b2b4:g e7e5 f1d3:g
+b d2d4 d7d5:t c1e3 c8e6:g d1c1 h7h5:g h2h3 e6h3:g
+w d2d4:t c7c6 e1d2:g g8f6 b2b3:g d7d5 b3b4:g
+w e2e4:t e7e5 d2d4:t e5d4 d1d4:g d7d6 d4d6:g c8f5 d6c6:g b8d7 c6h6:g f5g6
+b d2d4 g8f6:t c2c4 c7c5:g g2g3 d8a5:g c1d2
+w e2e4:t c7c5 e4e5:g h7h5 d1h5:g d8b6 b1a3:g b6h6 h5f3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c5 c1h6:g g8f6 h6g7:g b7b6 d1h5:g
+w e2e4:t e7e5 f2f4:g g8h6 c2c3:g a7a6 f1b5:g d8f6 f4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f3d4:g d8h4 c2c4:g e8e7 d4b3:g c6b4 a2a3:g h4f2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t g2g3 f8d6:g f3e5 g8f6:g b1a3 e8e7:g e5c6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c7c5:g g1e2 b8c6:g e6f7 e8e7:g h2h4 e7f7:g d2d4 h8g8:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t e8e7 f1b5:g g8h6 g2g3:g c7c6 d1e2:g d8a5 e1d1:g h6g4
+w e2e4:t b7b6 d2d3:g d7d6 b1d2:g h7h5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4e6:g d7d5 c2c4:g
+b d2d4 g8f6:t c2c4 d7d6:g d1a4 b7b5:g h2h3 c8h3:g c1g5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c5 a2a3:g b8c6 d2d4:g c6e7
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d4d5 c7c5:g f1a6 b7a6:g g1f3 g7g5:g c3e4 f6h5:g e4c3
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 c6d4:g c2c4 d7d6:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t d8d4 f2f4:g d4d5 a4b5:g d5g2
+b d2d4 d7d5:t g2g4 c8e6:g e2e4 g7g5:g c1f4
+w e2e4:t b8c6 g2g4:g h7h5 b1a3:g d7d5 g4h5:g c6a5 d2d4:g a7a6
+b d2d4 f7f5:g d1d2 e7e5:g d2c3 g8f6:g b2b4 c7c6:g g2g3 b7b6:g c1e3 a7a5:g c3c6
+w e2e4:t c7c5 b2b4:g f7f6 e4e5:g f6f5 g1f3:g a7a6
+w e2e4:t b7b5 b1c3:g e7e5 f2f3:g f7f5 c3a4:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 b7b5:g a2a4 b5c4:g h2h3 h7h5:g d2d4 c7c5:g b1d2 e8d7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 c4e6:g g8e7 f3e5:g e7d5 e1e2:g f6f2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 e1e2:g f8a3 c2c3:g g7g5 b2a3:g a7a6 a3a4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g8f6 g2g3:g g5h4 f3h4:g a7a5 d2d3:g f8b4
+b d2d4 g8f6:t c2c4 c7c5:g f2f3 h8g8:g b1d2 b7b6:g h2h3 g7g5:g a2a3 h7h5:g d1b3 c5d4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c8h3 f1a6:g f6g8 g2g4:g f7f6 e1e2:g b8d7 d4d5:g
+b d2d4 g8f6:t c2c4 e7e5:g c1g5 f8d6:g g5h6 e5d4:g
+b e2e4 e7e5:t d2d3 h7h5:g g1e2 h8h6:g c2c3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 f6g8:g b1a3 f7f5:g c1h6
+w e2e4:t c7c5 b2b4:g g7g6 g1f3:g d7d6 f1a6:g c5b4 a6f1:g b8c6 e4e5:g b4b3 a2b3:g c8d7
+w e2e4:t e7e5 b2b4:g c7c6 f2f3:g f8d6 f1d3:g f7f5 g2g4:g f5e4 a2a4:g
+w e2e4:t a7a6 g2g4:g d7d6 d1e2:g e8d7 e2c4:g h7h5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g b1c3 b7b5:g d1a4 b5a4:g a1b1
+b e2e4 c7c5:t b2b4 c5b4:g b1a3 e7e6:g f1b5 b8c6:g e1f1 g7g5:g a1b1 g8f6:g b5a4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b6 b1c3:g f8b4 f3g5:g b4e7
+w e2e4:t e7e5 g1f3:t f8c5 f1e2:g c5f2 e1f2:g d7d5 h2h4:g
+b d2d4 f7f5:g e2e4 e7e5:g h2h4 d7d5:g c2c4 f8a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 h2h4:g c6b4 h1g1:g c7c5 g2g4:g b4d3 c2d3:g d7d5 b2b4:g
+w d2d4:t d7d5 c2c4:t e7e6 d1a4:g b8c6 g2g4:g c8d7 a4c6:g d5c4 f1g2:g f8b4 e1f1:g
+b d2d4 g8f6:t c2c4 d7d5:g a2a4 h7h6:g c1h6 g7h6:g g1f3 d8d7:g b2b3
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d5 e3e4:g d5e4 c1e3:g e4c6 a2a4:g e8d7 f2f4:g c6g2 a4a5:g
+w d2d4:t d7d5 e2e4:x g8h6 f1a6:g c8h3 g1h3:g e7e6 b2b3:g d8g5 e4d5:g g5d2
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 g8h6:g f1e2 f7f5:g b2b3 d8g5:g c2c4 f8a3:g h2h4
+b d2d4 g8f6:t c2c3 c7c5:g d1c2 d7d5:g a2a3
+w e2e4:t e7e5 g1f3:t b7b6 b1c3:g c7c5 b2b4:g f8e7
+w e2e4:t e7e5 g1f3:t a7a5 a2a4:g f8e7 b1a3:g h7h5 c2c4:g h8h7 h2h3:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8g4 d1g4:g f7f5 h2h4:g d8d4 g1h3:g d4e3 f2e3:g f5g4
+w e2e4:t e7e5 f2f4:g b8c6 f1d3:g e5f4 c2c3:g d8h4 g2g3:g
+w e2e4:t e7e5 g1f3:t h7h5 d2d4:g f8a3 b1c3:g f7f5 c1h6:g c7c5
+b d2d4 e7e5:x d4e5 d7d6:t c1e3 c8d7:g f2f4 g8e7:g h2h4 d7c8:g g1f3 c8e6:g e3c1 d6e5:g
+w e2e4:t e7e6 d1f3:g g8f6 g2g4:g f6g8 f3b3:g g8f6 f1a6:g
+w e2e4:t e7e5 g2g4:g f8e7 d1f3:g g7g5 h2h4:g h7h5 f3e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 c4f7:g e7f7 c2c3:g e8d8 h1f1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3g1 d7d6:g g1e2 g7g6:g e2g3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e1d2 d8d5:g d2e1 d5a5:g b2b4 c7c5:g c1e3 b8a6:g
+w e2e4:t e7e5 f2f4:g d8h4 g2g3:g c7c5 c2c4:g
+b e2e4 e7e5:t b1a3 g7g5:g f2f4 d7d6:g f4e5 g8f6:g d1h5 f8g7:g
+b e2e4 e7e5:t g2g3 b7b6:g b2b3 g7g5:g h2h4 c7c6:g d2d3 f8e7:g d3d4 c8a6:g
+w d2d4:t c7c6 b2b4:g f7f5 a2a4:g g7g5 e2e3:g d7d6
+w e2e4:t e7e5 g1f3:t d8f6 g2g4:g f8b4 c2c4:g b7b6
+b d2d4 e7e5:x d4e5 b8c6:t c1g5 d8f6:g e5e6 f6b2:g h2h3 b2b5:g g5f6 f7e6:g
+w e2e4:t g7g5 b2b4:g e7e5 f2f4:g f8h6 d2d4:g g8f6 f4g5:g e5d4
+b e2e4 d7d5:g e4d5 d8d5:g f1b5 b8c6:g b1a3
+w e2e4:t e7e5 g1f3:t d8h4 d2d3:g f8b4 d1d2:g
+b d2d4 g8f6:t c2c4 e7e6:g b2b3 f8b4:g b1d2
+b d2d4 d7d5:t e2e4 d5e4:g c2c3 c8h3:g d4d5 c7c6:g d1b3 c6d5:g c1e3
+w d2d4:t d7d5 g2g3:g c8g4 a2a4:g e7e6 f2f3:g g4h5
+w e2e4:t h7h6 f1c4:g h8h7 c4d5:g c7c5 b2b4:g d8c7 d5c6:g g8f6 b4c5:g c7d8
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f7f5:g f1a6 d8f6:g a1b1 g8h6:g e4f5 c6d4:g d2d3 f8a3:g
+b d2d4 f7f5:g b2b4 d7d6:g c1a3 e7e5:g g1h3 a7a5:g
+b e2e4 e7e5:t d1g4 g7g6:g d2d4 f7f5:g
+b e2e4 c7c5:t g1f3 d7d6:t h1g1 g7g5:g g2g3 a7a5:g f1h3 a8a7:g b1a3 b7b6:g c2c3 a7b7:g h3f5
+w d2d4:t h7h6 g2g4:g f7f5 f1g2:g b7b6 h2h4:g f5g4 c1g5:g h6g5
+w e2e4:t f7f5 b1c3:g c7c5 d2d3:g d7d5 d1e2:g b7b6 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 f8c5:g h2h4 a7a5:g h1g1 g8f6:g b2b3 h8g8:g
+b d2d4 f7f5:g c2c4 b7b5:g c1e3 g7g6:g g1h3 g8h6:g h3g1
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b2b4 f8b4:g d1g4 b8a6:g g1f3 b4d2:g e1d1 b7b5:g g4g5
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 f8a3:g c2c4 a3b4:g d4b3
+w e2e4:t a7a5 g2g3:g d7d6 f1b5:g b8d7 d2d3:g a8a7 c2c3:g
+b d2d4 e7e5:x c1d2 f8d6:g e2e4 c7c5:g e1e2 g8h6:g d1c1 f7f6:g
+b e2e4 d7d5:g d1e2 c7c5:g b2b3 d5e4:g d2d4 a7a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 d1c2:g g8h6 e1e2:g e7e5 c2b3:g f7f5
+w e2e4:t c7c5 h2h4:g h7h6 f2f4:g c5c4 f1c4:g
+w d2d4:t c7c5 g2g4:g g8f6 c2c4:g b8a6 e2e4:g h8g8 e1d2:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e8e7 c1f4:g e7e8 h2h3:g g8f6 f4e5:g h7h5 g2g4:g c7c5 d1d3:g
+w d2d4:t g7g5 d1d3:g d7d5 d3h7:g e7e5
+w e2e4:t e7e5 g1f3:t b7b6 c2c4:g d8f6 h2h3:g f8c5 f3d4:g a7a5 g2g4:g c5b4
+w e2e4:t d7d5 d1g4:g b8d7 d2d4:g a7a5 h2h4:g e7e5 h4h5:g
+b d2d4 g8f6:t c2c4 f6h5:g d1c2 f7f5:g c2c3 e7e6:g g1f3 e8f7:g c1d2 f8b4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1d3 e4d3:g g2g4 f8c5:g c2c3 d8d6:g f3g1 b8d7:g d1e2
+w d2d4:t d7d5 c2c4:t f7f5 d1a4:g c8d7 a4d7:g d8d7 a2a3:g d7d8 b2b4:g d5c4 h2h4:g
+b d2d4 d7d5:t g1f3 f7f5:g f3e5 a7a5:g e5f3 e8d7:g b1d2 b8a6:g d2b1 g8f6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 d8b6:g c1f4 h7h5:g f1b5 g7g5:g c3e2 g5f4:g
+w e2e4:t f7f5 g2g3:g b7b6 f1c4:g f5e4 c4d5:g b8a6 d2d3:g c7c6 d5g8:g
+b e2e4 e7e5:t f2f4 d7d5:g f1e2 e5f4:g e4e5 c8e6:g c2c3 f8c5:g e2d3 c5g1:g d3h7 g1h2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g7g5 a2a4:g e7e5 c3d4:g f8g7 c1g5:g f7f6
+w d2d4:t d7d5 c2c4:t d5c4 d4d5:g b8a6 b1c3:g d8d5 g2g4:g d5g5 f2f4:g g5a5 b2b3:g a5c3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 g8f6:g e5f6 c8g4:g c1h6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 c2c4:g g5g4 d2d4:g g8e7 d1c2:g b7b5 c2c3:g h7h5 f3e5:g g4g3
+b d2d4 e7e5:x c2c4 g8f6:g b1a3 b7b5:g c4c5 h8g8:g c1e3 g7g5:g e3d2 h7h6:g
+w e2e4:t c7c5 d1f3:g a7a5 f3f7:g e8f7 f1c4:g
+b e2e4 c7c5:t h2h3 b8c6:g b1c3 c6a5:g b2b3
+w e2e4:t a7a5 d1f3:g b8c6 c2c4:g a8a7 b1a3:g c6b8
+w e2e4:t e7e5 g1f3:t g7g5 g2g3:g h7h6 c2c4:g d7d5 d2d4:g d8d7 e4d5:g e5e4 d1b3:g
+b d2d4 f7f5:g c2c4 a7a5:g b1c3 h7h5:g c3b1 c7c6:g f2f3 g7g5:g
+b e2e4 c7c5:t c2c4 f7f5:g b1a3 e7e5:g d1g4 d7d5:g f1e2 b7b5:g g4h4 f5f4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t h2h3 a7a6:g d1d4 f6d5:g c4d5 d8a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d5 c3d4:g f7f5 g1h3:g b7b5 g2g4:g e8f7 e4f5:g d8d6
+w d2d4:t d7d5 c2c4:t a7a5 c1h6:g f7f6 d1a4:g
+w e2e4:t e7e5 d2d4:t c7c5 b1a3:g g8f6 d1e2:g f6d5 d4c5:g d5f6 e2d1:g d8e7 d1h5:g f6d5
+w e2e4:t e7e5 g1f3:t c7c5 f3g5:g g7g6 c2c4:g d8a5 g5e6:g a5c7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8h6 h2h4:g f7f5 f2f4:g b8a6 d1d4:g b7b5 f1b5:g f5e4
+b e2e4 e7e5:t f1b5 g8h6:g b5c4 b7b5:g c2c3 b5c4:g a2a3 e8e7:g f2f3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 d8e7:g c4f7 e7f7:g d1h5 e8d8:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d8h4 d1h5:g c8d7 h5f7:g e8f7 b1c3:g d7h3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t e7e5 c3b1:g d8d6 e1d2:g a7a6 b2b4:g e5d4 f1e2:g g8h6
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 c7c5:g d1g4 b8c6:g g4f4 d8b6:g
+w e2e4:t d7d6 g2g4:g c8d7 b1c3:g d6d5 g4g5:g d7a4 c3a4:g
+b e2e4 d7d5:g c2c3 e7e6:g f1b5 c7c6:g b5a4 d8f6:g a4c6 b8c6:g b2b3 c6e5:g
+w e2e4:t e7e5 g1f3:t d7d5 a2a3:g d8h4 e4d5:g c8f5 b2b4:g f8d6 f1b5:g b8c6
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3d5 f6g4:g d5f6 g4f6:g c1e3 f8d6:g b2b4 f6e4:g
+w d2d4:t d7d5 c2c4:t a7a6 g1f3:g d8d6 b2b4:g d6f4
+b d2d4 f7f5:g d1d2 a7a5:g d2a5 g7g5:g c1f4 h7h5:g a5b4 e7e5:g f4e3 e5d4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 f3d4:g e8e7 c1g5:g g8f6 a2a3:g b7b5 c2c3:g h7h5 b2b4:g c8b7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b8a6 a3a4:g d7d5 f2f3:g c8g4
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 f6g8:g c1f4 a7a5:g b5b6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e1d2 a7a6:g b1a3 f8b4:g d2c2 b4d2:g b2b3 g8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f3d4:g g8h6 b1c3:g d8h4 g2g4:g h4g4 b2b4:g f8d6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f3e5 f8b4:g b1c3 d4c3:g e5d7 c3b2:g d1d2 b4d2:g c1d2 b2a1q:g
+b e2e4 c7c5:t f1e2 d7d5:g e2f1 c5c4:g g2g4 a7a5:g g1f3 e7e5:g e1e2 a8a7:g
+w e2e4:t e7e5 g1f3:t d8e7 d2d3:g g8f6 a2a4:g b7b5 b1d2:g
+b e2e4 c7c5:t g1f3 d7d6:t b1a3 a7a6:g f1b5 b8c6:g b5d3 g7g6:g a1b1 c5c4:g d3e2 f7f5:g
+b e2e4 e7e5:t g1f3 d7d5:g f3d4 b7b5:g d4b3 b5b4:g e4d5 g8f6:g
+b d2d4 f7f5:g b1d2 b7b5:g f2f3 a7a6:g c2c3 d7d6:g a1b1
+w e2e4:t h7h6 f1b5:g h6h5 d1g4:g b8c6 g4g5:g f7f6
+b e2e4 d7d5:g c2c3 b7b6:g f1d3 e7e6:g d3c4 d5e4:g h2h4
+b d2d4 d7d5:t d1d2 b7b6:g d2c3 g8h6:g g2g3 a7a5:g
+w e2e4:t e7e6 b2b4:g f8b4 a2a4:g e6e5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d6 f1c4:g b8a6 c1e3:g c8e6 f2f3:g f7f6
+w d2d4:t d7d5 c2c4:t d8d7 c4c5:g e7e5 h2h3:g c7c6 e2e3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8a6 d1g4:g c8e6 g4h4:g e6c8 h4h7:g c8g4 c1e3:g
+w d2d4:t c7c6 f2f4:g e7e6 b1c3:g g8h6 c3a4:g h6g8 c1d2:g d7d5 a4c5:g
+w e2e4:t e7e5 g1f3:t b7b5 f3h4:g h7h6 c2c4:g f8c5 f1d3:g
+w e2e4:t e7e5 f2f4:g f7f5 d1e2:g e5f4 b1a3:g f5e4 d2d3:g f8a3
+w e2e4:t e7e5 f2f4:x f8a3 b1a3:g g8h6 b2b4:g f7f6 c2c3:g h6g4 d1g4:g b7b5 g4h5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g5g4 f3g5:g f8c5 d1f3:g c5a3 b2a3:g b7b5 f3b3:g g8h6 g5h7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 d8e7:g f3g5 e7g5:g b5e2 f5e4:g c3d5 g5g2:g d5f4
+w e2e4:t d7d6 g1f3:g b7b6 d2d4:g e8d7 c2c4:g e7e6 b2b4:g g7g5
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t a2a3 c8f5:g a3a4 d8d6:g c2c4 g7g5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1d2 d7d5:g d1f3 b7b6:g d2c1 g8f6:g f1b5 b8c6:g b1c3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:g f8c5 d4c5:g c6b8 c1g5:g h7h6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8e7 c2c4:g f7f5 a2a4:g g8f6 f3g5:g h8f8 g2g3:g f6e4
+b e2e4 c7c5:t d1g4 b7b6:g f1b5 f7f5:g b5d7 c8d7:g g4g7 f5f4:g g1h3 e7e5:g
+w d2d4:t f7f6 d1d3:g a7a5 g1f3:g f6f5 d3e3:g h7h5 h2h4:g
+w e2e4:t e7e5 g1f3:t d8h4 a2a4:g g8h6 g2g4:g h6g8 c2c4:g d7d5 d2d3:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 b7b5:g e5f3 d8e7:g d2d3 e7e4:g d1e2 e8e7:g c1e3 e4h4:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b3:g c6d4 d1e2:g h7h6 f3d4:g e5d4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 c4f7:g e8f7 b1c3:g
+w e2e4:t e7e5 g1f3:t f8d6 d2d4:g b8c6 h2h3:g d6e7 b1d2:g e7c5 d2c4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 g1f3:g d5c4 d1d3:g b7b5 a2a3:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1b3 b7b6:g a2a4 f8a3:g b3d1 c8d7:g d1d3 h8g8:g d3d1
+b d2d4 d7d5:t c1f4 a7a5:g f4c7 a8a6:g h2h3 c8e6:g c7f4 f7f6:g d1c1 g7g5:g
+b e2e4 c7c5:t g1h3 g7g5:g d2d4 b8c6:g
+b e2e4 d7d5:g e4d5 g8f6:t g2g3 h7h5:g g1e2 c8f5:g f2f3 f6d5:g f1h3 a7a5:g h1f1
+b d2d4 g8f6:t c2c4 e7e5:g e2e3 h7h6:g b1d2 f8a3:g a1b1 a3e7:g d1h5 f6e4:g h5h6 e4d2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g e5d4 g2g3:g f6e4 f3g5:g d4d3 c4b3:g h8g8 d1f3:g
+w e2e4:t e7e5 g1f3:t h7h6 f3e5:g b8a6 g2g4:g b7b5 b1c3:g a6c5 a2a4:g c5d3 e5d3:g f8a3
+b d2d4 f7f5:g e2e4 f5e4:t g1f3 d7d5:g f1e2 b8a6:g c2c4 e4e3:g c1e3 e8d7:g e3g5
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 c8g4:g c2c4 d8h4:g
+b d2d4 d7d5:t b1c3 f7f5:g a2a3 a7a6:g b2b4
+b e2e4 e7e5:t g1f3 g8f6:t c2c3 c7c5:g f3d4 h7h6:g f1b5 f6g4:g b5d7 d8d7:g
+w e2e4:t b8c6 g1h3:g f7f5 f1d3:g c6d4 c2c3:g d4f3 g2f3:g a7a6 h3f4:g h7h5
+b d2d4 g8f6:t g1h3 f6d5:g h3g1 d5e3:g c2c3 e3c2:g
+b d2d4 d7d5:t g1f3 g7g5:g e2e4 b8c6:g f1c4 b7b5:g h2h3 c8h3:g e4e5 h3c8:g c1f4
+b e2e4 e7e5:t a2a3 b7b6:g g1e2 d8h4:g e2g1 b8a6:g f1a6 h4h6:g a6c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 b2b4:g d7d6 c4b5:g c8d7 b1c3:g f7f5 b5a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8c5 f3d4:g c5d6 a2a4:g f5e4 c1g5:g d6f8 c4d5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f5 c3a4:g b8c6 d4d5:g c6e5 d1d3:g c8e6 h2h3:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 b7b6:g d3e2 b8c6:g g1f3 e7e6:g f3e5 f7f5:g e2d3 a7a5:g
+w e2e4:t e7e5 g1f3:t g8e7 d2d4:g a7a6 b2b4:g f7f5 f3g1:g d7d6 a2a4:g e5d4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t a7a5 c4f7:g e8f7 d2d4:g b8a6 e1f1:g f7g6
+b e2e4 d7d5:g d2d3 f7f5:g f2f3 e8f7:g c1f4 f7e6:g e1d2 f5e4:g h2h4
+w e2e4:t e7e5 g1f3:t f8c5 c2c4:g c5f8 f1d3:g
+b e2e4 e7e5:t a2a4 c7c6:g g1h3 b7b5:g g2g3 f8a3:g f2f4 b8a6:g b1c3 g7g5:g d1g4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g7g6:g d2d4 e5d4:g d1d2 f7f5:g d2f4 a7a5:g c4f7 e8e7:g
+b d2d4 d7d5:t c2c3 g8h6:g g1f3 e7e5:g e2e4 f7f6:g g2g3 b7b5:g
+b e2e4 e7e5:t g1e2 e8e7:g e2g1 f7f5:g h2h4 h7h5:g
+b e2e4 e7e5:t f2f3 d8g5:g d2d3 g5e3:g c1e3 d7d5:g
+b d2d4 d7d5:t c2c4 e7e6:t b1d2 d8g5:g f2f3 c7c5:g d1a4 b8d7:g a4d7 c8d7:g g2g4 g5g4:g
+b e2e4 c7c5:t g1f3 h7h5:g a2a4 a7a5:g f3g1 b8c6:g g1h3 b7b6:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5c4 d8h4:g b1c3 h4h6:g c4b3 h6e6:g d2d3 a7a5:g f3g1 f8c5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3b5 c7c5:g b2b4 e7e5:g f1d3 a7a5:g d4d5
+b d2d4 g8f6:t d1d2 e7e5:g g1h3 b8a6:g d4e5
+b e2e4 e7e5:t f1d3 f7f5:g f2f3 f8d6:g g1e2 c7c5:g
+w e2e4:t c7c6 e4e5:g b8a6 a2a4:g f7f6 f1a6:g d7d6
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g7g5:g e2e4 c8e6:g e4e6 f7e6:g f1b5 d8d7:g
+w e2e4:t g7g6 d1g4:g f8g7 g4g5:g g7b2 g5h4:g
+w e2e4:t e7e5 d2d4:t f7f6 b1a3:g e8f7 e1e2:g f8c5 g1h3:g f7e8 a3b1:g
+w e2e4:t a7a5 b2b4:g f7f6 g2g4:g a8a6 c1b2:g c7c6 b2e5:g d7d5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t g7g6 g5e6:g d7e6 b1a3:g f6e4 d2d4:g
+b e2e4 e7e5:t h2h4 f8a3:g h1h2 g8e7:g
+b e2e4 e7e5:t g2g4 a7a6:g d2d4 c7c5:g g1e2 d8h4:g a2a3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t e1f1 d8e7:g f3h4 f7f5:g b2b4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e7e6 e1f2:g c7c6 c3a4:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d3 g7g5:g d1e2 h7h5:g g2g4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3h4 f6h5:g h2h3 f7f5:g b5c4 c6e7:g d1h5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5d4 c4f7:g e8f8 f7d5:g c6a5 d5b7:g g8e7 b7a8:g c8b7 c1a3:g
+b e2e4 e7e5:t g1f3 d7d5:g f1d3 h7h5:g d1e2 d8e7:g e4d5 e7c5:g h1g1 h8h6:g d3f5 g8e7:g
+b d2d4 d7d5:t c2c4 e7e6:t h2h4 g8e7:g d1d3 h7h5:g a2a4 d8d6:g b2b4 a7a5:g c1e3 e7g6:g
+b d2d4 d7d5:t d1d3 b8d7:g h2h3 d7e5:g d3g6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 b8d7:g g1f3 a8b8:g b2b4 g7g6:g
+b e2e4 e7e5:t b1c3 g8f6:g e1e2 a7a5:g f2f3 d7d5:g e4d5 f8b4:g h2h4
+b e2e4 e7e5:t d1g4 f7f6:g c2c3 b7b5:g g4g7 f8c5:g a2a3 c5a3:g g1h3 f6f5:g
+w e2e4:t c7c6 g1f3:g b8a6 c2c4:g h7h5 e4e5:g
+b d2d4 d7d5:t b2b4 e7e6:g c1f4 f8c5:g d1c1 b8a6:g f4e3 h7h6:g b1a3 g7g5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8g5 b2b4:g g5g3 c1a3:g f7f6 f3h4:g g3h4 f1d3:g h4e4
+w d2d4:t d7d5 c2c4:t d5c4 g2g4:g e8d7 g1f3:g c7c6 f3g5:g c6c5 h2h3:g c5d4 g5f3:g g7g6
+b d2d4 d7d5:t e2e3 c7c5:g b1c3 c5c4:g f1d3 b7b6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 f7f5:g b1d2 c7c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 e8e7:g c4b3 g8f6:g g2g4
+w e2e4:t e7e5 f2f4:x g8e7 f1d3:g e5f4 b1c3:g g7g5 d1h5:g
+w d2d4:t d7d5 c2c4:t d8d6 c4c5:g d6d7 g2g3:g d7f5 e2e4:g c8e6
+w e2e4:t e7e5 f2f4:x d8e7 f4e5:g e7f6 d1f3:g a7a6
+b e2e4 c7c5:t f2f4 e7e5:g g1e2 g7g5:g g2g4 h7h6:g f4g5 f8e7:g
+w e2e4:t c7c5 b2b4:g g7g5 d2d4:g f7f6 g1h3:g
+b e2e4 e7e5:t f2f4 f8d6:g f4e5 b7b6:g g2g3 f7f6:g d1h5 g7g6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 b7b5:g c1d2 h7h5:g c3e2 g8f6:g g1h3
+b d2d4 d7d5:t c2c4 e7e5:g b1d2 c8f5:g f2f3 c7c5:g e2e4 d8g5:g c4d5 f5e4:g d5d6 g5e3:g
+w e2e4:t c7c5 b2b4:g c5b4 b1a3:g b7b5 c2c4:g f7f5 d1g4:g a7a6 g4g6:g h7g6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c1h6 g7g5:g h6g7 h7h6:g f3h4 d4d3:g g7h8
+w e2e4:t e7e5 g1f3:t g8h6 f1b5:g f8d6 e1e2:g
+w e2e4:t c7c6 f2f4:g b7b5 e1e2:g f7f6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c6 d1d4:g f8e7 f1c4:g e7h4
+b e2e4 c7c5:t g1f3 d7d5:g f1c4 f7f5:g b2b3
+b e2e4 c7c5:t d2d4 c5d4:t f1b5 d8a5:g c2c3 e8d8:g a2a4
+w e2e4:t e7e5 h2h4:g f8c5 f2f3:g d7d5 d1e2:g e8e7 f3f4:g c5e3 h4h5:g e3d4
+b d2d4 g8f6:t c2c4 c7c5:g d1d2 b7b6:g d4c5 b6c5:g b2b4 f6g4:g c1a3
+b d2d4 g8f6:t c1h6 g7g5:g h2h4 e7e5:g d4d5 e5e4:g a2a3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 c6b4:g h2h3 h7h6:g c2c3 g8f6:g d2d3 c7c5:g f3d4 b4d3:g e1d2
+b e2e4 e7e5:t g1h3 f8b4:g f1a6 h7h5:g a6d3 b4d2:g e1d2 d7d5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t d8d7 c3e4:g b8c6 c1d2:g g7g5 f1c4:g g5g4 e4d6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g8h6 d1g4:g h6g8 g4c8:g d8c8
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 e5d4:g f2f4 f7f6:g d1h5 e8e7:g b1a3 d4d3:g
+w e2e4:t c7c5 d2d4:t e7e6 f2f3:g d8c7 a2a4:g c7h2 c1f4:g
+b d2d4 f7f5:g a2a3 b7b5:g h2h4 b8c6:g b1c3
+w e2e4:t g8h6 d2d3:g d7d6 a2a4:g e7e5 c2c3:g h6g8 c1e3:g b8a6 d3d4:g c8h3
+w e2e4:t e7e5 f2f4:g g7g6 c2c4:g h7h6 g2g4:g b8c6 g1h3:g c6b4 b1c3:g c7c6 d1b3:g
+b d2d4 g8f6:t c1f4 h8g8:g f4d6 c7c5:g
+b d2d4 d7d5:t c2c3 e7e5:g e2e3 f7f5:g f1a6 b7a6:g e1f1 e5d4:g b2b3 f8d6:g
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 c6b8:g f1b5 f8a3:g b5c6 b7b6:g c6d5
+w e2e4:t g7g6 g2g4:g f7f6 f2f3:g c7c5
+w e2e4:t c7c5 b2b4:g c5b4 h2h4:g d8a5 g1e2:g a5f5 d2d3:g a7a6 e4e5:g
+w e2e4:t d7d5 g2g4:g h7h6 d2d4:g c8f5
+w e2e4:t e7e6 f1d3:g c7c5 f2f4:g d7d5 e4d5:g h7h5 g2g3:g d8b6
+w e2e4:t c7c5 a2a3:g a7a6 f2f4:g a6a5 c2c4:g g8f6 f4f5:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g b7b6 d2d3:g d8g5 d1a4:g g5g2 f3e5:g g2h3
+w e2e4:t e7e5 g1f3:t a7a6 f3e5:g c7c6 e5d7:g c8d7
+b e2e4 e7e5:t d1e2 f8e7:g e1d1 e7a3:g f2f4 g8f6:g e2d3 a3b4:g d3e3 e5f4:g
+w e2e4:t c7c5 e1e2:g d7d5 e2f3:g f7f5 f1a6:g b8a6 f3e3:g c8e6 b2b4:g a6b4
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 a7a5:g f3g5 g7g6:g c1e3 d7d5:g c3d5 f6d5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1f4 c7c5:g f4g3 c5d4:g g3h4 e4e3:g
+b d2d4 e7e5:x d4e5 g7g5:g c1e3 c7c6:g d1d6 f8h6:g
+w d2d4:t g8f6 c2c4:g g7g6 g1h3:g b8a6 g2g4:g d7d6 d1d2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b8a6 f3g5:g g8f6 g2g4:g c7c5 h4h5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c6 b2b4:g d8a5 b4a5:g h7h6 f2f4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 f1c4:g d8d5 c4d5:g c8f5 d5c6:g b8c6
+w e2e4:t f7f6 d1h5:g g7g6 f1c4:g c7c6 c4e6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8c5 d1a4:g c5d4 a4b3:g d4c5 f3d4:g b7b5
+w e2e4:t g8f6 g2g4:g e7e6 f1h3:g b7b6 h3g2:g d7d5 b1c3:g c8a6 d2d3:g e6e5
+w d2d4:t d7d5 c2c4:t d5c4 b1c3:g c8e6 g2g4:g g7g6 d4d5:g
+b d2d4 d7d5:t e1d2 e7e5:g b1c3 b8c6:g c3e4 d8h4:g d2d3 c8g4:g
+w d2d4:t b8c6 b1c3:g c6e5 c1d2:g e5f3 e2f3:g g7g6 g2g4:g
+b d2d4 d7d5:t e2e3 g7g5:g f1b5 d8d7:g b2b3 f8g7:g
+w d2d4:t d7d5 c2c4:t c8d7 f2f4:g f7f5 b2b4:g g8h6 c4d5:g d7c6 d1d3:g
+w e2e4:t d7d6 f1d3:g h7h6 c2c4:g c7c5 e4e5:g d8a5 b2b4:g a5a3
+b e2e4 e7e5:t g1f3 g8f6:t f3d4 c7c5:g f1e2 g7g5:g d4f5
+w e2e4:t e7e5 g1f3:t c7c6 g2g4:g d7d5 d2d4:g d5e4
+w e2e4:t c7c5 f1c4:g d7d5 c4d3:g d5d4 g2g3:g d8d7 c2c4:g b8a6 b2b3:g g7g6
+b e2e4 e7e5:t g1f3 g8f6:t b1c3 f6h5:g f1b5 g7g6:g b5f1
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t c7c5 b2b4:g a7a5 h2h4:g
+w e2e4:t e7e5 g1f3:t f8b4 d1e2:g d8f6 f3g1:g b4d2 e1d2:g h7h6 e2b5:g
+w d2d4:t d7d5 c2c4:t b7b5 f2f4:g a7a6 b1d2:g d5c4 d1c2:g f7f6 d2c4:g h7h6 c2b3:g
+w d2d4:t d7d5 c2c4:t f7f6 d1d3:g a7a5 b1c3:g h7h5 d3b1:g c8h3
+b e2e4 e7e5:t h2h3 f8e7:g d2d4 b8c6:g a2a3
+w e2e4:t e7e5 d2d4:t d8h4 d1d3:g h4h2 f2f3:g b8c6 e1f2:g c6d4
+w d2d4:t g8f6 c2c4:g g7g6 d1b3:g f6d5 c1f4:g
+b e2e4 e7e5:t f2f3 c7c5:g f1c4 b8c6:g c4d5
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 f7f5:g c1e3 f5e4:g e3a7 e4d3:g f3e5 g7g6:g f2f3 c6d4:g a7d4
+b d2d4 f7f5:g b1a3 g7g5:g h2h3 e7e6:g g1f3 b8c6:g b2b4 a7a5:g
+b e2e4 e7e5:t b2b3 h7h5:g c1b2 b7b5:g g1f3 c7c5:g a2a3 d7d5:g b2d4
+w e2e4:t c7c6 f2f4:g d8a5 e1e2:g h7h6 d1e1:g a5f5 a2a4:g f5f4 d2d4:g
+w e2e4:t f7f5 f1d3:g c7c5 g2g4:g d8b6 g1f3:g f5g4 h1f1:g b6a6 f1h1:g a6a4
+b d2d4 d7d5:t b1c3 g8h6:g a2a3 f7f5:g a1b1 b7b6:g c1g5 e8f7:g g5h4 b8d7:g
+w d2d4:t d7d5 c2c4:t d5c4 g1f3:g h7h5 e2e4:g b8d7 d1e2:g g7g5 g2g3:g d7c5
+b e2e4 c7c5:t d2d4 c5d4:t g1h3 d7d5:g e4d5 f7f5:g f2f4
+w d2d4:t e7e5 c2c3:g d7d6 a2a4:g f8e7 f2f3:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t h8g8 c3b1:g g8h8 b2b4:g f8b4
+w e2e4:t g8h6 h2h3:g d7d6 f1b5:g b8d7
+b e2e4 e7e5:t b1c3 d8f6:g h2h3 g8h6:g f2f3 a7a5:g c3b5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1a4 b7b5:g a4a5 a7a6:g a5b4
+w d2d4:t d7d5 c2c4:t e7e5 h2h4:g b7b6 a2a4:g d8g5 b2b4:g f8d6 c1e3:g g8f6 d1c1:g f6e4
+w e2e4:t e7e5 f2f4:g e5f4 b1c3:g f8d6 f1d3:g d6c5 d3e2:g c5g1 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6a5 f3e5:g d7d6 h2h4:g f7f6 e5d3:g c7c5 g2g3:g
+w e2e4:t c7c5 a2a4:g g7g5 g1f3:g d8b6
+w e2e4:t f7f6 b1a3:g f6f5 e4f5:g d7d6 a3c4:g
+b e2e4 e7e5:t f2f4 c7c5:g f4e5 f8d6:g d2d3 f7f5:g b1c3 d6e5:g c3d5
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 f7f5:g f1b5 d7d5:g b1c3
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b7b5 f3e5:g d8h4 g2g3:g f7f5 a2a4:g b5a4 d2d4:g
+w e2e4:t e7e5 g1f3:t f8a3 e1e2:g d7d5 e2e3:g a3d6 f3e5:g c8d7 h2h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 h1g1:g f6g4 a2a4:g a7a5 d2d3:g d8h4
+w e2e4:t e7e5 g1f3:t d8f6 e1e2:g f6d6 g2g4:g e8e7 b1a3:g d6f6 f3e5:g
+w e2e4:t e7e5 g1f3:t g7g6 d2d3:g f8a3 f3h4:g g8f6 g2g4:g f6h5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1e2 f7f6:g e2g1 c3b2:g d1f3 b2a1q:g b1a3 b7b5:g g1h3
+b e2e4 c7c5:t g1h3 h7h5:g b1a3 g8f6:g h3f4 d7d6:g f4h3
+w e2e4:t e7e5 g1f3:t f7f5 f1c4:g g8f6 e1g1:g f8a3
+b e2e4 e7e5:t g1f3 a7a6:g a2a4 d7d6:g d2d4 h7h5:g e1e2 b8c6:g f3e1 b7b6:g
+w e2e4:t e7e5 g1f3:t b8c6 h2h4:g d7d6 c2c3:g d6d5 b1a3:g d5d4 c3c4:g f7f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 d1e2:g h7h5 f2f3:g h5h4 e1d1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6a5 c4e6:g d7e6 e1f1:g c7c5 e4f5:g b7b5 d1e1:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6a5 f3e5:g h7h5 f1d3:g d8f6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g8h6 g1f3:g e7e6 b1c3:g f8d6 c3b5:g
+w e2e4:t h7h5 c2c4:g d7d5 d1b3:g c7c6
+w e2e4:t h7h6 h2h4:g e7e5 e1e2:g d8h4 f2f4:g f7f5 h1h3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8f5 c3b1:g f5e6 d1e2:g e6c4 d4d5:g c4e2
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g5 b2b4:g b7b6 d1e2:g f8d6 b1a3:g d6h2 e2c2:g d4c3 h1h2:g d7d6
+w d2d4:t d7d5 c2c4:t c7c5 d1c2:g b8d7 f2f4:g d7f6 g1f3:g c8d7 c2a4:g f6e4
+w d2d4:t b7b6 f2f4:g g8f6 c2c3:g g7g6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 f1c4:g f7f6 f2f4:g a7a5 c4e2:g g7g6 h2h3:g e8f7 b1c3:g d7d5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f4f5 d8h4:g e1e2 h4h5:g g1f3 b7b5:g d2d4
+b d2d4 g8f6:t b2b3 d7d5:g c2c4 e7e5:g d1c2
+w e2e4:t e7e5 g1f3:t f8a3 b1a3:g b8c6 a3b5:g g8f6 b5d6:g c7d6 g2g4:g e8g8
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8b4 f3e5:g b8c6 e5f7:g b7b6 d1h5:g c8a6 f1d3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1e3 d6h2:g f2f3 h2d6:g h1h7 d6a3:g h7h2
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g a8b8 d2d4:g g8h6 e5d7:g h6f5 b1d2:g d8g5 d7f8:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t h7h5 d1a4:g c8d7 c4d5:g f8c5 a4a5:g d7f5 a5a7:g d8c8 a7b6:g
+w e2e4:t b7b6 c2c4:g g7g5 d1e2:g b8a6 e4e5:g g8f6 g2g4:g f6d5 c4d5:g c7c6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 c4e2:g h7h6 f3d4:g e8d7 e2f3:g g4f5 c2c4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c7c5 a2a4:g e8d7 f1e2:g b8a6 e2g4:g e7e6 g4e6:g d7e6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5 e4d5:g f8e7 b1d2:g e7f6 b2b4:g a7a6
+w e2e4:t e7e5 d2d4:t f8c5 d4c5:g f7f6 f2f4:g
+w e2e4:t g8f6 h2h3:g f6d5 d1e2:g e7e6 e2b5:g d5f4
+b e2e4 e7e5:t c2c3 h7h5:g d1a4 f8b4:g d2d4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6e7 f3e5:g e7d5 e1d2:g d8h4 a2a4:g g7g6 e5c6:g d5b6
+b e2e4 c7c5:t g1f3 d7d6:t f1d3 g8f6:g c2c4 e7e5:g f3d4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 c1h6:g b7b5 d1d5:g g8e7 d5c6:g b8d7 c6f6:g d7b6
+w e2e4:t f7f6 f1a6:g f6f5 f2f3:g d7d6 a6b7:g h7h6 h2h3:g g7g6 e4f5:g g8f6
+w d2d4:t g8f6 f2f4:g c7c6 g1h3:g b7b6 h3f2:g h7h5 a2a4:g b8a6
+b e2e4 e7e5:t e1e2 h7h5:g f2f3 f8c5:g b2b4 c5e3:g e2e3
+b e2e4 e7e5:t d1e2 g7g5:g g2g3 f7f5:g e2h5 e8e7:g f1h3 d7d5:g f2f3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 f3e5:g d8e7 f1d3:g d7d5 g2g3:g a7a6 b2b4:g g7g5 d3a6:g
+w d2d4:t d7d5 c2c4:t c7c6 b2b4:g c8g4 e2e4:g g8f6 e4e5:g
+b e2e4 e7e5:t c2c4 h7h5:g f1d3 d7d6:g b1c3 c8e6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d6 a2a3:g c8e6 d4e5:g
+w d2d4:t d7d5 c2c4:t c8g4 h2h4:g g4h5 c4c5:g e8d7 d1b3:g g7g6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 h7h5:g d1a4 e7e5:g a4a5 g8f6:g
+b d2d4 g8f6:t c2c4 c7c5:g g1f3 d7d5:g f3g1 b8c6:g g1f3 f6g8:g h2h4 g7g6:g c4d5 c6a5:g
+w e2e4:t e7e5 g1f3:t g8f6 b1a3:g c7c6 d2d3:g f6e4 b2b4:g
+w e2e4:t e7e5 g1f3:t d8h4 f3e5:g g8f6 e5d7:g h4f4 d7c5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 h2h4:g b8a6 c3d4:g c7c3 c1d2:g g8h6 b2c3:g e8d8
+w e2e4:t b7b5 g1f3:g h7h6 e1e2:g c8a6 h2h3:g c7c6 c2c3:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d5 a7a5:g d5f5 e7e6:g f5a5 d8g5:g g2g4 f7f6:g a5b5 c3b2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c6 f3h4:g b8a6 c2c3:g f8e7 f1a6:g g7g6 h4g6:g h7h6
+w e2e4:t b8a6 d2d4:g e7e5 f1a6:g f8b4 e1f1:g b4e1
+w e2e4:t a7a6 d1f3:g c7c6 e4e5:g d8c7 f3f5:g b7b6 b2b4:g
+w d2d4:t b8c6 g1f3:g c6a5 d1d3:g h7h5 h2h4:g g8f6 f3g5:g f6g4 f2f4:g
+b e2e4 e7e5:t b1c3 g8f6:t d1f3 d7d5:g f3h3 d5e4:g h3h4 c8e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3d4:g f8b4 d4f5:g d7d5 h2h4:g b4c3
+b e2e4 d7d5:g e4d5 g8f6:t g2g4 d8d7:g f1h3 d7c6:g d5c6 c8e6:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1h3 e4e3:g f1d3 d8f6:g c2c4 e8d7:g d3f1 f6f4:g
+w e2e4:t d7d6 f1b5:g b8d7 e1e2:g d6d5 b5c6:g g7g5 d2d3:g f8h6 f2f4:g h6g7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1h6 a7a5:g a2a3 a5a4:g h6c1 b7b5:g g2g3 f7f5:g d1d4
+b e2e4 c7c5:t f1c4 b7b6:g d1f3 h7h5:g c4b5 g7g5:g
+b e2e4 e7e5:t g1f3 b7b5:g f3d4 f8d6:g d4f5 c8a6:g f5e7 d6c5:g
+w d2d4:t d7d5 c2c4:t b8a6 c1g5:g c7c5 g5d2:g f7f6 d2c1:g d8d6 d1d3:g
+w d2d4:t f7f6 c1d2:g g8h6 h2h3:g f6f5
+w e2e4:t c7c5 d2d4:t b7b6 d1h5:g c5c4 b1c3:g d8c7 a2a4:g e7e6 c1h6:g c7c6 h5f7:g
+b e2e4 d7d5:g d2d3 b8a6:g g2g3 g7g5:g b1a3
+b e2e4 e7e5:t f2f4 d7d5:g f1e2 c8h3:g f4e5 b7b5:g e2f1 h3g4:g e4d5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8h4 e1e2:g g7g6 f3e5:g h4f6 e5g6:g f8c5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8d6 f1b5:g d6e5 f3e5:g g8f6
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 a7a6:g c4d5 a6a5:g
+w d2d4:t d7d5 c2c4:g d5c4 f2f4:g b8c6
+b e2e4 e7e5:t g1f3 g7g5:g f3d4 e5d4:g h1g1 g8f6:g
+b e2e4 e7e5:t b1c3 g8f6:t g1e2 c7c5:g b2b3 h7h6:g e2f4 f6e4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 d1c2:g f6g4 c1f4:g b8a6 h2h4:g g4f2 f4e5:g d7d6
+w d2d4:t e7e6 g2g3:g g8e7 e2e4:g d7d6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g c6e7 f3g1:g a7a6 b2b4:g d7d5 e4d5:g b7b5
+b d2d4 g8f6:t c2c4 e7e5:g d4d5 g7g6:g a2a3 e8e7:g g1f3 c7c6:g e1d2 h7h5:g
+w e2e4:t e7e5 g1f3:t g7g6 g2g4:g g8f6 f1a6:g f6g8 h1g1:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f8b4 e2e4:g b4c3 e1e2:g g7g6 f2f3:g f6e4 b2c3:g e8f8 g5d8:g
+b e2e4 e7e5:t g1f3 b8c6:t h2h4 b7b5:g g2g4 g8f6:g f1g2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t a2a4 b7b5:g a1a2 d5c4:g b2b3 h7h5:g e1d2 g7g5:g
+b e2e4 e7e5:t c2c3 a7a6:g g2g4 g8e7:g b1a3 e7g8:g d1e2 b7b5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8e7 f1a6:g f7f5 g2g3:g g8f6 f2f4:g b7b6 b2b3:g e7b4
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8h6 c2c4:g g5h4 g2g4:g h6f8 f3h4:g d7d5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d7 d8d7:g e5e6 d7d4:g a2a4 h7h5:g e2e4
+b d2d4 f7f5:g d4d5 c7c5:g d1d4 b8c6:g c1d2 f5f4:g d5d6 d8c7:g d2f4 c5d4:g
+b e2e4 e7e5:t g1f3 g7g6:g e1e2 h7h5:g d2d4 f8e7:g d4e5 e7c5:g c1f4 a7a5:g g2g4
+w e2e4:t g8h6 d1f3:g h6g8 f3d3:g h7h6
+w d2d4:t b8c6 f2f4:g f7f5 c2c4:g a7a5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8h4 e1e2:g d7d6 d2d4:g c8h3 e2d3:g h3e6 h2h3:g
+w e2e4:t c7c5 d2d4:t f7f6 d4c5:g d8b6 d1d4:g
+w e2e4:t e7e5 d1h5:g f8e7 h5e5:g c7c6 e5e7:g e8e7 h2h4:g d8e8
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3g5 d4c2:g d1c2 c7c5:g c4b5 h7h6:g
+w e2e4:t d7d5 b2b4:g a7a5 c1a3:g b8c6 h2h4:g c8e6 e4d5:g
+b e2e4 d7d5:g f1e2 e8d7:g c2c4 a7a5:g g2g4 e7e6:g
+w e2e4:t e7e6 f2f4:g g8f6 e1f2:g d7d5 d1g4:g f8c5 f2f3:g g7g5 a2a3:g
+w d2d4:t c7c5 e2e4:g b8c6 a2a4:g c5d4
+w e2e4:t e7e5 f2f4:x d7d6 a2a4:g b8d7 d1h5:g d7b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8b4 c1e3:g b4c5 b1c3:g g7g5 d1d7:g e8d7 c4d5:g b8c6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b7b5 c2c3:g f8c5 h4g5:g c8a6 c3c4:g c5d4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 c4a6:g f8e7 c2c3:g c8d7 b2b4:g h7h6 a6f1:g d7e6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t e7e5 g1h3:g f8c5 h3g1:g c5d6 a2a4:g g8f6 e1d2:g b7b6 g2g3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b7b6 e1f2:g f8c5 d2d4:g c5f8 d4d5:g b8c6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8a6 b1c3:g c8f5 c4b5:g f5d7 b5d7:g
+b e2e4 e7e5:t b1c3 g8f6:t f2f4 h7h5:g f1e2 b8c6:g f4f5 e8e7:g e1f1 a7a5:g g1h3 a8a6:g
+b e2e4 e7e5:t d2d3 f8d6:g d1e2 g7g6:g c1f4 e5f4:g g2g4 b7b6:g
+w e2e4:t c7c5 d2d4:t f7f6 b2b4:g d8a5 e1e2:g a5a3 g2g4:g f6f5 d4c5:g f5f4 b1a3:g
+b d2d4 d7d5:t b1a3 a7a6:g a3b1 c7c5:g b1c3 d8d6:g b2b4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5 e4d5:g d8f6 c1h6:g e5e4 h1g1:g c6e7 c2c3:g a7a6 f3h4:g c8g4
+w e2e4:t h7h5 d1h5:g d7d5 e4d5:g c7c5 h5e5:g f7f5
+b e2e4 e7e5:t d1h5 b8c6:g f1d3 f8d6:g h5h7 d6f8:g h7g6 f7g6:g
+b e2e4 e7e5:t g1f3 b8c6:t h2h3 g7g5:g b1c3 f8e7:g f3h2
+b d2d4 e7e5:x e1d2 b7b5:g c2c4 b5b4:g b1c3 b8c6:g c4c5 d7d6:g c3b1
+b e2e4 c7c5:t d1f3 g7g6:g h2h3 d8c7:g f3e3 f8h6:g e3h6 e7e5:g f1c4 f7f5:g b1a3
+w d2d4:t d7d5 c2c4:t b7b5 d1a4:g f7f5 e2e4:g b8a6 e4d5:g a6b8 d5d6:g b8d7
+w e2e4:t c7c6 h2h4:g g8f6 d2d4:g f6e4 f1b5:g f7f5 d1g4:g
+w e2e4:t c7c5 d2d4:t b7b6 c1d2:g d7d5 f2f4:g e8d7 d4c5:g
+w e2e4:t c7c5 g2g4:g h7h5 f1c4:g a7a6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3e5 b7b6:g c4e6 d7d5:g e5c6 c8a6:g b2b4 f7e6:g d1f3
+w d2d4:t d7d5 c2c4:t f7f5 f2f4:g c8d7 b1d2:g g8f6 b2b3:g
+w e2e4:t b7b5 d2d3:g d7d6 a2a4:g c7c6 d3d4:g
+w e2e4:t e7e5 g1f3:t b8a6 f1d3:g g8h6 a2a4:g d8e7
+b e2e4 e7e5:t g1f3 d7d5:g f3g1 h7h6:g f2f3 h8h7:g d2d4 f8d6:g g1e2
+w d2d4:t b8a6 c1d2:g a6b8 g1f3:g f7f5 e2e4:g d7d6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 b2b4:g f6g8 d2d3:g c6d4 c3d5:g d4b5 d1e2:g c7c6
+b d2d4 d7d5:t c1d2 a7a5:g d2h6 c8f5:g h2h3 f5c2:g h1h2 b7b6:g d1d2 c7c6:g
+b d2d4 g8f6:t h2h4 d7d5:g c1d2 b8c6:g d2e3 c6b4:g e3h6
+b e2e4 d7d5:g a2a3 g7g5:g f1b5 d8d7:g b5c4 b7b6:g c4d3 g8f6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b8c6 f1a6:g g7g5 a3b4:g c6e5
+b e2e4 e7e5:t g2g3 b7b6:g h2h4 f8a3:g c2c4 d8h4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8c6 b2b4:g e7e6 f1e2:g e4e3
+w e2e4:t e7e5 d2d4:t f8c5 g1e2:g e5d4 b2b4:g d7d5 a2a4:g c7c6
+w e2e4:t b7b6 d2d4:g a7a6 f2f3:g d7d6 a2a4:g d8d7 d1d3:g
+w e2e4:t e7e6 h2h4:g f8c5 c2c4:g h7h5 a2a3:g g7g6 a3a4:g
+w d2d4:t d7d5 e2e4:x d5e4 c2c4:g h7h5 b1c3:g a7a5 a2a4:g c8f5 h2h4:g
+b e2e4 d7d5:g d1g4 g7g5:g e4d5 g8h6:g g4b4 c8f5:g
+w e2e4:t e7e6 f2f4:g d8h4 g2g3:g h7h6 g1h3:g b7b6 a2a3:g
+w e2e4:t g7g5 f2f4:g e7e6 d2d4:g g5f4 g1f3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 h7h6:g g1f3 b8c6:g c4f1 g8e7:g d5c6 d8d5:g
+b d2d4 f7f5:g e2e4 f5e4:t f1a6 b7b5:g g1h3 c7c5:g b2b4 d7d6:g b4c5
+w e2e4:t c7c5 d2d4:t d7d6 d1e2:g g8f6 c2c3:g f6d5 c1f4:g
+w d2d4:t d7d5 e2e4:x c8e6 c1h6:g b8d7 e4d5:g e6g4 b2b4:g d7f6 h6f4:g g4c8
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f3e5:g g5g4 e5f7:g b8a6 b2b4:g d7d6 d2d4:g
+w e2e4:t e7e5 d2d4:t c7c6 c1g5:g f8a3 g5d8:g b8a6 b1a3:g
+b e2e4 e7e5:t d1f3 a7a5:g c2c3 f7f5:g h2h3 f8c5:g f1d3 h7h5:g f3f5
+b e2e4 c7c5:t a2a4 g7g5:g g1e2 b7b5:g e2g1 b5a4:g f1d3
+b d2d4 d7d5:t c1e3 g8h6:g c2c4 b8c6:g d1a4 f7f6:g a4c6
+b e2e4 e7e5:t b1c3 g8f6:t d1f3 f6d5:g h2h4 b8a6:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t f7f5 e1e2:g d8d7 b1a3:g e8d8 d1c2:g d7d4 e3d4:g c4c3 b2c3:g
+w e2e4:t e7e5 d2d4:g e5d4 e4e5:g f8a3 f2f3:g a3b2 d1d3:g d8h4 e1d1:g
+w e2e4:t h7h6 g1f3:g g8f6 b2b3:g b8c6 f1e2:g b7b6 e1f1:g f6h7 e2a6:g e7e6
+b e2e4 c7c5:t d2d4 c5d4:t f1b5 f7f6:g d1d3 a7a6:g d3d1 e7e5:g d1g4
+w e2e4:t g8f6 f2f4:g h7h5 e1e2:g f6g4 g1f3:g g4f6 c2c4:g c7c5 d2d4:g
+w e2e4:t e7e5 g1f3:t f8d6 f3g5:g c7c6 g5f3:g d6f8 c2c4:g f8e7 d1a4:g
+w e2e4:t e7e5 f2f4:x g7g6 c2c4:g a7a6 b1a3:g f8a3 e1e2:g
+w e2e4:t d7d5 c2c4:g h7h6 d1a4:g b8c6 a4c6:g c8d7 c6d6:g d7h3 c4d5:g h3e6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 d1d3:g h7h6 c4d5:g d8d5 d3b5:g
+b d2d4 g8f6:t c1h6 e7e5:g b1d2 d7d6:g c2c4 f6d7:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f2f4 h7h5:g g2g4 b7b6:g f1e2 d5f6:g d1d3
+b e2e4 e7e5:t d1f3 f7f5:g f1d3 d7d6:g d3b5 c8d7:g b5c6 a7a5:g d2d4 d8g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a5 h1g1:g a8a7 c4e6:g a7a6 a2a4:g g8f6 e6f7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f7f6 e1e2:g g7g5 h1g1:g
+w e2e4:t e7e5 g1f3:t a7a5 f3e5:g d8g5 c2c4:g b8c6 h2h4:g c6d4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b8c6 d1g4:g a8b8 h2h3:g c8b7 h1h2:g c6d4 a4b5:g
+w e2e4:t b8a6 c2c3:g c7c5 b1a3:g h7h6 e4e5:g g8f6 a3b1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 h7h5:g b5c6 b7c6:g f3e5 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 f3e5:g e7f5 e4f5:g f8e7
+w e2e4:t e7e5 g1f3:t b8a6 d2d4:g c7c6 b2b4:g d7d6 a2a4:g
+b d2d4 d7d5:t c2c4 e7e6:t g1h3 g8e7:g e2e4 e8d7:g b1c3 d7e8:g c1g5 c7c5:g
+w e2e4:t g7g5 c2c4:g g5g4 g1h3:g b8a6
+b e2e4 c7c5:t g1f3 d7d6:t f1a6 c5c4:g h2h3 b7a6:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 f6d5:g g2g3 e7e5:g f2f4 d8f6:g c4c5 e5f4:g g1f3 f8c5:g
+w d2d4:t d7d5 c2c4:t c8h3 e2e4:g c7c6 d1f3:g h3e6
+b e2e4 c7c5:t e4e5 c5c4:g g2g3 c4c3:g b1a3 h7h5:g d2d4 f7f5:g f2f3 d7d5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d6 g2g4:g g7g6 b1c3:g b4a3 f1c4:g
+b e2e4 e7e5:t g1f3 g8f6:t g2g4 h7h5:g f1g2 f8a3:g b1a3 f6d5:g f3e5 b7b5:g f2f3
+w e2e4:t c7c5 b2b4:g d8c7 d1f3:g c7g3 f3g4:g g3g2 f1g2:g b7b5 a2a4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c6 h1g1:g d8h4 e1e2:g f8c5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x b8c6 h1g1:g c6d4 e4e5:g d4c2 d1c2:g f8b4 h2h3:g
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 d5c4:g c1d2 d8d4:g b3d3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 h7h5:g b1c3 f8b4:g h1g1 b4c3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c6 d2d4:g g7g6 f1e2:g g8f6 h2h4:g f8c5 h1h2:g b7b5 g2g3:g f6h5
+b d2d4 d7d5:t d1d2 e8d7:g h2h3 f7f5:g b1c3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x b1a3 d4c2:g d1c2 g7g5:g c4e6 e8e7:g
+b d2d4 d7d5:t b2b4 e7e5:g c1b2 g7g6:g b2c1 g6g5:g e2e3
+w e2e4:t e7e5 b1c3:t d8h4 d2d4:g b7b5 c3a4:g h4e4 g1e2:g e4f5 b2b4:g
+w e2e4:t c7c5 c2c4:g g7g6 b2b3:g b8c6 g1e2:g b7b5 f2f4:g f7f5 b1c3:g
+w e2e4:t g7g5 g1e2:g h7h6 c2c4:g b8a6 b1c3:g f7f5 a1b1:g f5e4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g8e7 f3e5:g d6e5 c4f7:g
+w d2d4:t g8h6 c1f4:g c7c6 h2h3:g a7a6
+w e2e4:t e7e5 g1f3:t f8c5 e1e2:g b8c6 g2g4:g g8f6
+w e2e4:t e7e5 f1a6:g f8e7 c2c4:g b8a6 e1e2:g a8b8 f2f4:g e7c5
+w e2e4:t e7e6 f1d3:g g8e7 g2g4:g b8a6 b2b4:g a6b4
+w e2e4:t e7e5 g1f3:t d8h4 d2d3:g a7a6 f3e5:g h4g3 e5c6:g d7d5
+w e2e4:t e7e5 g1f3:t g8h6 f3d4:g e5d4 f2f3:g d8f6 e1f2:g
+w e2e4:t e7e5 f2f4:g a7a6 d2d3:g f8b4 c2c3:g b4c5 b2b4:g d7d6 e1e2:g c7c6
+w d2d4:t c7c6 g2g4:g g7g6 a2a3:g d7d6 d1d3:g b8d7 h2h4:g f7f6 g1f3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 h7h5:g f3d2 f7f5:g d2b3 d5c3:g g2g3 h8g8:g h2h3
+w d2d4:t g8h6 e1d2:g h6g8 f2f4:g a7a5 b2b4:g h7h6 b4b5:g h6h5 a2a3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d5 d1d5:g c8d7 c1h6:g b8c6 a1b1:g b7b6
+b d2d4 d7d5:t h2h4 a7a5:g h1h3 h7h5:g c1h6 g8h6:g b1d2 e7e5:g b2b3 f7f6:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f8a3:g f1d3 e8e7:g b2a3 h8g8:g d3a6
+w e2e4:t d7d6 f2f3:g c8h3 a2a4:g c7c5 g2h3:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 d7d6:g h1g1 f8e7:g f3e5 h7h5:g c1e3 c8f5:g e5g6 e7g5:g d1c1
+w e2e4:t e7e5 g2g3:g g8f6 d1e2:g f6e4 a2a3:g e4f6 e2e3:g f6g8
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 c7c5:g a2a4 f7f5:g g1f3 h7h6:g d2b3 e8f7:g c1h6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f3g1 b7b5:g c1h6 c7c5:g f1e2 f8d6:g a2a4
+w e2e4:t e7e5 d2d4:t d8h4 g1e2:g f7f5 g2g4:g
+w e2e4:t e7e5 b1c3:t f8c5 f1c4:g e8e7 c3b1:g f7f5 h2h4:g
+w d2d4:t d7d5 c2c4:t d8d7 g2g4:g g8f6 f2f3:g e7e6 f3f4:g f8d6 e2e3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8c5 d1d5:g c3b2 f2f4:g b2c1q e1e2:g c1b2 e2d3:g
+b e2e4 d7d5:g d2d4 f7f5:g f1d3 c7c6:g g1h3
+b d2d4 e7e5:x d4e5 d7d6:t d1d3 d6e5:g g2g4 c8e6:g a2a3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 e1d2:g b7b5 h2h4:g h7h5 d1a4:g
+b e2e4 e7e5:t g1f3 f8d6:g f3g1 e8e7:g b1a3 b7b5:g g1h3 c7c6:g a3b1
+w e2e4:t g7g6 g2g4:g d7d6 f1b5:g b8c6 b5f1:g c8d7
+w e2e4:t c7c5 d2d4:t e7e5 a2a4:g e5d4 d1f3:g f7f6 b2b3:g b8c6 f1c4:g h7h5 e4e5:g
+b d2d4 d7d5:t c2c4 e7e6:t d1d2 b8a6:g e2e3 h7h5:g d2c3 e8e7:g e3e4 b7b6:g c3f3 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c2c3 f8d6:g d1a4 e8f8:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d7 e8d7:g c2c4 d7e7:g b2b3 f7f5:g a2a4 g7g6:g
+w e2e4:t a7a5 d1g4:g a5a4 g4d7:g b8d7 h2h4:g a8a7
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8d7 c4b5:g d8e7 b5d7:g g4d7 a2a4:g a7a6 c3b1:g
+w e2e4:t a7a6 f2f4:g g7g6 a2a4:g e7e5 f4e5:g f8c5 e1e2:g c5g1 e5e6:g g1d4
+b d2d4 e7e5:x g1f3 f8c5:g b1a3 c5a3:g c1h6 c7c6:g e2e3 g8h6:g f1c4
+w e2e4:t c7c5 d2d4:t c5d4 h2h4:g d7d5 d1d4:g d5e4 g2g4:g g8f6 f1c4:g f6h5
+w e2e4:t c7c5 d2d4:t a7a5 c2c4:g a8a6 c1f4:g g8f6 b2b4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b6 d1d4:g h7h5 c1h6:g d8c7 f1d3:g h5h4 d4g7:g
+b d2d4 d7d5:t c1d2 b7b5:g b2b4 e7e6:g b1c3 d8e7:g
+b e2e4 e7e5:t g2g4 g7g5:g f1c4 g8f6:g g1f3 f6e4:g
+w e2e4:t e7e5 g1f3:t d8e7 b1a3:g e7b4 c2c4:g b4b2 d1e2:g d7d6 g2g3:g a7a5 f1g2:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g7g6 a1a3:g b8d7 a3a1:g b5a4 f1d3:g d7f6 a1a4:g c4d3 g2g4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:g b1c3 h7h6:g b2b3
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 d8h4:g d4b5 h4g4:g b5c3 g8f6:g c3d5
+w e2e4:t e7e5 g1f3:t d7d6 h1g1:g d8f6 c2c3:g f6e6
+b e2e4 c7c5:t d2d4 c5d4:t g1e2 b7b5:g c2c3 e7e5:g d1c2 d4c3:g b1c3
+w d2d4:t d7d5 e2e4:x d8d6 g2g4:g c8g4 e4d5:g b7b5 h2h3:g g4h3 f2f3:g d6a6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:g f8b4 b1c3:g f7f6 g1h3:g
+b e2e4 e7e5:t f1e2 h7h5:g g1h3 f8e7:g e2h5 h8h5:g a2a4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1d3 g7g6:g e1d2 f8h6:g d2e2 c7c6:g d3e4 b7b5:g
+w d2d4:t g8h6 c1d2:g g7g5 c2c4:g a7a5 d2e3:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 b7b5:g g1f3 e7e5:g a2a4 d8d7:g f3g1 b5c4:g b1c3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 f7f6:g f3h4 e8f7:g c1h6 c8e6:g
+w e2e4:t e7e6 b2b4:g f8c5 d2d4:g d8h4 g1f3:g d7d5 c1f4:g h4f2 e1f2:g
+b d2d4 g8f6:t e2e4 f6g8:g f2f4 d7d5:g b2b3 e7e5:g g2g4
+w e2e4:t g7g6 d2d4:g g8f6 e1e2:g e7e6 b1d2:g f8c5 e4e5:g c5a3
+w e2e4:t e7e5 g1f3:t f8a3 b2a3:g c7c6 f1d3:g
+b d2d4 d7d5:t c2c4 e7e6:t d1a4 c7c6:g a4a7 f8d6:g a7b8 g7g6:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1e2 c7c5:g g1f3 d8d5:g d2d3 d5f3:g e2e6 c8e6:g a2a4 e6d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 b2b4:g f7f5 b4b5:g h7h6 b1a3:g d4f3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8d6 d1d6:g f7f5 d6e7:g g8e7 c4e6:g d7e6 h2h3:g b8d7 b1c3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8f6 d1h5:g b4b3 d2d3:g d8c7 c1e3:g f6h5
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 f8b4:g b3b4 c8h3:g c1g5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8g5 d4e5:g c6d8 g2g4:g h7h6 b1d2:g g5f4 c2c4:g
+w d2d4:t d7d5 c2c4:t b8d7 a2a4:g d5c4 f2f4:g c7c6
+w d2d4:t d7d5 c2c4:t g8f6 b2b4:g e7e6 e2e3:g d8d6 g1f3:g f6e4 f1d3:g e6e5 c4d5:g
+b e2e4 c7c5:t d2d4 f7f6:g d1h5 g7g6:g d4c5 d7d5:g c1g5 f6g5:g h5e2 h7h5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a5 a2a4:g c6a7 f3g1:g a7c6 g2g4:g f8c5 c4e2:g c5a3 b2a3:g
+b e2e4 d7d5:g e4d5 g8f6:t e1e2 c8e6:g a2a3 d8d7:g d1e1 d7b5:g e2e3 e6d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8h6:g c4f1 d7d5:g b1c3 g7g6:g e4d5 g6g5:g d5c6 b7c6:g f1d3
+w e2e4:t c7c6 e1e2:g e7e5 h2h4:g d8f6 g2g4:g g7g5 h4h5:g f6g6 b2b3:g b8a6
+b e2e4 e7e5:t b1c3 b7b5:g h2h3 g8f6:g f1c4 h7h5:g c4e2 b8c6:g c3d5 h8h6:g f2f3
+w e2e4:t b7b6 g2g4:g f7f6 h2h4:g g8h6 c2c4:g h6g8 f1d3:g b8a6
+b d2d4 e7e5:x d4e5 d7d6:t d1d4 a7a6:g d4d1 g7g5:g g2g4 f7f5:g h2h4 d8d7:g d1d3
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t b1c3 h7h5:g f1b5 d8d7:g b5a4 d7c6:g c1e3 f7f6:g
+w e2e4:t e7e5 g1f3:t b7b5 f3d4:g d7d5 e4d5:g c8b7 d4f3:g c7c5 f1b5:g b8c6
+b e2e4 e7e5:t f1b5 a7a5:g b1c3 g7g6:g d1f3 h7h5:g b5d7 c8d7:g g2g3 d8h4:g
+b e2e4 d7d5:g e4e5 b7b5:g g1e2 d5d4:g h2h3 f7f6:g e2d4
+b e2e4 e7e5:t g2g4 h7h5:g b2b3 a7a5:g d2d3 g7g5:g
+w e2e4:t e7e5 g2g4:g g8f6 b2b3:g f6e4 f1d3:g e4f2 c2c3:g b7b6 e1f2:g f7f5
+w e2e4:t c7c5 b2b4:g c5b4 h2h4:g g8h6 d2d4:g f7f6 f1a6:g e7e5 f2f3:g f6f5 e1f1:g d8e7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c5 g2g4:g g8h6 c1e3:g d4e3 b2b3:g d8h4 f1h3:g
+w e2e4:t h7h6 d1g4:g h8h7 d2d3:g c7c5 b2b4:g b7b5
+b e2e4 e7e5:t b1c3 g8f6:t c3d5 g7g6:g a2a4 f8a3:g
+w e2e4:t b7b6 d2d4:g a7a6 c1g5:g f7f5 d1f3:g c7c6 h2h4:g e7e5 c2c4:g
+b e2e4 c7c5:t d2d4 c5d4:t c1d2 d7d5:g f1b5 d8d7:g g1f3 d4d3:g b2b3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d7 d1d5:g f7f6 c4c5:g f6e5
+w d2d4:t g8f6 f2f4:g d7d6 c2c4:g f6d7 g1f3:g b8c6 g2g3:g c6d4 e1f2:g c7c6
+w e2e4:t e7e5 f2f4:g e5f4 e4e5:g b7b5 f1b5:g f7f5 a2a4:g e8e7 e5e6:g g8f6 g1f3:g
+w e2e4:t g8f6 c2c3:g a7a5 a2a4:g a8a7 f1b5:g b8c6 e4e5:g c6e5 b5a6:g
+b d2d4 g8f6:t g1h3 e7e5:g h3g5 b7b5:g g2g3 c8b7:g g5e4 f6e4:g c1d2 e4d2:g
+b d2d4 d7d5:t c2c4 g7g5:g g1f3 e7e5:g d1d2 b8a6:g
+w e2e4:t e7e5 g1f3:t d7d6 b2b4:g f8e7 c1b2:g h7h6 b2d4:g g8f6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8f6 c2c4:g f8b4 f3d2:g b4f8 d1e2:g f6e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 e1f1:g f8b4 h2h4:g e8f8
+w e2e4:t g8f6 b2b4:g f6d5 g2g4:g e7e6
+b e2e4 c7c5:t g1f3 d7d6:t f1a6 e7e5:g f3g5 c5c4:g a6b7 a7a5:g
+b e2e4 e7e5:t b2b3 g8h6:g f1c4 f7f5:g c4b5 f5e4:g a2a3 e4e3:g g2g4 e3f2:g e1f2
+b e2e4 c7c5:t d1g4 e7e5:g f1e2 d8g5:g g4f3 f7f5:g g1h3 h7h5:g f3d3
+w e2e4:t e7e5 g1f3:t d7d5 c2c3:g b8c6 b2b4:g f7f5
+w e2e4:t e7e5 b1c3:t f8a3 f2f4:g d7d5 d2d4:g d8h4 e1e2:g
+w d2d4:t d7d5 c2c4:t c8e6 c1e3:g h7h6 c4d5:g c7c6 d1c2:g b7b5 b1a3:g c6c5 b2b4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8e7 b1a3:g e7g5 c4b5:g b8c6 g2g4:g g8f6
+b e2e4 c7c5:t a2a4 b7b5:g d2d3 d8a5:g c2c3 c8b7:g a4b5 a5a1:g g1e2
+b e2e4 e7e5:t d1h5 d7d5:g d2d3 f8d6:g h5e5
+w e2e4:t e7e5 g1f3:t b8a6 d2d4:g f8b4 d1d2:g b7b5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 e5e6:g f8b4 b1c3:g b4c5
+b e2e4 d7d5:g e4d5 g8f6:t f2f4 b7b5:g d2d3 a7a6:g c1e3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t h7h6 d1f3:g d8e7 b1a3:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c1g5 b8a6:g f3h4 a6b4:g g5f6 b7b5:g
+b d2d4 g8f6:t b1a3 c7c5:g d1d3 d8a5:g c2c3 a5d8:g d3e3 c5d4:g c3c4 d4e3:g e1d1
+w e2e4:t e7e5 g1f3:t f8a3 b2b4:g g7g5 g2g4:g c7c6 d2d4:g a3c1 d4e5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 a2a3:g g8f6 b1c3:g g7g5 f1c4:g b7b6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t d2d3 c6d4:g d1e2 f8d6:g e2e3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 g8h6:g d6c6 e8e7:g c6c3 h6g4:g c3e3
+b d2d4 e7e5:x d4e5 d7d6:t b1c3 g8e7:g e2e3 b8d7:g d1d6 f7f5:g c1d2 c7c5:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t e8d7 f2f4:g g7g5 d1a4:g c7c6 f4g5:g d8a5 b1c3:g f8h6 g2g4:g
+w e2e4:t c7c5 d2d4:t c5d4 h2h4:g g8h6 h4h5:g d8c7 f1d3:g c7a5 c2c3:g d7d5 h1h3:g b8c6
+b e2e4 c7c5:t a2a4 b7b5:g f1b5 a7a5:g
+w e2e4:t c7c5 d2d4:t e7e6 h2h4:g f7f5 d1e2:g d8b6 e2h5:g g7g6
+w e2e4:t e7e5 g1f3:t g7g5 f3g5:g a7a5 g5f3:g b7b5 g2g4:g c7c5 c2c4:g d7d5
+w e2e4:t e7e6 f2f3:g d7d6 d2d4:g c8d7 h2h4:g
+w e2e4:t e7e5 d2d3:g f8b4 e1e2:g f7f5 c2c4:g a7a5 e4f5:g g7g6 g2g4:g
+b d2d4 f7f5:g b2b3 c7c5:g e2e3 c5c4:g d1d3 c4d3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d8a5 h2h3:g b7b6 e4e5:g c8b7 e5e6:g a5d5
+b e2e4 e7e5:t g1f3 g8f6:g g2g3 d7d5:g c2c4
+w e2e4:t b7b6 b2b4:g h7h6 d2d4:g c7c6 c1a3:g d7d5 f1a6:g d8c7 e1d2:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 a7a5:g f3e5 d7d6:g e1d2 c6a7:g d1h5
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 a7a6:g g2g4 g8f6:g f1d3 g7g6:g d3a6 d7d5:g b2b4 d5e4:g a6b7
+b e2e4 e7e5:t f2f4 e5f4:g b1a3 f7f5:g d2d3 b7b6:g e4e5 d8f6:g a1b1 d7d6:g
+w e2e4:t a7a6 f1a6:g f7f6 e4e5:g b8c6 e1e2:g b7a6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3g5 g8f6:g c4e6 b7b5:g g5f3 f6e4:g e6d7 c8d7:g f3e5
+w e2e4:t e7e5 g1f3:t g7g5 b2b4:g a7a6 f3g5:g d8g5 f2f4:g g5d8 d1h5:g f8b4 h5f7:g
+b d2d4 e7e5:x c1g5 g8h6:g g5h6 g7h6:g h2h4 e5d4:g d1d3 f8b4:g d3c3 c7c5:g
+b d2d4 g8f6:t c1f4 h7h5:g a2a4 g7g6:g d1d3 a7a5:g f4d6 h8h7:g b1c3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3d5 b7b6:g d5f6 g7f6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t h7h5 g2g4:g b8a6 e1e2:g
+b e2e4 d7d5:g e4d5 h7h5:g e1e2 b8d7:g b2b3 b7b5:g
+b d2d4 e7e5:x d4e5 b8c6:t e2e4 c6e7:g g2g3 a8b8:g f1h3 d7d6:g g1f3 a7a5:g f3d4
+w e2e4:t c7c5 d2d4:t b7b5 d1f3:g d7d5 f3e3:g c8e6 a2a3:g d8a5 c2c3:g f7f6 d4c5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t e1f1 f8d6:g f3d4 h8g8:g d4f5
+w e2e4:t e7e5 g1f3:t d7d5 f1d3:g c7c6 a2a4:g g7g6 e4d5:g e5e4 e1g1:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t f3h4 d7d6:g d1h5 e8d7:g h4f3 a7a5:g h5g4 d8e8:g g4g7 g8e7:g f3e5
+b e2e4 e7e5:t c2c4 d7d5:g f1d3 a7a6:g h2h3 g7g5:g h3h4 c8f5:g
+b e2e4 c7c5:t g1f3 d7d6:t f3d4 c8h3:g f1c4 b7b5:g c4b5 d8d7:g b1c3 g7g5:g d4c6 b8c6:g
+w e2e4:t b8c6 d1f3:g g8f6 f3d3:g c6e5 d3c3:g f6g8 c3a5:g e5c4 f1e2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5c4:g g2g3 h7h5:g b1a3 d8d1:g e1d1
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d1b3:g c6b8 d2d4:g b7b5 b1a3:g
+w e2e4:t e7e5 g1f3:t f7f5 f3h4:g a7a5 a2a4:g b7b5 h4f3:g
+w d2d4:t d7d5 c2c4:t b8a6 e2e4:g f7f5 c4c5:g a6c5 e1e2:g f5f4 d1a4:g b7b5 g2g3:g
+b d2d4 d7d5:t e2e4 d5e4:g c1e3 c8e6:g e3c1 h7h5:g d1e2 f7f6:g
+w d2d4:t g7g6 b1c3:g e7e5 b2b4:g b8c6 d1d3:g c6b4 a1b1:g f8c5
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 g7g6:g a6d3 b7b6:g d3c4 b8c6:g d2d4
+w e2e4:t e7e5 g1f3:t b8c6 d2d3:g d7d6 b2b4:g g8h6 c1h6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8h6 c2c3:g h8g8 c4b5:g b8d7 d2d3:g f7f6 c1h6:g
+w e2e4:t e7e5 g1f3:t d7d5 e4d5:g d8d6 f3d4:g e5e4 b2b4:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d5 f1b5:g d8d7 g2g4:g b8c6 f3h4:g a7a6
+b e2e4 d7d5:g e4d5 f7f6:g d1h5 e8d7:g h5d1 b8c6:g
+w e2e4:t e7e5 b2b4:g f8d6 h2h4:g f7f5
+b d2d4 d7d5:t c1f4 f7f5:g b1c3 b8c6:g d1c1
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f7f5 c4b5:g b8c6 f3g5:g h7h5
+b d2d4 d7d5:t g1h3 e7e5:g f2f4 c7c5:g c1e3 c8h3:g d4c5 e8e7:g
+w e2e4:t c7c6 a2a4:g f7f5 e4f5:g b8a6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t g2g3 e8e7:g a2a4 f5e4:g a1a2 e4e3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1a6:g c8f5 f3e5:g b8a6 e5c6:g f8e7 c6d8:g a6b4 e1e2:g b4a2
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1b5 e8e7:g c2c3 c7c5:g b5d3 a7a5:g
+w e2e4:t e7e5 g1f3:t g8h6 f3h4:g d8h4 d2d3:g d7d6 c1g5:g
+b e2e4 e7e5:t c2c3 d7d6:g a2a3 g7g5:g f2f4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6d4 g2g4:g d8g5 f3d4:g g5c1 b2b4:g h7h6 b1c3:g h8h7 h1g1:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a4 h7h5:g f2f3 b7b6:g c1d2 h8h6:g d1c2 f7f5:g c2c3 h5h4:g
+b e2e4 c7c5:t g1e2 a7a5:g f2f4 f7f5:g b1a3 d7d6:g b2b4 f5e4:g b4c5
+b d2d4 f7f5:g c2c3 e8f7:g d1c2 a7a5:g d4d5 h7h5:g c1e3 c7c5:g c2d1
+w e2e4:t a7a5 f2f4:g g7g6 f1e2:g b7b5 e2b5:g g6g5 d1e2:g c8b7 f4g5:g f8g7
+w e2e4:t e7e5 g2g3:g b7b5 f1e2:g c8a6 c2c4:g a6c8
+w e2e4:t c7c6 f2f4:g b7b5 g1h3:g d8a5 e1f2:g e7e5 f2e3:g f7f6 f4f5:g d7d6
+w d2d4:t c7c6 c2c4:g e7e6 f2f4:g d8h4 e1d2:g g8h6 b2b4:g g7g5 g1f3:g b8a6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t c6e7 a2a4:g f6g4 d4e5:g g4e5 g2g4:g e5d3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 a3a4:g d5f5 d1g4:g f5f6 a1a2:g b4b3 g4c8:g
+w e2e4:t b8c6 d1g4:g g7g5 b2b4:g c6a5 g4d7:g d8d7 f2f3:g
+b e2e4 e7e5:t h2h4 g7g5:g g1f3 b8c6:g d2d3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b1d2 b5c4:g d2b3 c8a6:g b3c5 g7g5:g g2g3 f8g7:g d1c2
+b d2d4 d7d5:t c2c4 e7e5:g e1d2 e5d4:g c4d5 a7a5:g d1b3 d8e7:g b3g3
+b e2e4 e7e5:t d2d4 e5d4:g e4e5 c7c5:g f1b5 a7a5:g
+w d2d4:t c7c6 b1d2:g f7f6 h2h4:g f6f5 c2c3:g e7e6 h4h5:g
+w e2e4:t e7e5 d2d4:t g8e7 d1g4:g c7c6 d4e5:g d7d5 c2c3:g d8a5 e4d5:g e7d5 g4c4:g
+w d2d4:t d7d5 c2c4:t g8f6 h2h4:g c8g4 c4d5:g g4e2 d1a4:g f6d7 e1d2:g
+w d2d4:t a7a5 c1h6:g a8a6 b1d2:g g7g5 h6f8:g c7c6
+w e2e4:t c7c5 c2c3:g b7b5 h2h4:g d7d6
+w e2e4:t e7e5 d2d4:t f8e7 f2f4:g e7h4 e1d2:g h4e1 d1e1:g b8a6 f4e5:g e8e7 h2h4:g
+b e2e4 c7c5:t d2d4 d8a5:g c1d2 e7e5:g
+b e2e4 e7e5:t g1f3 d7d5:g f1e2 b7b5:g e2b5 c7c6:g f3g1 c8d7:g b2b4 d8a5:g d1f3 g8f6:g
+w d2d4:t d7d5 c2c4:t c8d7 e2e4:g e7e5 d4e5:g d7e6 d1e2:g d5e4
+b e2e4 e7e5:t b1c3 g7g5:g a1b1 b7b5:g g1f3 g8f6:g
+b e2e4 e7e5:t h2h4 b7b5:g b2b4 g7g6:g g1f3
+w e2e4:t e7e5 d2d4:t g7g6 d4e5:g f8c5 d1d3:g c7c6 d3d7:g
+w e2e4:t e7e5 b1c3:t d8f6 f2f4:g e8e7 f4e5:g f6f2 e1f2:g g8f6
+b d2d4 d7d5:t c1e3 g7g5:g c2c4 e7e6:g f2f4 d5c4:g e3d2 f8g7:g f4g5
+w e2e4:t e7e5 f2f4:g e8e7 b2b4:g g8f6 b1a3:g e5f4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6e7 c2c4:g a7a6 d1b3:g e7c6 b3b7:g c8b7 e1d2:g c6d4 h2h4:g d4f3
+w e2e4:t c7c6 d2d4:g d7d5 b2b4:g c8f5 c2c3:g e8d7 e4f5:g g8f6 b1d2:g
+b d2d4 f7f5:g e2e4 f5e4:t b1d2 e4e3:g d1g4 d7d5:g g4e6 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 d8f6:g b2b3 a7a5:g c4f1 f8e7:g d2d3
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t a7a6 f1c4:g c8f5 a1a3:g h7h6 c4f7:g e8f7
+w e2e4:t g8h6 f2f4:g b8c6 d2d4:g c6d4 f1d3:g
+w e2e4:t c7c5 d2d4:t d8c7 c2c4:g c7f4 b1d2:g f4g3 h2g3:g e7e5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 c1d2:g b4e7 d4e5:g c6b8 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8c5 f3g1:g a7a6 c2c4:g d8g5 c1d2:g h7h6 g1h3:g c6e7 h3f4:g e7c6
+w e2e4:t h7h6 h2h3:g g7g6 b1a3:g b8c6 e1e2:g c6b8 e2f3:g h8h7 f3f4:g a7a6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 c7c5:g d1d4 d8a5:g d4c3 c8h3:g
+b d2d4 e7e5:x d4e5 d7d6:t g1f3 b7b5:g e5d6 g8f6:g
+w e2e4:t c7c5 d2d4:t h7h5 f2f3:g e7e6 d4d5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d8f6 b2b4:g e8e7 f3g5:g f6f4 a2a4:g f4f5 d1f3:g h7h6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 d1d7:g d8d7 f1d3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8a3:g b1c3 a7a6:g g5f7 g7g5:g c3b1
+b d2d4 d7d5:t c2c4 e7e5:g h2h3 a7a6:g g2g4 g8f6:g e2e3 b7b6:g c4c5
+b e2e4 e7e5:t f1d3 a7a6:g f2f3 c7c5:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t h2h4 f8d6:g f3g1 a7a5:g g1f3 f6d5:g d2d4 d5b6:g b1a3 a8a6:g
+b e2e4 e7e5:t a2a4 c7c6:g f1a6 b8a6:g
+b e2e4 e7e5:t g1f3 g8f6:t d1e2 f6e4:g a2a4 d7d5:g e2a6 e4f6:g h2h4 b7b5:g f1b5
+b e2e4 e7e5:t c2c3 d8f6:g f1d3 f6f3:g d1f3 c7c5:g b1a3 h7h5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d8b6 f1c4:g f7f5 c1g5:g b6f2 e1f2:g e7e6 d1a4:g f8c5 f2g3:g
+w e2e4:t e7e6 d2d3:g c7c5 d1h5:g e6e5 c1f4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t h2h4 f8b4:g f1e2 c7c6:g d5c6 f7f6:g c2c3
+w d2d4:t d7d5 e2e4:x d8d7 f1e2:g d7d6 f2f3:g d5e4
+b e2e4 e7e5:t b1c3 a7a5:g c3a4 g7g5:g h2h4 d8f6:g
+w e2e4:t b7b6 g1e2:g b8c6 b2b3:g c8a6 d2d4:g d8b8
+b d2d4 f7f5:g b1a3 a7a5:g g2g4 e8f7:g f1h3 b8a6:g
+w e2e4:t g8f6 b2b4:g h7h6 c1b2:g h8g8 d1g4:g f6e4 b2c1:g a7a6
+b d2d4 d7d5:t c2c4 e7e5:g c4c5 f8e7:g f2f3 e7g5:g g2g4 e5d4:g b1c3 d4c3:g
+b d2d4 d7d5:t b2b4 c8h3:g a2a4 d8d6:g c1b2 d6b4:g b1c3 b4a4:g g1h3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 f1d3:g g8e7 d3b5:g g7g5
+w e2e4:t c7c5 d2d4:t d8c7 c1d2:g h7h6 d4d5:g e7e6 d1g4:g e6d5 g4d7:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t g2g4 d7d6:g d2d4 h7h6:g d1e2
+w e2e4:t c7c5 e4e5:g h7h6 f1d3:g d8a5 g2g3:g f7f5 g1f3:g
+b e2e4 e7e5:t a2a3 e8e7:g h2h3 e7f6:g b1c3 f8c5:g f1d3 c5a3:g
+w e2e4:t e7e6 h2h4:g f7f5 d2d4:g e6e5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d7 e3e4:g a7a5 c1g5:g d7e6 d1e2:g
+b e2e4 e7e5:t g2g3 c7c6:g f1a6 g7g5:g b2b3 d7d6:g c2c4 f7f5:g d2d3
+b e2e4 c7c5:t a2a3 f7f5:g e1e2 a7a6:g a3a4
+b e2e4 e7e5:t g1f3 b7b5:g f1c4 h7h5:g f3d4
+w e2e4:t e7e5 d2d4:t g8f6 b2b4:g a7a5 c2c4:g f8e7 b1c3:g h8g8
+b e2e4 e7e5:t f1d3 a7a5:g g2g4 d7d6:g g1f3 a8a7:g
+b d2d4 g8f6:t e2e4 h7h5:g c1h6 g7g5:g f1d3
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t f2f3 b8c6:g e2e4 g7g5:g c1g5 b7b6:g c4d5 f6e4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 f3g5:g g4e6 c4b3:g e6b3 a2a4:g d8f6 e1g1:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a5 h2h4:g e7e6 g2g3:g f8d6 f1d3:g d8e7 f2f4:g f7f5 g1e2:g
+b d2d4 g8f6:t c2c4 c7c6:g g2g3 f6d5:g
+w e2e4:t e7e5 g1f3:t f7f5 f3e5:g h7h6 f1e2:g c7c5 e2c4:g b7b5 h2h3:g d8c7
+w d2d4:t d7d5 c2c4:t h7h6 c1h6:g d8d7 d1c2:g e7e5
+b e2e4 e7e5:t g1f3 g8f6:t g2g3 f6e4:g d2d3 f8c5:g h2h4 e8f8:g c1g5 f7f6:g f3e5 a7a5:g
+w e2e4:t b8c6 b2b4:g g8f6 g1f3:g d7d5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t e8d7 a2a3:g g8h6 d1a4:g b8c6 a4b3:g a7a6 e1d1:g c4c3 d4d5:g
+b d2d4 e7e5:x d4e5 d7d6:t g1f3 b8c6:g f3g1 g8e7:g e5d6 h7h5:g g1f3
+w e2e4:t e7e5 g1f3:t b8c6 f3d4:g f8c5 h1g1:g c5d4 a2a3:g
+b e2e4 e7e5:t d2d4 f8b4:g c1d2 b4c5:g b2b3 c5d4:g d1e2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t d5c4 g1h3:g e6e5 f2f3:g c8d7 g5f6:g g7f6 h3g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 c4a6:g f7f6 b2b3:g c6a5
+w e2e4:t b7b6 d2d4:g c7c6 f2f4:g c8a6 d1f3:g a6d3 b2b3:g
+b d2d4 e7e5:x d4e5 b8c6:t c1f4 c6b4:g d1d4 d7d5:g d4c5 c8g4:g
+w e2e4:t e7e5 g1f3:t f8c5 h2h4:g g8e7 d2d3:g c5d4 c2c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8e7:g b5e2 f7f5:g f3d4 f5e4:g c2c4
+b d2d4 g8f6:t c2c4 c7c5:g d1c2 a7a5:g f2f4 b8a6:g c2e4 b7b6:g e4h7
+b e2e4 e7e5:t g1f3 d7d5:g f1b5 c8d7:g f3h4 c7c5:g d2d4 e5d4:g b1d2
+b d2d4 d7d5:t d1d3 c8f5:g d3b3 e7e5:g a2a3
+b e2e4 e7e5:t c2c3 h7h6:g f2f3 f8e7:g c3c4 d7d5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4b3 h2h4:g g8f6 f1d3:g h7h6 g1e2:g b3c2 e2d4:g f6d5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3b1 f6h5:g c2c4 c7c5:g g2g4 e7e6:g g1f3 b8a6:g e1d2 d8a5:g
+w e2e4:t c7c5 d2d4:t e7e5 a2a4:g b8c6 d1d3:g d7d5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g4f5 c3b5:g f5g4 f3e5:g g4f3 b5c7:g d8c7 c4e6:g f3e4 d1g4:g
+w e2e4:t e7e5 d2d4:t f8b4 e1e2:g b4d6 b2b4:g
+b e2e4 e7e5:t c2c4 c7c5:g f1e2 h7h5:g h2h3 g7g5:g e2g4 h5g4:g f2f3 g4f3:g
+b e2e4 e7e5:t f1c4 h7h5:g d1h5 b7b5:g c4d3 d7d5:g b1c3 f8e7:g d3b5
+w e2e4:t e7e5 g1f3:t f8c5 h1g1:g b8c6 f3g5:g e8f8
+b d2d4 g8f6:t b1d2 f6g8:g f2f3 g7g5:g d2b1
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4d5 g7g5:g d5c6 e8e7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8g5 f1a6:g b7a6 e1f1:g e5d4 a2a4:g c6e7 f3g5:g e7f5 b1d2:g
+w e2e4:t f7f5 e4f5:g e8f7 f1d3:g c7c6 h2h4:g d8e8 d3a6:g g7g6 g2g3:g b7b6
+w d2d4:t d7d5 c2c4:t e7e6 c4c5:g b8c6 b1c3:g f8c5
+w e2e4:t e7e5 d2d4:g f8a3 f2f4:g d8h4 g2g3:g e5f4 d1d3:g h4h6 b2a3:g
+w e2e4:t e7e5 g1f3:t b7b6 a2a4:g f8a3 f3e5:g a3c5 d2d4:g b8c6 h2h4:g
+w e2e4:t e7e6 g2g3:g d8e7 c2c3:g f7f6 a2a4:g
+b e2e4 e7e5:t d2d4 e5d4:g h2h3 f8d6:g b1c3 f7f5:g c1f4 d6e5:g d1g4 a7a6:g
+w d2d4:t e7e6 c2c4:g f8a3 g2g4:g h7h5
+w e2e4:t g7g6 b2b3:g b8c6 f2f3:g g8h6 d2d4:g c6b4 c1f4:g b4a6 d4d5:g b7b5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8c5 d4c5:g b7b5 g2g3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 g8e7:g c4f7 e8f7:g c2c3 e7f5:g h2h4 f8d6:g d1c2
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1d2 b7b6:g h2h4 a7a5:g
+w d2d4:t d7d5 c1g5:g c7c6 b1c3:g d8d6 e2e3:g g7g6
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g d8d7 h2h4:g g8h6 g2g4:g h6f5 e4f5:g
+w e2e4:t e7e5 g1e2:g f7f6 e2d4:g c7c6 g2g4:g e5d4 e1e2:g a7a5 f2f4:g d7d6
+b e2e4 c7c5:t d2d4 c5d4:t e1e2 g7g5:g g1f3 a7a5:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c2c4 a7a5:g f3d4 b7b5:g
+w e2e4:t c7c5 e4e5:g f7f6 d2d3:g f6e5 c1e3:g d8c7
+b e2e4 e7e5:t f2f4 d7d5:g b1c3 f7f5:g c3b1 g8e7:g f1d3 d5d4:g g1f3 c8e6:g d3f1
+w e2e4:t f7f6 h2h3:g b8a6 c2c3:g a6b4 d2d4:g a7a6 a2a3:g a8b8 d1b3:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 f8b4:g d1d2 b4a3:g f3g5 c6d4:g
+b d2d4 e7e5:x d4e5 b8c6:t e2e4 a7a6:g b1c3 d7d6:g c1d2 f7f5:g d2c1 d6e5:g c3a4 f5f4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 b1a3:g g7g5 c4a6:g b4d3 c2d3:g f7f5 g2g4:g g8f6
+b d2d4 d7d5:t c1f4 e8d7:g f4e3 h7h5:g b1c3 h8h6:g d1b1 d7c6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 h2h4:g f8c5 g2g3:g c5a3 f1e2:g
+w e2e4:t c7c5 b2b4:g b8a6 f1a6:g c5c4 c1a3:g b7a6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t h8g8 g2g4:g f8d6 g5d2:g f6h5 d2g5:g b8c6
+w e2e4:t e7e5 f2f4:x d8e7 c2c3:g e7g5 f4g5:g g8f6 d1f3:g b8c6
+w e2e4:t e7e5 d2d4:t a7a6 d4e5:g d8f6 d1d7:g
+w e2e4:t b8c6 g1f3:g b7b6 c2c3:g g8h6 a2a4:g g7g6 f3d4:g d7d5 d1b3:g c6b8
+b e2e4 e7e5:t c2c3 d7d5:g g1f3 e8d7:g f3e5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g e8e7 b2b4:g c7c5 b1c3:g d7d5 b4c5:g h7h5 c3a4:g b8d7 g1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g g8e7 d1g4:g e7f5 e5f7:g c6b4
+b e2e4 e7e5:t d1h5 g7g6:g a2a3 b8a6:g a3a4 f8d6:g f1a6 b7a6:g h5f5 g6f5:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 f8b4:g g5f6 b7b5:g f6e5 d8g5:g e5c7 g5d2:g e1d2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a5:g h1g1 c6b4:g h2h4 b4d3:g c2d3 f7f5:g d3d4
+b d2d4 f7f5:g d1d3 g8h6:g g2g3 b7b6:g b1a3 d7d6:g e2e4 g7g6:g c2c4 d6d5:g
+b e2e4 c7c5:t d1f3 d7d5:g f1b5 c8d7:g b5d7
+b d2d4 g8f6:t g2g3 b7b6:g c2c3 d7d5:g b2b3
+b d2d4 d7d5:t c1h6 d8d7:g h6c1 d7g4:g g2g3 e7e5:g f2f4
+b d2d4 g8f6:t c2c4 e7e5:g g1f3 b8a6:g c1d2 h7h6:g b1a3 e5d4:g f3g5 c7c6:g h2h3 d7d5:g
+b d2d4 d7d5:t c2c4 e7e5:g c1d2 c7c5:g d4c5 f8c5:g d2f4 d8f6:g f4e5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t h7h6 g2g4:g f8d6 b1c3:g c8g4 d1a4:g d8d7 a4a7:g
+w d2d4:t b8a6 e2e3:g g7g6 e1e2:g f7f6 g1f3:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 d7d5:g f3h4 a8b8:g f2f3 h7h6:g c1d2 f7f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t g7g5 c4g8:g c6b4 e1f1:g f5e4 d3d4:g b4a2
+w e2e4:t e7e5 g1f3:t d8h4 b2b3:g f7f6 a2a4:g f8b4 f3h4:g b4d6 b1c3:g
+b d2d4 g8f6:t f2f3 h7h6:g c2c4 e7e6:g e1f2 f6e4:g f2e1 f8b4:g b1c3 b7b5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d4d5 f6h5:g c3b1 h5f6:g b2b3 c7c6:g c1e3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 f8b4:g h2h4 d8f6:g e2e4
+b e2e4 d7d5:g f1b5 b8d7:g g1f3 g7g5:g f3g1 e7e5:g g1e2 d5e4:g e2c3 h7h5:g
+w d2d4:t g8h6 h2h4:g b8a6 a2a4:g a6c5 d4c5:g f7f5 f2f3:g a7a6
+b e2e4 e7e5:t g1f3 b8c6:t g2g4 d8f6:g h2h4 f6e7:g f3d4 e7h4:g f1h3
+w e2e4:t e7e5 g1f3:t f8a3 b1c3:g a3d6 f3g5:g b8c6 f2f4:g c6a5
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g f8a3 d2d3:g a3d6 f1e2:g g8e7 e2g4:g e8g8
+w e2e4:t b8c6 d2d4:g c6b8 e1e2:g e7e5 f2f4:g a7a6 g1f3:g a6a5 h2h3:g
+w e2e4:t e7e5 g1f3:t d7d5 f3d4:g d8e7 d2d3:g e5d4
+w e2e4:t c7c5 d2d4:t g7g6 e1d2:g d8b6 d4c5:g b6c6 f1e2:g c6a4 e2c4:g e7e5 c4f1:g
+b e2e4 e7e5:t c2c3 f8c5:g f2f4 d7d5:g c3c4
+b d2d4 f7f5:g f2f3 c7c6:g c1g5 g8f6:g h2h3
+w e2e4:t c7c5 d2d4:t f7f6 d1f3:g b8a6 e4e5:g a6c7 f3c3:g g8h6 g1h3:g
+w e2e4:t c7c5 d2d4:t d8a5 b1c3:g g7g6 a2a3:g a5b6 c3b5:g
+w d2d4:t e7e5 g1h3:g d8e7 e2e3:g h7h6
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 d8e7:g h1f1 e7h4:g d3b5 f8d6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8h4 g2g3:g h4h2 h1h2:g g8e7
+w d2d4:t d7d5 c2c4:t e7e6 d1b3:g d8d6 c4c5:g a7a5 h2h3:g g7g6 c1f4:g b7b6 b3c3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1d2 f6h5:g d2c3 e7e5:g d1b3 e5e4:g
+w e2e4:t e7e5 f2f4:x c7c5 f1c4:g g8e7 h2h3:g e7c6 f4e5:g f8d6 d1f3:g
+b d2d4 e7e5:x c1e3 e5e4:g g1f3 b7b6:g h1g1 d7d5:g c2c4 f7f5:g b2b4 b8d7:g d1b3
+w e2e4:t g7g5 c2c4:g c7c5 f2f4:g g5f4 h2h4:g d8a5
+w d2d4:t d7d5 c1g5:g g8f6 a2a3:g d8d6 d1d3:g d6e6
+b e2e4 c7c5:t b1c3 g7g5:g f2f3 g8f6:g f1e2 c5c4:g a2a4 e7e6:g c3a2 f8d6:g e2f1
+w e2e4:t e7e5 g1f3:t g8h6 f1a6:g h6g4 b1c3:g b7b5 f3e5:g g7g6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1c3 c6a5:g c1f4 a5c4:g g2g3 c7c6:g e2e4 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t f2f4 d7d5:g e1f2 a7a5:g b1d2 d8c7:g e4e5 g8h6:g
+b e2e4 e7e5:t f2f3 f8a3:g d2d4 d8h4:g e1e2 a7a5:g c1d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t g7g6 h1g1:g f8d6 g1f1:g c6a5 a2a4:g a8b8 g5f7:g
+b e2e4 e7e5:t g2g4 f8a3:g b2b3 a3c5:g d2d3 c5b4:g b1c3 a7a5:g d1f3 d7d5:g
+w d2d4:t d7d5 e2e4:x f7f5 e4f5:g e7e6 d1h5:g g7g6 h2h3:g e8f7 c1h6:g
+b d2d4 d7d5:t h2h3 e7e6:g c1h6 f8d6:g g1f3 b8d7:g h6e3 c7c6:g e3c1 a7a5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b1c3 h7h6:g f4f5 h8h7:g c3e2 d8d6:g g1f3
+b d2d4 g8f6:t g1f3 b8c6:g d1d3 a8b8:g c1d2
+b e2e4 c7c5:t f1c4 a7a5:g a2a4 f7f5:g g1e2 h7h5:g f2f3 f5e4:g h1g1
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t d7d6 g2g4:g h7h6 c4f7:g e8f7 c1e3:g f8e7
+b d2d4 f7f5:g c1e3 b7b6:g g2g4 h7h5:g b1a3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t h2h3 f6e4:g g2g3 b8c6:g b1c3
+b e2e4 e7e5:t d2d3 f7f6:g b1c3 d7d5:g d1d2 d5e4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g7g5:g b5c6 g8f6:g b2b4 d7c6:g a2a3 b7b6:g f3h4 h7h6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g1e2 c7c5:g d4c5 f6g8:g d1d7 c8d7:g e2f4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b2b3 c7c5:g c1f4 f7f5:g e2e3 d8f6:g e3d4 f6e6:g
+b e2e4 e7e5:t g1f3 f8e7:g c2c3 f7f6:g h1g1 b7b5:g f3g5 d7d5:g
+b e2e4 d7d5:g c2c3 e8d7:g b2b3 h7h6:g e4e5 d5d4:g c1b2
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 c6e7:g f1c4 h7h6:g f3e5 h8h7:g d1h5 a8b8:g h2h4
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 c8g4:g d1e2 f6d5:g e2e5
+b d2d4 g8f6:t b1a3 c7c6:g b2b4 b7b5:g g2g3 c8a6:g g1h3 e7e6:g h3g5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x c7c6 f3e5:g f7f5 c4g8:g
+w e2e4:t e7e5 g1f3:t b8c6 f3d4:g g7g5 d1g4:g b7b6 g4d7:g d8d7
+w e2e4:t c7c5 b2b4:g f7f6 h2h4:g c5c4 f1c4:g d8b6 f2f4:g b6f2 e1f2:g
+w e2e4:t e7e5 d2d4:t d7d6 f2f4:g c7c5 g2g4:g d8d7 f1d3:g f8e7 d3f1:g
+b d2d4 f7f5:g e2e4 f5e4:t d1d2 g7g6:g g1f3 g8f6:g b1a3
+w d2d4:t d7d5 c2c4:t g8f6 c4d5:g d8d5 f2f4:g f6g4 d1d3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 b1a3:g a7a6 g1f3:g b4c5 a3b5:g h7h6 h1g1:g f7f5 d1d4:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c1f4 b8a6:g e1e2 e7e5:g f4g3
+b e2e4 e7e5:t a2a4 d8f6:g f1d3 f6g5:g a4a5 a7a6:g b2b4 g5d2:g d1d2 g8f6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g7g5:g f1a6 e4e3:g f2e3 e7e5:g
+w e2e4:t e7e5 g1f3:t e8e7 f1d3:g g7g5 b1c3:g h7h5 f3g5:g f8h6 d1h5:g d7d6 c3d5:g e7f8
+w e2e4:t e7e5 g1f3:t f8a3 c2c4:g h7h5 b2a3:g b8c6 f3e5:g d8f6 f2f4:g c6e5 e1e2:g
+b d2d4 g8f6:t g2g4 f6h5:g g4g5 h5f4:g g1h3 f4d3:g
+b d2d4 d7d5:t b2b4 b8c6:g c2c3 c8f5:g c1e3
+w e2e4:t e7e5 f2f4:x d7d5 b2b4:g f7f5 f1b5:g b8c6 e4f5:g g8h6
+w e2e4:t e7e5 b2b4:g d7d6 c2c4:g b7b5 d2d3:g
+b d2d4 d7d5:t g1f3 g7g5:g a2a4 h7h5:g c2c4 d5c4:g f3e5 a7a6:g
+w d2d4:t d7d5 c2c4:t a7a5 d1a4:g c7c6 a4c6:g
+b e2e4 c7c5:t d2d4 c5d4:t b2b3 a7a5:g g1h3 d4d3:g d1e2
+b d2d4 g8f6:t d1d3 f6d5:g d3b3 d5f4:g e1d1
+w d2d4:t d7d5 c2c4:t g8f6 b2b4:g c7c6 f2f3:g d5c4 e2e4:g d8d6
+w e2e4:t e7e5 f2f4:g b8a6 f1c4:g d8f6 c4f1:g d7d6 b1c3:g c8h3 g1h3:g g8h6
+w d2d4:t d7d5 c2c4:t e7e6 c4d5:g b8d7 d5e6:g a8b8 a2a4:g h7h5 e6d7:g c8d7 d1b3:g
+b d2d4 g8f6:t g2g3 e7e6:g g1h3 g7g5:g f2f3 h7h5:g
+b e2e4 c7c5:t f1e2 g7g5:g g1h3 h7h5:g
+w d2d4:t d7d5 c2c4:t e7e5 d1c2:g c8d7 g2g4:g d8f6 c1h6:g f6f2 e1f2:g f7f5
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 f6d5:g e2e3 e7e6:g f1d3 d8e7:g d1c2 a7a6:g
+b e2e4 d7d5:g f1d3 b8a6:g e4e5 b7b5:g g2g4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 g2g4:g d7d6 c2c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 f3g1:g c6a5 c4f7:g e8f7 c2c3:g a5b3 d1f3:g g8f6
+w e2e4:t c7c5 b2b4:g c5b4 f2f4:g e7e6 f1d3:g d8f6 a2a4:g g8h6 a1a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 h2h3:g f8a3 f3e5:g a3e7 c4e2:g g8h6 b2b3:g d4f5 e5g4:g h8f8
+b e2e4 d7d5:g b2b3 d8d6:g f1c4 d6g3:g d2d4 c8e6:g c1a3 d5c4:g a3c1 c4b3:g
+w e2e4:t e7e5 d2d4:t g8f6 f1e2:g f6h5 e2c4:g g7g5 c4f7:g e8f7 c2c4:g e5d4 d1h5:g
+b d2d4 g8f6:t c1d2 g7g5:g b2b4 d7d5:g g1h3 c8h3:g a2a3 h3g4:g e2e4 g4d1:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g h7h5 d1d4:g g8f6 a2a4:g c6b4 d4e5:g d8e7 e5h5:g f6e4
+w e2e4:t c7c5 d2d4:t h7h6 d1g4:g b8c6 b2b3:g c6d4 g4f5:g b7b5 f5f7:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c5 a2a3:g a7a6 c4f1:g a8a7 g2g3:g a7a8
+b e2e4 e7e5:t f1a6 f8d6:g b2b4 d6c5:g g2g4 b7b5:g a2a4 f7f5:g c2c3
+w e2e4:t d7d5 c2c3:g h7h6 f1b5:g b8c6 b2b4:g c8f5 g1h3:g f5d7 b5c4:g d5d4
+w e2e4:t c7c6 h2h4:g g8f6 g2g3:g d8a5 a2a4:g f6h5 f2f4:g a5c5 f4f5:g e7e5
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 f7f5:g f2f3 f5f4:g c1f4 c8f5:g
+b e2e4 e7e5:t b1c3 f8c5:g f1d3 c5e7:g d1g4
+w e2e4:t e7e5 g1f3:t c7c6 b2b3:g h7h5 d2d3:g g8h6 g2g4:g c6c5 b1d2:g h6g4
+w e2e4:t e7e5 g1f3:t f8a3 b2a3:g a7a5 f1e2:g g7g6 c2c4:g b8a6 e1g1:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 c6d4:g c1e3 g8f6:g e3d2
+b d2d4 f7f5:g e2e4 f5e4:t d1d3 e7e6:g d3e3 c7c5:g g1e2 b8a6:g h1g1
+b e2e4 e7e5:t h2h3 f7f5:g f2f3 c7c5:g e4f5 d8c7:g f1c4 g7g5:g
+b e2e4 e7e5:t f2f4 h7h6:g b1a3 h6h5:g g1f3 f8c5:g d1e2
+w d2d4:t a7a5 c1d2:g g8f6 h2h3:g b8a6
+b d2d4 d7d5:t c2c4 e7e5:g c1g5 g8e7:g g5c1 g7g6:g b2b3 b8c6:g h2h4 e7f5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 d8g5:g g1f3 g5e3:g c1e3 a7a5:g a2a3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b7b5 d1g4:g a7a6 c3c4:g b5c4 g1h3:g g7g6 g4f4:g
+w e2e4:t c7c5 d2d4:t f7f6 d1g4:g d8a5 b2b4:g b8c6 g4g5:g c5b4 a2a4:g g7g6 c2c4:g
+b d2d4 d7d5:t g1f3 g8h6:g c1e3 h6g8:g e3f4 g8h6:g f4d2 c7c5:g d4c5
+w e2e4:t e7e5 g1f3:t d7d6 c2c3:g f8e7 c3c4:g b8a6 f1e2:g c8e6
+b d2d4 d7d5:t c2c4 e7e5:g g1f3 c8f5:g f3d2 d5c4:g d4e5 h7h6:g g2g4
+w e2e4:t e7e5 g1f3:t c7c5 g2g4:g c5c4 b1a3:g b7b6 f3e5:g f7f6 e5f3:g f8d6
+w e2e4:t h7h6 g2g3:g d7d6 a2a4:g f7f6
+w e2e4:t c7c5 f2f4:g d7d5 g2g3:g g8h6 e4e5:g e8d7 f4f5:g h6f5 d1f3:g h8g8
+b e2e4 c7c5:t g1e2 a7a6:g b1a3 c5c4:g h2h4
+b e2e4 e7e5:t f2f4 d7d5:g c2c4 f8a3:g g2g4 a7a5:g h2h4 b8d7:g e1f2
+b e2e4 e7e5:t f1e2 f7f5:g b2b3 g7g5:g e1f1 h7h6:g
+w e2e4:t c7c5 b2b4:g b8a6 a2a4:g d8a5 h2h4:g c5b4 d1h5:g g7g5
+b d2d4 d7d5:t c2c4 b8c6:g e2e4 a8b8:g e4d5 g7g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 c4d5:g d7d6 a2a4:g c6a5 d5b7:g c8f5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e6e5 e2e4:g e8d7 c3a4:g h7h6
+w e2e4:t f7f6 d1f3:g b8a6 g2g4:g g8h6
+w e2e4:t e7e5 g1f3:t e8e7 c2c4:g g7g5 b1a3:g a7a6 f3d4:g e7f6
+b d2d4 e7e5:x d4e5 d7d5:g g1f3 f8b4:g c2c3 g7g6:g d1b3 e8e7:g c1g5 e7e6:g
+w e2e4:t c7c5 b2b4:g h7h5 d2d4:g h8h6 c2c3:g f7f5 f1c4:g d7d6 h2h4:g
+b e2e4 d7d5:g d1g4 e7e6:g g2g3 g8h6:g
+b e2e4 c7c5:t b2b3 e7e6:g c2c4 h7h6:g f1d3 d8c7:g a2a4 b7b5:g d1c2 b5c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 c4a6:g f7f6 a2a3:g b7a6 h1f1:g c6b8
+w e2e4:t c7c6 f1d3:g d8c7 d1h5:g c7g3 h5g4:g g3e5
+b d2d4 d7d5:t e1d2 c7c6:g e2e3 d8a5:g b1c3 a5c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8b4 b1d2:g f5f4 c2c3:g c6e7 d1c2:g b4c3 c4f7:g
+w e2e4:t e7e5 f2f4:g c7c6 f4e5:g f8c5 f1b5:g a7a5 a2a4:g c5d6 c2c4:g
+w e2e4:t e7e5 g1f3:t d8e7 c2c4:g c7c6 f3g5:g e7e6 b2b3:g h7h5 d1h5:g e8e7
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d2 b7b6:g f3d4 a7a5:g d4f5 g7g5:g
+w e2e4:t e7e5 f2f4:g f8a3 b1c3:g a3e7 f4e5:g h7h5 g1h3:g h8h6 e1f2:g a7a6 h1g1:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t d8d4 h2h3:g c8h3 d1d4:g f6d5 c3b1:g h3e6
+w e2e4:t d7d5 c2c3:g c8g4 e4d5:g g4d7 d1c2:g e7e5 a2a3:g b8a6 e1d1:g d7g4
+b d2d4 g8f6:t c1g5 d7d5:g c2c4 h7h5:g e2e4 d8d7:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c1g5 e8d7:g f1a6 e7e5:g d4e5 f8e7:g g1f3 e7d6:g
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 g7g6:g f1d3 f6g4:g d3e4 h8g8:g f3d4 g4f6:g d4e2
+b d2d4 f7f5:g e2e4 f5e4:t f2f3 h7h5:g h2h4 e4f3:g g2g4 f3f2:g e1f2 h8h6:g f2e1 h5g4:g
+w e2e4:t b8a6 h2h4:g g7g6 h1h2:g a6c5 d2d4:g g8h6 f1a6:g h6g8
+b e2e4 c7c5:t f1c4 g8h6:g b2b4 c5b4:g d1g4 b8c6:g c4f1 d8a5:g g4g7 b7b6:g
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 h7h6:g g2g4 d8h4:g e2c4 d7d6:g
+w e2e4:t e7e5 f2f4:g f8d6 f4f5:g g8f6 f1d3:g d6b4 h2h4:g e8g8 g1e2:g h7h5
+b e2e4 d7d5:g a2a4 g7g5:g f1e2 h7h5:g a1a3 a7a6:g b2b3 h8h6:g e2g4
+w e2e4:t e7e5 d2d4:t d7d6 c2c4:g d8e7 d4d5:g b8d7 c1f4:g c7c6 f4g3:g c6c5 b2b4:g d7f6
+w e2e4:t e7e5 g1f3:t d8g5 d2d4:g g5f5 g2g4:g c7c5 f3h4:g f5g6 f1h3:g c5d4 h4f5:g g6b6
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 c7c6:g g1f3 d8a5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d5 g4e5:g d5e5 d8e7:g e5g7 a7a5:g g7f7
+b d2d4 g8f6:t a2a4 d7d5:g a1a3 h7h5:g e2e3 c8h3:g
+w e2e4:t e7e5 g1f3:t f8d6 f3e5:g d6b4 e5d7:g h7h6 c2c3:g d8d7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b7b6 h1g1:g g8f6 d2d3:g h7h6 f3e5:g b8a6
+w e2e4:t c7c5 d2d4:t b8a6 b1a3:g h7h5 d1g4:g h8h6 f1a6:g b7b6 f2f4:g h6d6 g4d7:g c8d7
+b e2e4 c7c5:t d1e2 c5c4:g e2f3 e7e6:g f3g3 f8d6:g f1c4 h7h6:g g3c3 b8c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 a7a5:g b1c3 d8f6:g h2h4 b7b5:g h1g1 f8b4:g f3g5 f6f2:g e1f2
+b e2e4 e7e5:t g1f3 d7d5:g c2c4 f8c5:g h2h4 d5c4:g f1d3 c5f2:g e1e2 g8e7:g d1a4 d8d7:g e2f2
+b d2d4 d7d5:t c2c4 e7e5:g c1g5 e8d7:g c4d5 f8a3:g b2b3 d8f8:g e1d2 e5d4:g d5d6 a3b2:g d2d3
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t b1c3 d8d7:g c1g5 f7f6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c5 c4f7:g e8e7 f7e8:g d8e8 d1d7:g c8d7
+w d2d4:t d7d5 c2c4:t d5c4 f2f4:g b7b5 g1h3:g g8f6 e1f2:g e7e6
+w e2e4:t e7e5 g1f3:t g8h6 c2c3:g b8a6 b1a3:g
+w e2e4:t e7e5 d2d4:t a7a6 d1f3:g f7f5 f3g4:g a6a5 d4e5:g b8c6
+w e2e4:t g8f6 h2h4:g d7d5 g2g3:g b8c6 g1f3:g f6e4
+w e2e4:t c7c6 d1e2:g g8f6 c2c3:g b7b5 c3c4:g e7e6 g1f3:g
+w e2e4:t e7e5 c2c4:g b7b5 d1b3:g c8a6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t a7a5 d1d2:g d7d6 a2a4:g d8g5 d2c3:g e8d7 c3a5:g g5g3
+w e2e4:t e7e5 f2f4:x d7d6 d1e2:g c8f5 d2d4:g f5h3 e2f2:g c7c6
+b d2d4 e7e5:x d4e5 d7d6:t b1c3 a7a5:g c3e4 h7h6:g g1f3 c8h3:g e4f6 g8f6:g f3g1 d6e5:g
+w e2e4:t e7e5 f2f4:x f8c5 f1c4:g c5e3 d2e3:g d8h4
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8h4 f3h4:g g8e7 d1g4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g7g5 g2g3:g e7e5 a4b5:g c8g4 d4e5:g g4e2 a1a3:g d8d2 d1d2:g
+b e2e4 e7e5:t b1c3 g8f6:t b2b3 f6e4:g f1d3 g7g5:g c3d5 d8e7:g d5e7 d7d5:g f2f4 c7c5:g f4e5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8b4 f1b5:g b4a5 b5c4:g a5c3 b2c3:g a7a6 c4d5:g
+b e2e4 e7e5:t f2f4 f8e7:g c2c3 a7a6:g h2h3
+w e2e4:t e7e6 b2b4:g a7a5 f1d3:g d8f6 a2a4:g f6a1
+w e2e4:t b7b5 f2f4:g g7g6 g1f3:g f8g7
+w e2e4:t g8f6 b2b4:g c7c6 d1g4:g f6g8 g4h4:g d7d6 h4h5:g
+w e2e4:t h7h6 f2f3:g c7c5 g2g4:g b8a6 b2b4:g d7d6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 a2a4:g c7c6 c1e3:g f8b4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t d2d3 f8b4:g e1f1 c6d4:g c1d2 d4c2:g d2h6 c7c6:g d3d4 b7b5:g b1c3
+w e2e4:t h7h6 c2c3:g b7b6 d2d4:g c8a6 d1c2:g a6c4 b2b4:g c4e2
+w e2e4:t c7c5 b2b4:g e7e5 c1a3:g g8f6 h2h4:g h7h5 f1e2:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f7f6 g2g3:g d8e7 f3e5:g e7c5 d4c5:g g8e7 e5c6:g e7g6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8f6 c4f7:g e8f7 e1g1:g
+w e2e4:t c7c5 d2d4:t f7f5 d1d2:g g7g5 d2d3:g d8c7 d3h3:g e7e5 h3h7:g f8g7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:g d8c7 f1e2:g c7h2 c2c4:g g7g6
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 e8e7:g e5d7 a7a6:g c2c4
+b d2d4 d7d5:t c1f4 e7e6:g g1f3 b8d7:g f4g3 d8h4:g
+b d2d4 g8f6:t g1f3 h7h6:g c1h6 b7b5:g f3h4 f6h7:g h4f3 c7c5:g c2c3 d7d6:g h6g5
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 b8a6:g g1e2 d8d6:g h2h3 c8d7:g d2d4 e7e5:g a2a3
+w e2e4:t g7g6 c2c4:g e7e5 g2g4:g a7a6 h2h3:g g8f6 b2b4:g f8b4 g1e2:g f6e4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6g4 a2a3:g f8a3 d1g4:g a3b2 g4f4:g h7h6 c4e6:g h6h5 f4e5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d8a5 d1d4:g a5a2 c3d5:g f7f6 g2g4:g a2a1 d5c7:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d8c7 f1d3:g c7b6 a3b4:g e7e6 a1a7:g d7d5 g1f3:g g8f6
+b e2e4 c7c5:t g1h3 h7h6:g h3g1 c5c4:g e4e5 d8b6:g h2h3 b6a6:g b1c3 g7g5:g
+b e2e4 e7e5:t h2h4 e8e7:g f1d3 d7d6:g
+b d2d4 f7f5:g f2f3 b8a6:g a2a4 g8h6:g a1a3 c7c5:g
+w e2e4:t e7e5 f2f4:x c7c5 g2g4:g b8a6 f1d3:g
+b e2e4 c7c5:t d2d4 c5d4:t b2b3 a7a5:g g1f3 h7h5:g f3d2 d4d3:g d1g4
+w d2d4:t h7h6 b1d2:g a7a6 d2e4:g c7c6 b2b4:g
+w e2e4:t e7e5 d2d4:t e5d4 f1b5:g f8b4 c1d2:g b4d6 g1h3:g
+b e2e4 c7c5:t f1c4 h7h5:g b1c3 g8h6:g
+w e2e4:t e7e5 g1f3:t f8d6 g2g4:g a7a5 c2c4:g f7f6 a2a4:g
+b e2e4 c7c5:t d2d4 c5d4:t c1g5 d8a5:g b1d2 a5b5:g a1c1 b5a5:g d1e2 a5c7:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d8f6 b2b4:g a7a6 f1c4:g
+b e2e4 e7e5:t b1c3 b7b5:g c3a4 d8e7:g f1b5 c7c5:g a4c5
+w e2e4:t c7c5 d2d4:t c5d4 b1a3:g d7d5 c2c4:g c8g4 d1c2:g g4d1 g2g4:g d8c7 h2h4:g
+b d2d4 d7d5:t g1f3 c8d7:g b1d2 h7h5:g d2b3 c7c5:g c1e3
+b e2e4 c7c5:t d2d4 c5d4:t d1d3 b7b5:g c2c4 b5c4:g a2a3 c4d3:g b1d2 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 b7b6:g b2b4 d7d5:g f3g1
+b e2e4 d7d5:g b2b3 d8d6:g d2d3 d6h2:g g1f3 h2d6:g c1d2
+w e2e4:t c7c5 f1e2:g d8a5 e1f1:g a5a6 f2f4:g b8c6 g1h3:g
+b e2e4 d7d5:g d2d4 b7b5:g b1c3 d8d6:g g1h3 d6d8:g f1b5
+w d2d4:t d7d5 c2c4:t g8h6 e2e4:g b7b5 c4b5:g d5e4 b1c3:g c8b7 c1h6:g b7c6 d4d5:g
+w d2d4:t d7d5 c2c3:g c8g4 c3c4:g b8c6 c1f4:g
+b e2e4 e7e5:t f2f3 f7f6:g f1c4 b7b5:g
+w d2d4:t d7d5 c2c4:t d5c4 c1d2:g c7c6 d4d5:g d8b6 b2b4:g b6c5 a2a3:g c5f2
+b e2e4 e7e5:t d1h5 f8d6:g h5h3 g7g6:g b2b3 d8h4:g h3d7
+w e2e4:t c7c5 g1f3:g d7d5 h1g1:g b8c6 a2a4:g c6a5
+b d2d4 d7d5:t g1f3 b8c6:g f3g5 g7g6:g f2f4 c6b8:g
+b d2d4 e7e5:x d4e5 b8c6:t a2a4 c6e5:g d1d7 e5d7:g a1a3 b7b6:g b2b3 c8a6:g
+w e2e4:t c7c5 b2b4:g d8c7 f1c4:g c7g3 e4e5:g g8f6 c4f7:g e8f7
+b d2d4 d7d5:t c2c4 e7e6:t c1f4 b8c6:g d1c2 d8d6:g c2c3
+w e2e4:t e7e5 d2d4:t f8b4 c2c3:g b4c3 b2c3:g g8h6 c3c4:g a7a6
+w d2d4:t d7d5 c2c4:t e7e6 h2h4:g c8d7 c4c5:g g7g6
+w e2e4:t e7e6 d1f3:g f8a3 f3b3:g g8e7 f1c4:g
+w e2e4:t e7e5 f2f4:x a7a6 d2d4:g e5d4 d1d2:g d8h4 e1d1:g h4h2 f1a6:g h2g1
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f3d4:g c6a5 c2c4:g a5c6 e1e2:g g7g5 b1a3:g f8d6
+b d2d4 d7d5:t e1d2 b8a6:g f2f3 c7c5:g g1h3
+b d2d4 f7f5:g e2e4 f5e4:t c1f4 c7c5:g c2c4 g8f6:g d4d5 f6d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5a6 f8b4:g a6b7 g7g5:g h2h4
+w e2e4:t e7e5 d2d4:g f7f5 d1f3:g g8e7 c1f4:g f5e4
+w e2e4:t e7e5 g1f3:t g8h6 g2g3:g d8e7 h1g1:g
+b d2d4 f7f5:g e2e4 f5e4:t d1g4 e7e5:g f1c4 b8a6:g c4g8 g7g5:g d4e5 c7c5:g a2a4
+w d2d4:t a7a5 e2e4:g g8h6 b2b4:g b7b5 a2a4:g
+w e2e4:t e7e5 f2f3:g d8g5 e1f2:g g5g2 f2g2:g f7f5 c2c4:g g7g6 b1a3:g d7d5
+b e2e4 e7e5:t f1b5 g7g6:g b5d7 c8d7:g
+b d2d4 f7f5:g e2e4 f5e4:t b1d2 e7e5:g d1f3 e5d4:g f3h3 h7h6:g a2a3 b8a6:g
+w e2e4:t e7e5 b1a3:g b8a6 f2f3:g a6b4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8f6 f1c4:g f6d5 d1e2:g f7f6
+w e2e4:t e7e5 g1f3:t f7f5 d2d3:g c7c5 c1f4:g d7d5 e4d5:g f8e7 f4e5:g
+w e2e4:t e7e5 a2a4:g g8f6 f1c4:g b8c6 b1a3:g f6g4 c2c3:g
+w d2d4:t b7b5 g1f3:g d7d6 c2c4:g f7f6 a2a4:g e8d7 c4b5:g a7a5 a1a2:g f6f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 b1c3:g c6a5 h1g1:g d7d5 c4b5:g c8d7
+w e2e4:t d7d5 f1c4:g d5c4 g2g4:g d8d2 e1d2:g
+b e2e4 e7e5:t f2f3 h7h5:g c2c3 d8e7:g a2a3 e7a3:g
+w d2d4:t g8h6 d4d5:g b7b6 f2f3:g e7e5 c2c4:g
+b e2e4 e7e5:t b2b4 g7g5:g b1c3 b7b6:g c1a3 b6b5:g
+b d2d4 d7d5:t f2f4 a7a5:g f4f5 b8c6:g e2e3 c6d4:g a2a3 d4f3:g g1f3 c8d7:g
+b e2e4 e7e5:t g1e2 a7a5:g b1c3 f8b4:g e2g3 g7g5:g d1e2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g e7e5 f2f4:g f8b4 f4e5:g f7f5 e5e6:g b8c6 e4f5:g c6b8 a2a4:g
+w e2e4:t e7e5 g1f3:t d8e7 c2c4:g e7d6 g2g3:g g8f6 d2d3:g
+b d2d4 d7d5:t c2c4 f7f6:g b1c3 d5c4:g c1d2 b8a6:g d2g5 c7c5:g g5c1
+w e2e4:t g7g5 b1c3:g h7h5 f2f4:g g5g4 c3b5:g f8g7
+w d2d4:t d7d5 c2c4:t d8d7 b1c3:g b7b5 a2a4:g b5b4
+w e2e4:t e7e5 g1f3:t g8e7 b1a3:g f7f5 f3d4:g d7d5 b2b4:g b7b6
+w e2e4:t e7e5 d2d4:t a7a5 g1f3:g b8a6 a2a3:g f8c5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t a7a5 f3f4:g c7c5 f1d3:g c8g4 d4d5:g b8a6 c3e2:g g4h5 d3b5:g
+b e2e4 e7e5:t f1d3 g8f6:g d1h5 g7g5:g
+w d2d4:t d7d5 c2c4:t c7c5 e1d2:g b7b6 f2f4:g e8d7
+w e2e4:t e7e5 f2f4:x g8f6 b2b4:g f6e4 f1e2:g e4d2 b1d2:g d8f6 e2f3:g f6g5 d2b3:g d7d6
+w e2e4:t f7f6 d1h5:g g7g6 f2f4:g e7e6 g1f3:g
+b e2e4 e7e5:t g1f3 d7d5:g f3g5 f7f6:g b1a3 d5d4:g d1g4
+b e2e4 c7c5:t d2d4 e7e5:g e1e2 d8b6:g b2b4 c5c4:g e2f3 d7d6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 d8h4:g d1h5 h4h2:g h1g1 d7d5:g f1e2
+b e2e4 e7e5:t g1f3 c7c6:g h1g1 a7a5:g b1a3 g7g5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6e4 c4e6:g e8e7 c3a4:g b8a6 a4c3:g a8b8 g1f3:g a6c5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t f2f3 h7h5:g b2b3 b8d7:g
+w e2e4:t c7c6 e4e5:g h7h6 d2d3:g f7f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t d7d6 c4d5:g g7g5 e4f5:g b7b6
+b d2d4 d7d5:t c2c4 b7b5:g e2e3 d8d6:g a2a4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 e8d7:g e1e2 b7b5:g
+b e2e4 d7d5:g e4d5 g8f6:t a2a3 f6d5:g f2f4 g7g5:g d2d3 c8d7:g g2g3 a7a5:g c2c4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 b8c6:g d1d3 g8f6:g
+w d2d4:t e7e5 e1d2:g e8e7 b2b4:g e7d6 d2d3:g d6e6 g1h3:g c7c6
+b d2d4 f7f5:g g1f3 f5f4:g b1d2 g8f6:g b2b4 b7b5:g c1b2 h7h5:g f3g5 h8g8:g
+w d2d4:t e7e5 d4d5:g d8e7 d1d2:g h7h5 d2c3:g g7g5
+w e2e4:t c7c5 b2b4:g d7d6 a2a4:g g7g5 g1f3:g a7a5 f3g1:g c8f5 f1c4:g a5b4 c4b5:g b8d7
+w d2d4:t d7d6 h2h3:g a7a6 c1f4:g f7f5 f4h6:g e8d7 g1f3:g a8a7
+b e2e4 c7c5:t f1b5 g7g6:g d1h5 d8b6:g h5h3 b6c7:g h3d7 c8d7:g b1a3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t a2a3 c7c5:g c2c4 d8e7:g f3h4 f6g4:g c1d2 d7d5:g d1f3
+w e2e4:t a7a6 h2h4:g a6a5 h1h2:g h7h5 f1e2:g g7g6
+w e2e4:t a7a6 a2a4:g e7e6 e4e5:g f7f5
+b d2d4 e7e5:x d4e5 b8c6:t c1f4 f8b4:g c2c3 c6b8:g f4c1 d8e7:g c1h6 e7g5:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 d8d5:g f3g5 f8b4:g a2a4 c7c6:g g5f7 d5f7:g e2d3 b4d2:g b1d2
+w e2e4:t e7e5 f2f4:g g8e7 a2a4:g e7g6 f1a6:g g6f4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 a7a5:g d2d4 c7c5:g f4f5 f8e7:g g2g3 c5d4:g
+b d2d4 d7d5:t c2c4 e7e6:t c4c5 g8f6:g d1b3 e6e5:g g2g3 e5e4:g b3b7 f6h5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f6h5 a1c1:g d8f6 e1d2:g b8c6 c4c5:g e8e7 g2g4:g c6a5 f1h3:g
+w e2e4:t g8f6 c2c4:g b7b6 h2h4:g b8c6 f1d3:g f6h5
+b d2d4 d7d5:t g1f3 d8d6:g c1e3 b7b5:g e3d2 d6a6:g c2c3 a6a2:g d2e3 a2a3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f1a6:g d7d5 f3g5:g c8g4 a6b5:g c7c6 g5f7:g f8g7 b5d3:g d8f6
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 e5d4:g g1h3 g8e7:g h3g5 e8d7:g
+w e2e4:t c7c5 d2d4:t c5d4 d1d4:g g8f6 g2g4:g f6h5 d4g7:g d7d5 g4h5:g b8c6 g1f3:g
+w d2d4:t d7d5 c2c4:t e8d7 g2g4:g d5c4 e2e3:g c7c5 g1e2:g e7e6 f1h3:g d8b6 a2a4:g b6a5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g e8e7 f1c4:g b8c6 c4f7:g d8e8 d2d3:g e7d8 b2b4:g c6e5 f3e5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8g5 h1g1:g g5g2 d1e2:g d6d5 f3d4:g a7a6 e4d5:g g7g5
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t f2f3 a7a5:g c1h6 g7g6:g b1c3 h8g8:g d1b3 b8a6:g e1d2 g8h8:g
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 b8d7:g c2c4 c7c5:g g2g4 h7h6:g d1b3 g7g6:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 d8d6:g c1f4 d6b6:g f4g5 c8d7:g g5h6 f6g4:g d1g4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t g1f3 f8b4:g b1d2 g4e5:g f3g1 c7c6:g f2f4 d7d5:g f4e5 g7g5:g d1b3
+w e2e4:t h7h5 b2b4:g d7d5 h2h4:g b7b6 f2f4:g f7f5 d1g4:g
+b d2d4 d7d5:t c2c4 e7e5:g a2a3 d5c4:g c1e3 c8h3:g e3g5 g8h6:g e2e3 f8c5:g d1d3 e5e4:g g1h3
+b e2e4 d7d5:g f1e2 e7e5:g e1f1 g8e7:g c2c4 c8f5:g f2f3 f5g4:g a2a4 b8d7:g e2d3
+w d2d4:t d7d5 c2c4:t c8g4 c4d5:g g4e2 d1e2:g e7e5 e2e3:g b7b5 g2g4:g g7g6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b2b4 b5c4:g b4c5 f6g8:g d1c2
+b e2e4 d7d5:g f1c4 g7g5:g e1f1 d5c4:g b1c3 h7h5:g d1e2 f7f5:g g2g3
+w e2e4:t a7a5 f2f4:g d7d6 b2b3:g e7e5 a2a4:g f7f5 c1a3:g c8d7 d1h5:g g7g6
+w e2e4:t g8f6 a2a4:g g7g5 d1f3:g b8a6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8d7 c4f7:g e8f7 c2c4:g g8h6 e1e2:g g7g6 b1c3:g f8g7 g2g3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5e2 g7g5:g e2a6 c6b8:g f3g5 f6g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 e1e2:g b4d2 h1g1:g d2f4 g1f1:g f4g3 b2b4:g
+w d2d4:t e7e6 h2h3:g d7d5 e2e4:g f7f5 c1e3:g g8h6 e3h6:g b8d7 a2a3:g a7a6
+b d2d4 d7d5:t g1h3 c8h3:g g2h3 h7h6:g c1f4
+b e2e4 c7c5:t d2d4 c5d4:t d1d3 d8a5:g b2b4 g7g6:g b1c3 a7a6:g
+b d2d4 f7f5:g e2e4 f5e4:t f2f3 e4e3:g f1a6 g7g5:g b1a3 b7b6:g c2c4 g8f6:g c1e3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c2c4 f8b4:g c1d2 d4d3:g f3d4 c7c5:g e4e5 a7a5:g a2a3
+w e2e4:t c7c5 d2d4:t c5d4 b1c3:g d4d3 f1d3:g g8f6 e1f1:g g7g5 d1d2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t e7e6 d1d3:g d7d5 e4e5:g f8e7 d3d4:g e7c5 b1a3:g e8d7 f1c4:g d7e7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4d3 g8f6:g h1g1 g7g5:g c2c4 d4f3:g e1e2 c7c6:g e2f3 b7b5:g
+b e2e4 e7e5:t g1f3 d7d5:g b2b3 c8f5:g c2c4 a7a5:g
+w e2e4:t b8a6 d2d4:g g8f6 b2b4:g b7b6
+b e2e4 e7e5:t c2c3 a7a5:g b1a3 f8a3:g f1b5 f7f5:g d1f3 f5e4:g f3e4 h7h5:g e4a4
+w e2e4:t e7e5 f2f4:x f7f6 g1f3:g b8c6 f4f5:g d7d5 b1c3:g h7h6 b2b4:g
+w e2e4:t g8f6 f2f3:g c7c6 f1b5:g f6d5 e4d5:g
+b d2d4 f7f5:g b2b3 g7g5:g g2g4 e7e6:g e1d2 f8d6:g c2c3 b8a6:g d2c2 f5g4:g
+w e2e4:t e7e5 b1c3:t d7d6 b2b4:g f8e7 d2d3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t h2h3 b8c6:g g2g4 c6d4:g c1e3 b5c4:g d1c1 d4b3:g
+b e2e4 e7e5:t g1f3 a7a5:g c2c3 b8a6:g d1b3 a5a4:g f1c4 d8f6:g
+b d2d4 e7e5:x d4e5 b8c6:t c1h6 g7g5:g b2b3 d7d6:g d1d3
+b d2d4 g8f6:t h2h3 h7h6:g b2b3 b7b5:g b1c3 e7e6:g c1e3 d7d5:g e3f4 h8g8:g
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 b7b6:g e1f1 f6e4:g c2c4 e4c5:g f1g1 a7a5:g b5a6 b8a6:g
+w e2e4:t h7h5 a2a4:g g7g5 f2f3:g b7b5 c2c4:g b5c4 f3f4:g c7c5 h2h3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 d7d5:g f2f4 f8b4:g b1d2 b8c6:g e5f6 a8b8:g g2g4 g7g5:g
+b e2e4 d7d5:g e4d5 g8f6:t b1c3 d8d5:g d1f3 b7b6:g c3d5 c8f5:g
+w d2d4:t d7d5 c2c4:t c8g4 e2e4:g g8h6 d1d3:g g4c8 c1d2:g h8g8 d3f3:g
+w e2e4:t f7f6 d1e2:g d7d5 a2a4:g f6f5 e2d3:g a7a6 d3c4:g c8d7 e4f5:g b8c6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 f2f4:g h7h5 c1d2:g f7f5 h2h3:g
+b d2d4 f7f5:g g1h3 d7d5:g h3f4 b8a6:g c1e3 e7e5:g d1d3 e8e7:g d4e5 b7b5:g
+b d2d4 d7d5:t e2e4 c8g4:g e4e5 b7b6:g c1f4 h7h5:g
+w e2e4:t e7e5 g1f3:t g8f6 g2g4:g f6g4 f3g1:g c7c6 f1b5:g f8d6 b5e2:g g7g6 a2a4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g h2h4 b8a6:g g1h3 e8e7:g f1c4 f7f5:g b2b3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t d1d4 a7a5:g f1b5 g7g5:g b5f1 b8c6:g d4d7
+w e2e4:t e7e5 f2f4:g e5f4 d2d4:g c7c5 d1e2:g d8f6 a2a4:g b8a6 e2h5:g c5d4 h5f5:g
+b e2e4 c7c5:t d2d3 c5c4:g d3c4 e7e5:g f1e2 f8b4:g c2c3 b4c3:g b1c3 d8e7:g
+w e2e4:t d7d5 e4d5:g a7a5 h2h4:g g8f6 f2f3:g b7b5
+b e2e4 e7e5:t g2g4 b8c6:g f1a6 f8c5:g
+w e2e4:t d7d5 c2c3:g e7e5 d1b3:g f7f6 f1a6:g h7h5 e1d1:g c8f5 b3c2:g d5d4
+w e2e4:t c7c6 h2h4:g b8a6 f2f3:g e7e6 g1e2:g d8c7 e4e5:g f8d6
+b d2d4 d7d5:t e1d2 c7c5:g d1e1 d8a5:g d2d1 g8f6:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1e3 c7c5:g a2a3 f7f5:g g1f3 h7h5:g d1d5
+w e2e4:t e7e5 g1f3:t f8c5 b1a3:g c5e3 h1g1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4e2 d4f3:g g2f3 h7h6:g h2h4 d8f6:g e2a6 h6h5:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 f6d7:g b1c3 f7f5:g c3e2 e7e6:g a1b1 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5f2 e1f2:g f7f6 c4f7:g e8f7
+w e2e4:t b7b5 c2c4:g c8b7 d1c2:g b7e4 c4c5:g
+w e2e4:t e7e5 b1c3:t a7a5 f2f3:g e8e7 h2h4:g d7d6 f1d3:g a5a4 c3a4:g c8g4 b2b4:g d8d7
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:g f3h4 f8c5:g f2f4 a7a5:g h4f3 c5f8:g f3h4 c7c5:g
+w e2e4:t e7e5 g1f3:t h7h6 f3e5:g b8a6 d1f3:g d8f6
+b d2d4 d7d5:t c1f4 a7a5:g e1d2 b8d7:g h2h4 d7f6:g b2b3 b7b5:g f4d6 h7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b3:g b7b5 c2c3:g g8e7 h1g1:g e7f5 f3e5:g
+b d2d4 d7d5:t e2e4 g7g6:g f1d3 h7h6:g d1e2
+b e2e4 e7e5:t f1e2 a7a6:g a2a4 a8a7:g e2f3 f8e7:g g1e2 d7d5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 g7g5:g c1g5 d8a5:g g5d2 f6e4:g d5d6 h7h6:g d1c1
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 h2h3:g g8e7 c4d5:g h8g8 c2c4:g h7h6 d1a4:g e7d5
+w e2e4:t e7e5 d2d4:t c7c5 b2b4:g e8e7 d4c5:g e7e6
+b d2d4 f7f5:g b2b3 a7a5:g g1f3 e8f7:g
+b d2d4 e7e5:x b1d2 f8c5:g f2f4 f7f6:g d4d5 e8f8:g d2b3 d8e8:g g1h3 c5b4:g b3d2
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g a2a3 f8e7:g d1f3 b8d7:g g1e2 f6d5:g f3e3 d5f6:g
+b e2e4 e7e5:t f2f4 f7f5:g e1f2 b8a6:g f1a6 f8c5:g f2e2 h7h5:g e2d3 e8e7:g
+b e2e4 d7d5:g e4d5 g8f6:t f1a6 d8d5:g g1e2 b8a6:g e2d4 c8h3:g
+b d2d4 f7f5:g c2c4 c7c5:g f2f3 c5d4:g c1e3 g7g5:g b2b4
+w e2e4:t e7e6 c2c4:g b8c6 e1e2:g f7f6 d1e1:g f8c5 d2d4:g a7a6 d4c5:g c6e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t d8f6 f3e5:g g8e7 c4b3:g f6e5 d1h5:g e8d8
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g1f3 d8a5:g c1d2 a5d2:g b1d2 f6e4:g d2b1
+b e2e4 e7e5:t b1c3 g8f6:t f1c4 h7h6:g c4e6 c7c6:g e6f5 f6e4:g f5d7
+b e2e4 e7e5:t d2d3 d8e7:g g1h3 e7d6:g c2c3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t d7d5 f2f4:g e5f4 a1b1:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g e1d2 e7e5:g b2b3 g8e7:g d1e1 d7d5:g f3h4 e5d6:g
+b e2e4 c7c5:t g1e2 e7e5:g b2b3 f7f5:g e2d4 f5e4:g d4e2 b8a6:g b1c3
+b d2d4 f7f5:g e2e4 f5e4:t c2c4 h7h5:g f2f4 g7g6:g f4f5 b8a6:g d1e2
+w e2e4:t e7e5 g1f3:t d8e7 f1d3:g d7d5 a2a3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b5 d1c2:g g7g6 c3d4:g d7d5 c2d2:g d5e4 d2h6:g g8f6
+w e2e4:t b8c6 f2f4:g d7d5 h2h4:g d5e4 d1f3:g c6b4 f3a3:g f7f6 a3a7:g
+b d2d4 g8f6:t c1f4 f6g8:g f4c1 g8h6:g b2b3 e7e6:g c1b2
+b d2d4 d7d5:t e1d2 b8d7:g f2f4 c7c5:g c2c3 g8f6:g d2e3 e7e5:g g1f3
+w e2e4:t c7c6 g1e2:g f7f5 a2a4:g g8f6 b2b3:g f5e4 h1g1:g e4e3 b3b4:g f6d5
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g d8f6 c2c4:g c6d4
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1f4 d8a5:g c2c3 d4d3:g e4e5 a5e5:g f4e5 f7f5:g
+w e2e4:t e7e5 d2d4:t f8a3 f1c4:g g8f6 h2h4:g e5d4
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 e8e7:g c2c4 d7d5:g e1e2 g7g5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1h3 g7g5:g f1b5 c7c6:g h1g1 b8a6:g e1e2 h7h6:g b5a6 d5f6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f5 h2h4:g d7d6 b2b4:g d8g5 h4g5:g e8d7 f1b5:g d6d5 f3h2:g d5d4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4e6 c6e7:g d2d4 f6h5:g d4e5 b7b5:g
+w e2e4:t e7e5 g1f3:t d7d5 b1c3:g c8e6 g2g3:g b8d7 f1e2:g c7c5 h2h4:g g8f6
+b d2d4 g8f6:t c2c4 g7g6:g g1h3 g6g5:g g2g3 h7h5:g b2b4 c7c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 c4f7:g e8e7 f7c4:g g8h6 f3h4:g a7a5
+w e2e4:t c7c5 d2d4:t d8c7 d1e2:g h7h6 e2d2:g g8f6 d2f4:g
+w e2e4:t b8a6 f1b5:g c7c5 g2g3:g h7h6
+b e2e4 e7e5:t f1d3 c7c5:g d3a6 g8f6:g b1c3
+b d2d4 g8f6:t c2c4 e7e5:g e2e3 h7h6:g a2a4 h8g8:g d1f3 f8a3:g f3d1
+b e2e4 d7d5:g e4d5 g8f6:t d5d6 f6d5:g f2f4 f7f5:g d6d7 b8d7:g g1f3 a7a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d5 d1h5:g c8f5 f2f3:g d8a5 b1d2:g a5c3 h5h4:g a7a5 f1b5:g
+w d2d4:t d7d5 c2c4:t c8d7 e2e4:g b8a6 e1e2:g a8c8 d1d3:g g8h6
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 b7b6:g h4f5 g8f6:g
+b d2d4 e7e5:x d4e5 a7a5:g c1d2 d7d6:g d2g5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1a3 c6d4:g g2g4 d4b3:g c1f4 e7b4:g f4d2 b4d2:g d1d2
+b e2e4 e7e5:t g2g3 d8g5:g a2a3 g8e7:g b2b3 g5d2:g d1d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 c4d5:g g8f6 e1e2:g f6h5 d1g1:g c6b8 d5e6:g c7c5 e6d7:g
+w d2d4:t h7h6 g2g3:g c7c6 d1d3:g d8a5 b1d2:g a5f5 d3f5:g d7d5 f5d7:g
+w e2e4:t g8f6 h2h3:g h7h5 f1c4:g g7g6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 h2h3:g f8a3 f1a6:g g8h6 e4d5:g a3d6 a6b7:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g8f6 a3b4:g d8d6 h2h4:g c8d7 c2c4:g
+b d2d4 d7d5:t b1c3 g7g6:g f2f3 c7c5:g d1d3 d8c7:g d3d2 c5d4:g d2g5 c8g4:g
+b d2d4 d7d5:t g1f3 f7f6:g c1d2 b7b6:g g2g3 e7e5:g d2f4 e5e4:g
+b e2e4 e7e5:t b1c3 g8f6:t f1c4 b7b5:g c4b3 f8c5:g g1h3 c8b7:g b3f7 e8f7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d3:g d8e7 c2c4:g a8b8 e1e2:g e8d8
+w e2e4:t e7e5 b1c3:t g8f6 d1f3:g c7c6 h2h4:g f8b4 c3a4:g b4f8 a4b6:g f6e4 g1h3:g f8d6
+b e2e4 c7c5:t a2a3 d7d5:g b2b4 c8f5:g b4b5
+b d2d4 e7e5:x d4e5 b8c6:t c1f4 d8f6:g d1d3 f8b4:g b1c3 b4f8:g e1d2 d7d5:g c3d5 f8d6:g
+w e2e4:t g7g6 h2h3:g a7a5 f2f3:g b8a6 c2c4:g a6c5
+w d2d4:t g8f6 c1e3:g g7g6 d1d2:g b7b6 h2h4:g d7d5
+w e2e4:t e7e5 g1f3:t d8f6 d2d4:g e5d4 e4e5:g
+w d2d4:t d7d5 c2c4:t e7e6 e2e3:g b7b6 b1d2:g c8a6 d2f3:g a6b7 f3d2:g d8g5 g1h3:g c7c6
+w e2e4:t b7b6 b2b4:g d7d5 g1e2:g c8e6 d2d3:g f7f5 f2f4:g g7g6 c2c3:g
+w e2e4:t b8a6 b1c3:g b7b5 c3d5:g c7c6
+w e2e4:t c7c5 d2d4:t b8c6 c2c4:g d7d5 h2h3:g a7a5 e1d2:g c8d7
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 f8b4:g c2c3 d4c3:g c1f4 b4f8:g b1c3 h7h5:g f4g3 c7c5:g c3d5
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 e7e5:g c4f1 d8a5:g b1c3 g8h6:g d1d4 a5c3:g e1e2 c3d3:g
+b e2e4 d7d5:g e4d5 b8c6:g d2d4 e8d7:g d1f3
+b e2e4 c7c5:t d2d4 c5d4:t g1h3 g8f6:g e4e5 b8a6:g
+w e2e4:t e7e5 g1f3:t f8a3 f3d4:g a3e7 g2g3:g b8c6 a2a4:g
+w e2e4:t c7c5 f1b5:g d8c7 b5c6:g d7c6 d1h5:g a7a6 a2a4:g c8f5 h5h7:g f5g6
+b e2e4 e7e5:t b1c3 f7f5:g d1f3 f5f4:g b2b4 f8e7:g f1e2 b7b6:g h2h3 c8b7:g e2a6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5f1 d8e7:g b2b4 a8a7:g c2c4 c6d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h5 h1f1:g f8a3 c4f7:g e8f7 d2d3:g f7e8
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g f8c5 f2f4:g
+b d2d4 g8f6:t c2c4 e7e5:g c1g5 e5d4:g a2a4 f8c5:g d1d4
+b e2e4 d7d5:g d2d3 e7e6:g c1f4 f8c5:g
+w e2e4:t e7e5 g1f3:t d8g5 d1e2:g g5h4 f3h4:g f7f6 e2d3:g b8a6 b1c3:g
+w e2e4:t e7e5 f2f4:x d8g5 f1a6:g b8a6 b1a3:g g5h4 e1e2:g f8e7 g1h3:g h4h5 e2e3:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 b8d7:g h2h3 h8g8:g
+w d2d4:t g8h6 c1h6:g h8g8 e2e4:g g8h8 a2a4:g b7b5 g2g4:g
+b d2d4 d7d5:t g2g4 d8d7:g c1e3 d7d6:g
+b e2e4 e7e5:t b1c3 b7b6:g a1b1 h7h5:g h2h3 f8c5:g b2b3 c5f2:g e1f2
+w e2e4:t e7e6 f2f3:g f8c5 b1a3:g c5b4 e1e2:g g8f6 c2c3:g b4a3 e2e3:g f6g8
+w e2e4:t e7e5 g1f3:t d7d6 f3h4:g d8f6 f1b5:g c7c6 d2d4:g f6e6 e1e2:g
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 e7e6:g h2h4 g7g6:g h5h7
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 c6b4:g a2a3 b4c2:g
+w e2e4:t g8h6 b2b3:g h6g4 d1e2:g b7b5 c1b2:g b8a6 f2f3:g h7h5 b2a3:g
+b d2d4 f7f5:g b2b4 g7g5:g c1e3 g8h6:g c2c4 a7a6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8f6 b2b4:g f6e5 c3d4:g e5e4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5d6 c7c5:g d2d4 b8d7:g b2b3
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 d8f6:g b1d2 e5e4:g d2c4
+w e2e4:t e7e5 g1f3:t d8h4 d1e2:g h4f4 e2a6:g g8e7 a6a7:g f7f6
+b e2e4 e7e5:t f1e2 f8d6:g c2c3 h7h6:g f2f3 b8a6:g b2b3 h6h5:g c1b2 e8e7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 d7d6:g f1b5 b8c6:g b5c4 c8d7:g g2g4 d7f5:g c4b3 f5g6:g c3d5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t a7a6 a2a4:g a8a7 b2b4:g f8b4 e1e2:g b4f8 c2c4:g a6a5 e4e5:g
+w e2e4:t e7e5 g1f3:t h7h5 c2c3:g f8b4 d2d4:g c7c5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d5 f1b5:g b8c6 g2g4:g e8d7
+w e2e4:t c7c5 f2f3:g b8a6 b2b3:g c5c4
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g c7c6 f3g5:g d8f6 c2c4:g d6d5 g5h7:g f8a3 b5c6:g e8d8
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t b1a3 d8d6:g d1e2 b7b5:g e2b5 b8c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 f8d6:g c2c3 f7f5:g f3e5 g7g5:g
+b e2e4 d7d5:g b1c3 d5e4:g b2b3 d8d2:g c1d2 e7e5:g g1e2 f8b4:g c3e4
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 g7g6:g f1c4 g8f6:g
+w e2e4:t e7e5 g1f3:t b8a6 h2h4:g d8e7 a2a4:g e8d8 h1h3:g a6c5 f3h2:g a7a6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8e6 a2a4:g d8d7 h2h3:g c7c5 c4d5:g e6f5 e1f1:g d7c7
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 b7b5:g f1b5 c8a6:g g1h3 c7c5:g h3f4 g7g6:g f4d3 e4e3:g
+w e2e4:t g8h6 d2d4:g a7a5 d1e2:g f7f6 g2g4:g h6g4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8f6 c1e3:g d7d5 d1f3:g c8f5 e3h6:g f6e6 f3e2:g e8e7
+w d2d4:t d7d5 e2e4:x c8g4 b2b4:g g4h3 g2h3:g g8f6 f1d3:g h7h6 d3b5:g f6d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 d8f6:g f3e5 f8b4:g d1e2 c6a5:g e5f3 f6d6:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 c8h3:g f1c4 h7h5:g c4a6 c7c5:g
+w e2e4:t c7c6 g2g3:g b7b6 e1e2:g d7d6 f2f4:g c8b7
+b e2e4 e7e5:t a2a3 a7a5:g h2h3 c7c5:g b2b3 f7f6:g h1h2 b8c6:g c2c4 b7b5:g
+w e2e4:t c7c5 b2b4:g e7e5 d1e2:g c5c4 d2d4:g g8e7 f2f3:g e7d5
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 a7a5:g d1d2 h7h5:g e4e5 d4d3:g d2d1 d3c2:g c1e3 c2b1q:g
+w e2e4:t e7e5 f2f4:x a7a6 f1c4:g e5f4 e4e5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8c6 f1a6:g e8e7 c3d4:g b7b6 b2b3:g c8b7
+b d2d4 d7d5:t g2g4 h7h5:g d1d3 e8d7:g d3c4 d5c4:g f1h3 h5g4:g h3g4 f7f5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d8c7 e4e5:g c7e5 d1e2:g a7a5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3d4 b7b6:g c4f7 e8f7:g e1f1 h7h5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d8c7 f1a6:g b8c6 a6c4:g g8f6
+w e2e4:t e7e5 f2f4:x e5f4 b2b4:g g8h6 f1c4:g f4f3
+w e2e4:t e7e5 f2f4:x g8e7 f1e2:g c7c5 b2b4:g e7g8 g1f3:g d8h4 g2g3:g d7d6 f3h4:g
+w e2e4:t h7h5 d2d4:g h8h6 b2b3:g d7d6 e1e2:g e7e5 e2e3:g g7g6 g1h3:g
+b e2e4 c7c5:t b1c3 a7a5:g e1e2 b8a6:g e4e5 d8b6:g
+b d2d4 g8f6:t b2b4 a7a5:g b4a5 f6d5:g
+b e2e4 e7e5:t g1f3 b7b6:g f3g5 f8a3:g g2g4
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 c6d4:g e2e3 d4e6:g
+w e2e4:t c7c5 h2h4:g d7d6 f2f4:g d6d5
+w e2e4:t e7e5 g1f3:t c7c5 b1c3:g f8d6 g2g4:g g8h6 f1d3:g d8f6
+b d2d4 d7d5:t c1d2 g7g6:g h2h4 f7f6:g e2e4
+w e2e4:t c7c5 d2d4:t b8c6 d4c5:g f7f5 b2b3:g d8b6 c2c3:g b6a5 f1a6:g a5c3
+w e2e4:t a7a6 f1c4:g b8c6 e4e5:g d7d6
+w e2e4:t e7e5 e1e2:g b8a6 e2e1:g f8e7 c2c3:g g8f6 b2b3:g a6b4 e1e2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8f6 d1d3:g f6f5 e4f5:g f8e7 d3e4:g
+b d2d4 d7d5:t g1h3 h7h5:g d1d3 a7a5:g c1f4 b8c6:g d3d1 a8a6:g b1a3
+w d2d4:t d7d6 b2b3:g g7g6 e1d2:g g8f6
+b e2e4 e7e5:t b1c3 g8f6:t c3e2 c7c5:g g1h3 b7b6:g
+w e2e4:t h7h6 g1h3:g c7c6 h3f4:g d7d5 a2a4:g a7a5 e4d5:g d8d7 d5c6:g d7c7
+b d2d4 e7e5:x c1d2 c7c5:g d2c3 b7b5:g
+w e2e4:t d7d6 b2b4:g c8e6 d2d4:g e6d7 h2h4:g c7c6 c1g5:g d7e6 g1e2:g f7f5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d4 a7a5:g h2h4 e4e3:g f1b5 c8d7:g b2b3 f7f5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t a7a6 d1e2:g d8f6 c3d4:g
+b d2d4 f7f5:g d4d5 g8f6:g d1d3 e7e6:g g1h3 h7h5:g d3b3 b8c6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t h7h6 d1b3:g f8a3 b3e6:g a3e7
+w e2e4:t e7e5 c2c4:g d7d5 b2b4:g c7c6 c4d5:g f8d6 f1d3:g d6b4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 g8f6:g d1g4 g7g5:g g1f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g c6a5 g2g4:g a5b3 d1e2:g a8b8 a2a4:g f6g4 c2b3:g
+b e2e4 e7e5:t f2f4 d7d5:g b1c3 e5f4:g e4d5 h7h6:g c3a4 d8e7:g f1e2
+w d2d4:t h7h5 a2a4:g g8f6 c2c4:g d7d5 d1c2:g c8h3 c4d5:g
+w d2d4:t h7h5 g2g3:g e7e5 d4d5:g b8a6
+w e2e4:t h7h5 d1e2:g f7f6 b2b3:g b8a6
+w e2e4:t c7c5 d2d4:t g8f6 g1f3:g b8a6 c1f4:g f6e4 a2a4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1c4 d7d6:g d1a4 d8d7:g g2g4 b7b5:g c1d2
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b7b5 b2b4:g c8b7 f3e5:g a7a6 a2a4:g h7h6 e5f7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 f8c5:g a2a4 c5f2:g e1f1 h7h5:g a1a3
+w d2d4:t e7e6 b1c3:g g8e7 c3e4:g f7f6 e4f6:g g7f6 g2g3:g e6e5
+b e2e4 c7c5:t h2h4 g8f6:g f2f3 f6g8:g f1c4 e7e5:g g2g3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 f2f4:g f8e7 g2g4:g a7a6 c4b3:g
+w e2e4:t e7e5 g1f3:t d8f6 c2c4:g f6h6 b2b4:g
+b e2e4 d7d5:g e4d5 b8c6:g f1c4 c8g4:g g1e2 h7h5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c2c4 c7c6:g g1h3 g7g5:g b1c3 e8d7:g c1g5 b8a6:g d1d6 d7d6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 g8h6:g e2e3 b7b5:g c4b5 d8f6:g b2b4 h6f5:g
+w e2e4:t e7e5 g1f3:t b7b5 b2b3:g c8b7 d2d4:g d8e7 f3d2:g b7d5 c1b2:g c7c6
+w e2e4:t c7c6 g2g4:g h7h6 c2c3:g d8b6 f1c4:g
+b e2e4 e7e5:t g2g4 f7f6:g f2f4 d8e7:g g1h3
+w d2d4:t d7d5 c2c4:t b8d7 b1c3:g g8f6 g1h3:g a7a5 c4d5:g e7e5 d4e5:g f6g4 h3g1:g
+b e2e4 e7e5:t d2d4 e8e7:g d4d5 d8e8:g f1e2 g8f6:g h2h3 f6e4:g
+b d2d4 d7d5:t c1g5 e7e6:g g5h6 g7h6:g b1d2 e6e5:g
+b e2e4 e7e5:t f1e2 g8e7:g e2f3 h7h6:g f3g4 g7g6:g g1f3 d7d5:g d2d4 e5d4:g g4h5
+w e2e4:t e7e5 g1f3:t a7a5 g2g4:g g7g6 f1d3:g f8e7 c2c3:g e7a3 b1a3:g f7f5
+b e2e4 e7e5:t f1e2 b7b5:g f2f4 g8e7:g f4f5 a7a5:g b1c3 c7c5:g e2g4
+b d2d4 g8f6:t c2c4 e7e5:g c4c5 b8c6:g h2h3 c6b8:g c1d2 d7d5:g g1f3 c8g4:g d2b4
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f7f5:g f2f3 f8b4:g f1d3 g7g5:g d3f1 f5e4:g f1b5
+b e2e4 e7e5:t f2f4 d8f6:g g1e2 f8e7:g f4e5 b8a6:g b2b4 h7h6:g a2a3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e5e6 c7c6:g c1g5 b7b6:g g1f3 a7a5:g d1c1 f7e6:g c4c5 d8g5:g
+w d2d4:t e7e6 e2e3:g g8f6 g2g4:g f8d6 b1d2:g h8g8
+w e2e4:t e7e5 f2f4:g d8f6 f1a6:g c7c5 b1a3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8e7 f1c4:g h7h6 c4f7:g e8f7 f3g5:g
+w e2e4:t d7d6 b1c3:g b8d7 c3a4:g d7c5 e1e2:g c5d3 h2h4:g d3b2 h4h5:g
+w d2d4:t d7d5 c2c4:t a7a6 e2e3:g c8g4 a2a3:g h7h5 c4d5:g h5h4
+w e2e4:t e7e5 f2f4:g d8f6 d2d4:g f6h4 e1e2:g f8e7 a2a4:g d7d6 d4d5:g b8c6
+b e2e4 e7e5:t d2d4 g8e7:g d4e5 b7b6:g b1c3 h7h6:g d1h5
+b e2e4 d7d5:g d1g4 c8f5:g g1f3 a7a5:g f1a6 d5e4:g f3e5 b8c6:g f2f4 a8a7:g
+w e2e4:t g8f6 b1c3:g h7h6 f2f4:g f6g4 c3a4:g e7e6
+b e2e4 e7e5:t f2f4 d7d5:g g2g4 c7c5:g h2h4
+b e2e4 e7e5:t f2f4 f8e7:g b2b4 h7h5:g f1e2 g8f6:g e2b5 f6d5:g b5c4 e7h4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t h2h3 g7g5:g f1e2 c3b2:g a2a3
+b e2e4 e7e5:t f2f4 d7d5:g e1f2 c7c6:g f1b5 d8d6:g f2f1 c8h3:g
+w e2e4:t c7c5 d2d4:t a7a5 d4d5:g f7f5 g2g4:g e8f7 c1d2:g d8c7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t g8h6 d1g4:g b8c6 c1f4:g a8b8 a2a3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g a7a5 c4e6:g f7e6 d1g4:g g8e7 g1e2:g e7f5 e1f1:g f5g3
+w e2e4:t e7e6 a2a3:g c7c6 d2d3:g f7f6 b2b4:g h7h5
+b e2e4 d7d5:g e4d5 g8f6:t g2g4 h7h6:g c2c4 f6d5:g
+w e2e4:t e7e5 f2f4:x d7d5 d2d3:g f8c5 b1c3:g d5d4 d1e2:g c5a3
+w e2e4:t e7e5 g1f3:t a7a5 f3e5:g b7b5 f2f4:g d8h4 g2g3:g h4h2 b1c3:g
+w e2e4:t c7c6 h2h4:g f7f5 e4f5:g d7d6 d1h5:g g7g6 h5g6:g h7g6 a2a4:g h8h4
+w e2e4:t e7e5 g1f3:t b8c6 h2h4:g f8a3 g2g4:g c6a5 b2a3:g d7d6 h1h2:g
+b d2d4 e7e5:x b1a3 d7d5:g e2e3 d8e7:g f1c4 g7g6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 f8b4:g f3h4 f7f6:g c4e2 b4c3:g g2g4
+b d2d4 e7e5:x d4e5 d7d6:t c1f4 d6e5:g d1d5 b7b5:g f4g5 b8d7:g b2b3 h7h5:g d5d3 g8f6:g
+w e2e4:t e7e5 d2d4:t e5d4 d1d4:g d7d5 g1e2:g a7a5 d4e5:g e8d7 e5d5:g f8d6
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g e7c5 f1h3:g c5b6 h1f1:g b6e3 e1e2:g e3c5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 f1d3:g f7f6 f2f3:g h8h6 d1e2:g
+b d2d4 g8f6:t c2c4 c7c5:g c1g5 b7b5:g g5f6 g7f6:g c4b5 c8a6:g g2g3 a6c8:g
+w d2d4:t a7a6 a2a3:g d7d6 d4d5:g f7f5
+w e2e4:t e7e5 g1f3:t d7d6 f3e5:g b8d7 c2c4:g d7f6 e5c6:g f8e7 f1d3:g a7a6 h2h4:g
+b e2e4 d7d5:g f2f4 h7h5:g d2d4 g7g5:g f4g5 e8d7:g f1a6 f8h6:g e4d5
+b e2e4 c7c5:t b2b4 a7a5:g d1g4 c5b4:g f1e2 b8c6:g b1c3 d7d5:g
+w e2e4:t c7c5 d2d4:t e7e6 c1g5:g d8f6 g5d2:g d7d5 a2a3:g f6g6 a1a2:g g6g4 d2e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 c4d5:g g8e7 h2h3:g e8d7 d2d4:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f3h4 f8d6:g h2h3 f6g4:g h4f3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 g2g3:g h7h6 b1a3:g c7c6 d1d7:g b8d7 f1g2:g h8h7 f2f4:g
+b d2d4 e7e5:x d4e5 d7d6:t c1f4 d6e5:g c2c3 f7f6:g b1a3 b8a6:g d1d8
+b e2e4 e7e5:t g1f3 b8c6:t b2b3 f8d6:g g2g3 g8h6:g
+w e2e4:t c7c5 e4e5:g d7d6 f1d3:g g7g5 d3g6:g h7g6 b1a3:g c8g4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g a7a6 h2h4:g d8f6 g2g3:g d4c3
+w d2d4:t d7d6 h2h4:g b8d7 c1d2:g d6d5 c2c3:g a7a6 h1h2:g e7e5
+w e2e4:t c7c5 b2b4:g h7h6 a2a4:g d8c7 d1e2:g c7d6 d2d4:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6g4 g1f3:g a7a5 h1g1:g b8c6
+b e2e4 d7d5:g e4d5 c7c6:g f1b5 a7a5:g d2d4 e8d7:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 f3e5:g g4h5 e5f7:g h5f7 d2d4:g f8e7 d1d3:g f7d5 c4d5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t f7f5 d1f3:g h7h6 c1g5:g h6g5 a2a3:g d8b6 g1h3:g
+w e2e4:t e7e5 d2d4:t e5d4 f1d3:g h7h6 d3a6:g d7d5 b2b3:g f8e7 d1d4:g b8d7
+b e2e4 c7c5:t g1f3 h7h5:g e4e5 a7a6:g e1e2 a6a5:g d2d3 b7b5:g
+w e2e4:t b8c6 g1f3:g a8b8 h2h4:g b8a8 f3g5:g g8f6 g5e6:g a8b8
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t h7h5 b1a3:g d8g5 c1d2:g
+w e2e4:t e7e5 g1f3:t f8e7 f3e5:g e7c5 e5d7:g b7b5 b1a3:g c5b4
+w e2e4:t e7e5 g1f3:t f8b4 c2c3:g b4c3 f1d3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 d1d3:g d7d6 d3b5:g b8d7 b5b4:g h7h5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4 c6d4:g c4a6 h7h6:g b1a3 g8e7:g
+w e2e4:t e7e5 g1f3:t d7d6 f1d3:g b7b5 b1c3:g g8e7 f3e5:g f7f5 d3c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 f3e5:g c7c5 c4f1:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f7f6 d4e5:g c6d4 d1d4:g
+w e2e4:t e7e5 g1f3:t c7c6 f3h4:g b8a6 h4f5:g d8g5 f5d6:g e8d8 h2h4:g g8e7 d6e8:g
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 d8d5:g g2g3 g7g5:g
+b e2e4 e7e5:t b2b3 g8f6:g d2d3 c7c5:g d1e2
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1g5 h7h5:g d5d6 f6d5:g
+b e2e4 c7c5:t f1a6 f7f6:g e1f1 e7e5:g d2d3
+w e2e4:t e7e5 g1f3:t f7f6 b1c3:g g7g5 c3d5:g c7c5 f3g5:g
+b e2e4 e7e5:t g2g3 g8e7:g f1h3 h7h5:g h3d7
+b d2d4 d7d5:t c1e3 g8f6:g h2h4 e7e5:g g1f3 f8b4:g b1c3
+w e2e4:t e7e5 d2d4:t b8c6 d1f3:g a7a5 g2g4:g
+b e2e4 e7e5:t b1c3 g8f6:t f1b5 b8a6:g g2g3 f6h5:g d1e2 g7g5:g e2f3 b7b6:g d2d3 c7c6:g
+b e2e4 e7e5:t f1d3 c7c6:g d1f3 f7f6:g b1a3 d7d6:g d3e2 c8f5:g f3f5 g7g6:g f5e5
+w e2e4:t e7e5 b2b4:g f8b4 f2f3:g d7d6 g2g4:g
+w e2e4:t e7e5 g1f3:t f8e7 b2b4:g e7f6 b4b5:g h7h6 d2d4:g b8c6
+b e2e4 c7c5:t f1e2 e7e6:g e2c4 d8b6:g c4d5 b6b3:g d2d4 e8e7:g
+w e2e4:t b7b5 h2h3:g f7f5 d2d4:g h7h5 f1b5:g g8h6 e4e5:g b8c6
+w d2d4:t d7d5 e2e4:x c8e6 c2c3:g g8h6 d1b3:g e6f5 e1e2:g e7e6 h2h4:g
+w e2e4:t c7c5 b2b4:g b8c6 b4c5:g c6b4 d1e2:g b4c6
+w e2e4:t c7c5 d2d4:t f7f6 c1g5:g g8h6 d1c1:g c5d4 b2b4:g f6g5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b6 d1f3:g b8a6 d4d5:g g7g5 b2b4:g d8d5 c1g5:g g8f6 f3e2:g
+w e2e4:t e7e5 g1f3:t g8f6 a2a4:g e8e7 a1a3:g f6d5 d2d3:g c7c6 f3e5:g a7a5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8e7 f2f3:g e7c5 d1d4:g f8e7 d4c5:g e8f8 f1b5:g f7f5 c5a7:g c7c5
+b d2d4 f7f5:g e2e4 f5e4:t f2f3 d7d5:g c1h6 e4f3:g g2g4 g7h6:g g1f3 g8f6:g f1e2 f6h5:g
+b e2e4 d7d5:g b1a3 g7g5:g g2g3 a7a5:g h2h3 c7c5:g f1d3 e7e5:g
+w e2e4:t g8f6 b1a3:g f6e4 b2b4:g e4f2 c2c4:g b8a6 d1c2:g e7e6 d2d4:g
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g g7g5 h1g1:g c6a5 f3h4:g a5c4 g1h1:g c4b2
+b e2e4 c7c5:t d2d4 a7a6:g d4d5 c5c4:g
+b d2d4 g8f6:t e2e3 a7a6:g c1d2 g7g5:g c2c3 e7e5:g d1f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4b3:g g8e7 c2c3:g e7d5 b3a4:g b4c6 a4c6:g d8g5
+b d2d4 g8f6:t g2g4 f6g8:g f1g2 b7b6:g b1c3 g7g6:g d1d2 f7f6:g
+w d2d4:t g8f6 b2b4:g c7c5 h2h4:g c5d4 a2a4:g b7b6
+w d2d4:t g7g5 c1e3:g e7e6 f2f4:g f8b4 b1c3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 a2a4:g b8c6 c1e3:g
+b e2e4 d7d5:g b1c3 c7c5:g e4d5 d8a5:g
+w d2d4:t d7d5 c2c4:t g7g6 g1f3:g g8f6 b2b4:g c8g4 c1f4:g g4d7
+w e2e4:t f7f5 e4e5:g d7d5 f1b5:g c8d7 g2g4:g b8c6
+w d2d4:t d7d5 c2c4:t c8d7 e2e4:g d7g4 d1f3:g g4f3 e4d5:g b8d7 h2h4:g
+w e2e4:t e7e6 g1f3:g f8e7 d1e2:g d7d5 e4d5:g e7d6 f3d4:g
+b e2e4 c7c5:t d2d4 c5d4:t f2f4 e7e5:g f1e2 d8h4:g g2g3 f7f6:g f4e5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1a4 b7b5:g e2e4 b5a4:g c3b1 f8e7:g c1g5 f6e4:g f1d3 e4d6:g
+b d2d4 d7d5:t c2c4 h7h6:g h2h3 a7a6:g f2f3 g8f6:g c1h6 a8a7:g c4d5
+b e2e4 c7c5:t b1a3 d8c7:g b2b3 b8a6:g h2h4 g7g5:g
+b d2d4 g8f6:t b2b3 a7a5:g c1a3 e7e5:g c2c4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b6 f1b5:g b8c6 c1f4:g f8c5 b5c6:g h7h5 c6b5:g g8f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 b2b3:g b7b5 c3d4:g
+w e2e4:t e7e5 d2d4:g g8h6 e1e2:g f8b4 g2g4:g h6f5 g1f3:g h7h6
+w e2e4:t c7c5 f2f3:g d7d6 b1c3:g b8d7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:g h7h6 f3e5:g c6d4 e5c6:g e7d6 d1h5:g g8e7
+w e2e4:t g7g6 a2a4:g f8g7 h2h4:g b7b5 g1h3:g b8a6 h1h2:g
+w d2d4:t d7d5 c2c4:t c7c6 e1d2:g c8e6 f2f4:g d5c4 a2a3:g
+w e2e4:t e7e5 f2f4:g b7b5 f1e2:g g8f6 c2c3:g f8d6 a2a4:g
+b e2e4 e7e5:t f1e2 c7c5:g e2g4 b7b5:g g4f5 a7a5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1e2 d5e3:g b2b3 e3f1:g e1f1 e7e5:g d1d2 c8h3:g d2d3
+b e2e4 e7e5:t b1c3 g8f6:t a1b1 f8d6:g b2b4 c7c6:g g1e2 c6c5:g b4c5 b8a6:g d2d4
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 g8h6:g b2b4 f7f6:g d2d4 c6d4:g c1h6 d4b3:g a2b3 b7b5:g
+b e2e4 e7e5:t d1h5 g8f6:g f1d3 e8e7:g b2b4 e7e8:g h5f7 e8f7:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8e7 c4b5:g c7c6 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t a7a5 c2c3:g h7h6 d1d2:g d7d6
+w e2e4:t c7c5 d2d4:t c5d4 a2a4:g h7h6 e1e2:g d7d5 e4d5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1f4 g8f6:g g2g3 c3b2:g f1c4 b2a1q:g f4e3 a1d4:g c4f7
+w e2e4:t e7e5 b2b4:g f7f5 e4f5:g f8b4 f2f4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8e7 a2a3:g h7h6 c1g5:g c7c6 c3a4:g e7a3 b2a3:g b7b6 g1h3:g
+w e2e4:t e7e5 g1f3:t a7a5 f1d3:g f8d6 f3e5:g d8g5 e5d7:g g5e3 f2e3:g a8a7
+b e2e4 c7c5:t d1f3 d7d5:g d2d4 a7a5:g f1b5 b8d7:g c2c4 f7f5:g
+b d2d4 g8f6:t e2e3 g7g6:g a2a3 c7c6:g d1e2 f6h5:g e3e4 d8a5:g b1d2 a5b5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8f6 d1d7:g c8d7 c4f7:g f6f7 h2h4:g c3b2 f2f4:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8h4 g2g3:g d7d6 d2d4:g g8e7 h1g1:g h8g8 e1d2:g c8f5 d1e1:g
+b d2d4 f7f5:g g1h3 d7d6:g h3f4 e8d7:g b1a3 b7b5:g
+b d2d4 e7e5:x d4e5 b8c6:t h2h3 h7h5:g g2g3 f8b4:g b1c3
+w e2e4:t e7e5 g1f3:t b7b5 d2d3:g d7d6 c1d2:g g8h6
+b e2e4 e7e5:t g1f3 d7d5:g b1c3 f7f5:g e4d5 d8f6:g c3b1 f5f4:g f1d3 f6a6:g a2a4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 d1d7:g b8d7 f1c4:g d7f6 b1d2:g e8d7 c4d3:g b7b6
+b d2d4 e7e5:x d4e5 b8c6:t h2h3 d7d5:g d1d5 c8d7:g d5f7 e8f7:g e1d2 d7h3:g
+w e2e4:t d7d5 b1c3:g e7e5 g2g4:g h7h6 f1d3:g b7b6 d3c4:g f7f6
+b d2d4 g8f6:t b1d2 a7a6:g h2h3 e7e6:g d2f3 d8e7:g
+w e2e4:t e7e5 g1f3:t g8f6 g2g3:g f6g8 d1e2:g
+b e2e4 e7e5:t b1c3 g8f6:t a2a4 f6e4:g a1a2 e4c3:g d2c3 g7g5:g
+w e2e4:t e7e5 d2d4:t b8a6 f2f4:g f8b4 c1d2:g e5d4 d1g4:g c7c6 g4d7:g
+w e2e4:t e7e5 b1c3:g f8c5 g2g3:g e8e7 c3d5:g e7e6 h2h4:g d8f6 d5c7:g e6d6
+w e2e4:t e7e5 f2f3:g d8g5 b2b4:g f7f6 d2d4:g g5h5 c1b2:g h5h2 h1h2:g f8d6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 c4f7:g e8f7 a2a3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t e4f5 e5e4:g b5c6 b7b5:g f5f6
+w d2d4:t d7d5 c2c4:t b8d7 d1d3:g b7b6 c1e3:g d7e5 e3d2:g d8d6 d3h7:g d6h6 h7h6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8h6 f2f4:g f7f6 e1d2:g h6g8 c3d4:g h7h5
+b d2d4 f7f5:g a2a3 h7h5:g f2f4 b7b5:g d1d3 a7a5:g d3f5
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 g8e7:g c1f4 e7f5:g d1d2 e5f4:g b2b3 f5g3:g f1a6 g3f1:g
+w e2e4:t e7e5 g1f3:t d8g5 f3h4:g d7d5 d1h5:g d5d4 b2b3:g g5g2 c1a3:g b8a6
+b d2d4 d7d5:t c1g5 c7c6:g d1d3 d8d7:g b1a3 b7b5:g g5d2 f7f6:g a1b1 b5b4:g
+w e2e4:t c7c5 d2d3:g g8f6 c1f4:g b7b5 g2g4:g a7a6 g1f3:g h7h6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a5 f3e5:g d8h4 e5f7:g g8e7 d1e2:g
+w e2e4:t c7c5 b2b4:g d8c7 g2g3:g g8h6 d1g4:g c7g3 c2c4:g g3b3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1a3 d8a5:g d1b3 d7d5:g b3c2
+w e2e4:t c7c6 d1f3:g c6c5 a2a3:g d8b6 d2d4:g e7e5 c1d2:g
+w e2e4:t c7c5 b2b4:g c5b4 f1d3:g b8c6 d1f3:g a7a5 c1a3:g d8c7 b1c3:g
+w e2e4:t e7e5 g1f3:t h7h5 b1a3:g b8c6 f1d3:g
+w e2e4:t c7c5 b2b4:g b7b6 a2a4:g g7g5 b1c3:g g5g4
+w e2e4:t e7e5 g1f3:t b8c6 f1b5:g b7b6 b5c6:g h7h5 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t g7g5 f1b5:g c6e7 f3e5:g e7f5 e5g4:g
+b e2e4 c7c5:t f1c4 g7g6:g a2a4 a7a5:g
+w d2d4:t d7d5 c2c4:t a7a5 g2g4:g d8d6 c1e3:g d6b6
+w e2e4:t e7e5 d1e2:g g8e7 h2h3:g b7b6 f2f3:g d7d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d6 e7e6:g d6c5 g7g6:g
+b e2e4 c7c5:t d2d4 c5d4:t a2a3 e7e5:g f2f3 b7b6:g
+b d2d4 g8f6:t f2f4 c7c5:g c2c4 d8b6:g f4f5 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 a8b8:g a2a3 h7h5:g b2b3
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 h7h5:g f3e5 d8f6:g e5g6 f6f2:g e1f2 f7f5:g g6h4 c6e5:g
+w e2e4:t g8h6 f2f3:g d7d5 e1e2:g c7c6 a2a4:g c6c5 f3f4:g a7a6 h2h4:g
+w e2e4:t c7c6 b1a3:g g7g5 a3b5:g b7b6 g2g4:g
+w e2e4:t e7e5 f2f4:g b7b5 d1f3:g c8a6 a2a4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 e7e5:g e1e2 d8g5:g e2d3
+b e2e4 e7e5:t d2d3 f8a3:g d1e2 a3f8:g b1a3 b7b5:g e2h5
+w e2e4:t b7b5 f1c4:g g7g5 c4d5:g b8a6 g2g4:g e7e6 d5c6:g d8f6 f2f4:g
+b e2e4 e7e5:t d1h5 b7b6:g h5f7 e8f7:g
+w e2e4:t c7c6 d1f3:g a7a5 c2c3:g d7d5 f3f4:g c6c5 f1d3:g d5e4 g1e2:g d8d5
+b e2e4 e7e5:t f1e2 g7g5:g b1c3 b8a6:g h2h3 c7c6:g e2g4
+b e2e4 e7e5:t d2d4 f8d6:g f1d3 h7h5:g d4e5 g7g5:g c2c3 d6e7:g c1g5 a7a5:g
+b e2e4 e7e5:t b1c3 g8f6:t c3b1 f6h5:g d1e2 b7b6:g b2b4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d8a5 h2h3:g b8a6 b1d2:g a6c7 d2f3:g b7b5
+b d2d4 d7d5:t e2e4 c8g4:g f1c4 g4e6:g d1g4 e6g4:g h2h4 g4f3:g g1f3 e8d7:g c2c3
+b e2e4 e7e5:t f2f4 c7c5:g c2c4 h7h5:g d1e2 b7b5:g g1h3 f7f5:g
+b e2e4 d7d5:g d1g4 f7f6:g g4g5 e8f7:g g1f3 d8d7:g g5g7 f8g7:g c2c3 d7f5:g e4f5
+b d2d4 f7f5:g e2e4 f5e4:t c1g5 g8h6:g g1f3 e8f7:g g5h6 a7a5:g e1e2 e4e3:g d4d5 d7d6:g
+w e2e4:t e7e5 d2d4:t e5d4 c1f4:g b7b5 f4e3:g f8c5 d1d4:g b8c6 d4e5:g g8e7 e5e7:g c5e7
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 f6e4:g d2d3 f7f5:g g1h3 e4f2:g
+b e2e4 e7e5:t g1e2 g8h6:g f2f3 g7g5:g e2c3
+b e2e4 e7e5:t h2h3 f8d6:g b1a3 f7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 b2b4:g f8b4 c2c3:g b4c3 f3d2:g
+b e2e4 d7d5:g e4d5 c7c6:g f2f4 c8d7:g f1e2 g7g5:g b2b3 c6d5:g f4f5 b8a6:g e2d3
+w d2d4:t g8f6 b1c3:g f6g8 b2b4:g b8a6 h2h3:g d7d5 f2f3:g
+b d2d4 e7e5:x b1a3 e5e4:g e1d2 c7c5:g e2e3 d8e7:g d1f3
+w e2e4:t c7c5 d2d4:t c5d4 b2b3:g d8b6 d1d4:g b6a5
+w e2e4:t b7b6 c2c4:g d7d5 b1a3:g d5e4 g2g4:g c8b7 d1a4:g
+b d2d4 e7e5:x a2a4 d8f6:g b2b4 f8b4:g c1d2
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3a4 d7d5:g d1h5 f6h5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d5 b2b4:g f7f5 d1d3:g b8d7 d3a6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t b7b5 b2b3:g c6b8 c4f7:g e8e7 c2c4:g h7h6 f2f4:g f6g4 h1f1:g
+b e2e4 c7c5:t d2d4 c5d4:g c1g5 d4d3:g b1d2
+b e2e4 d7d5:g e4d5 g8f6:t a2a4 g7g5:g f2f3 c8h3:g b2b3 c7c5:g b1c3 d8d5:g c3b5 d5b3:g
+w d2d4:t d7d5 c2c4:t h7h6 c1f4:g a7a5 e1d2:g c8h3 g2h3:g g8f6
+w e2e4:t e7e5 g1f3:t b8c6 h1g1:g d8h4 a2a3:g f7f6 h2h3:g c6b8 f1b5:g
+b e2e4 e7e5:t a2a3 b8c6:g d2d4 f8b4:g c1d2 b4d6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t h7h6 b1a3:g f7f6 c1d2:g c7c5 f2f4:g f6f5 e4e5:g g7g6 a3c2:g g6g5
+b d2d4 d7d5:t c2c4 e7e6:g e1d2 d8g5:g d2c2 a7a5:g e2e3
+b d2d4 e7e5:x b2b3 h7h5:g c1h6 e5e4:g h6f4 a7a6:g f4c7 f7f5:g c7f4
+w e2e4:t e7e6 e4e5:g b8a6 d1e2:g a6c5 e2e4:g f8d6 e4d5:g
+w e2e4:t e7e5 f2f4:x f8c5 b2b3:g d8f6 c1b2:g f6g6 b1a3:g b8c6
+w e2e4:t e7e5 d2d4:t h7h5 e1d2:g c7c5 c2c4:g d8b6
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 f8b4:g g2g3 b4a5:g h2h4 b7a6:g b2b3
+w e2e4:t e7e5 g1f3:t g8e7 h1g1:g a7a6 d2d3:g e7g6 b1c3:g h7h6
+w d2d4:t d7d5 c2c4:t b7b5 d1c2:g g7g5 e1d1:g f7f5
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f2f4 d5c3:g f1a6 h7h5:g b1c3 f7f5:g d1d3 h8h7:g c3e4
+w e2e4:t e7e5 g1f3:t f7f5 f3d4:g f5e4 g2g4:g g8f6 d1e2:g
+b d2d4 e7e5:x d4e5 b8c6:t c1d2 d7d5:g d1c1 f7f5:g e2e3 e8e7:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8c5 c3d5:g c5d4 d5e7:g d8d5 e7f5:g d4c3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8d7 c1g5:g g8f6 f1d3:g a7a5 b2b4:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b4 c8d7:g d1b3 b8c6:g g2g4 e5d4:g c1f4 c6b4:g b3c2 f7f5:g
+w e2e4:t e7e6 d2d4:g b8c6 b2b4:g g7g5 f1b5:g g5g4
+w e2e4:t g8h6 f2f3:g b8a6 f1c4:g a6b4 c4a6:g h6g4 a2a4:g h7h5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b1a3 g8e7:g a3c4 e7f5:g f3g1 a6b5:g d2d3 a8a2:g d1f3
+w e2e4:t e7e5 g1f3:t f8c5 d1e2:g g8f6 c2c3:g b7b6 b2b4:g f6h5
+w e2e4:t e7e5 g1f3:t d8e7 f1d3:g b7b6 a2a3:g h7h5 h1g1:g b8c6 g2g4:g g7g5 b2b4:g a7a5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 h2h4:g c6e7 c4f7:g e8f7
+w e2e4:t e7e5 g1f3:t f8e7 f1c4:g a7a6 c4d3:g g8h6 d3a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5a6 b7a6:g g2g3 h7h5:g f3e5 f8a3:g h1g1
+w e2e4:t e7e5 g1f3:t g8f6 d2d4:g b8a6 f1a6:g e5d4 a6b7:g h7h5 b7a8:g f6h7 h2h4:g
+b d2d4 d7d5:t e1d2 h7h5:g b1a3 g7g5:g h2h3 a7a6:g c2c4
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 d8d7:g f2f3 d5c4:g b1a3 g8f6:g a4b5 f8d6:g b5a6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t a2a3 b8c6:g b2b4 d8f6:g b4b5 e8d8:g e1d2 f6f4:g d2c2 c6b4:g a3b4
+b e2e4 e7e5:t g1f3 c7c5:g h2h4 f8d6:g f1b5 g7g5:g d1e2
+b e2e4 e7e5:t b1c3 g8f6:t f1a6 d7d5:g d1g4 b7b5:g
+b d2d4 e7e5:x b1a3 f7f5:g e2e4 b7b6:g d1h5 g7g6:g a3c4 d7d6:g c4e5
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8h6:g h1g1 e4e3:g a2a3
+b d2d4 d7d5:t c1h6 g8f6:g a2a4 f6g4:g e1d2 g4f2:g
+b e2e4 e7e5:t b1c3 f7f6:g d1g4 h7h5:g c3d5 f8a3:g f1e2 c7c5:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 f7f5:g f3h4 c6b8:g
+b e2e4 e7e5:t g1f3 d7d5:g b1a3 f8a3:g f3g1 b8a6:g a1b1 e8e7:g d2d4 a3b2:g
+w e2e4:t c7c5 b2b4:g c5b4 f1a6:g d7d6 a6d3:g d8c7 d3b5:g
+w d2d4:t b7b6 c1e3:g f7f6 g1h3:g e8f7 b2b4:g c7c6 c2c4:g c8b7 c4c5:g e7e6
+b e2e4 e7e5:t f1c4 f7f5:g c4g8 d7d5:g g8d5 d8d5:g f2f3 f5e4:g h2h3 e4e3:g
+b e2e4 e7e5:t b1c3 g7g5:g f1e2 f7f5:g g2g3 g8h6:g e2a6 f5f4:g g1e2 f8b4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t a7a6 f2f3:g d8e7 d1b3:g g8f6 b3f7:g e8d8
+w e2e4:t e7e5 g1f3:t h7h5 h2h4:g f8d6 f3g5:g d6b4 c2c4:g
+w e2e4:t e7e5 a2a4:g a7a5 d2d3:g f8d6 g2g4:g h7h6 d3d4:g d6e7 f2f4:g
+b e2e4 c7c5:t h2h3 d8a5:g b1a3 e8d8:g
+b d2d4 d7d5:t e1d2 f7f6:g f2f4 e8f7:g e2e4 a7a5:g
+b e2e4 e7e5:t c2c4 g7g5:g f1d3 b8c6:g g1f3 f7f5:g
+b d2d4 d7d5:t c2c4 e7e6:t c1g5 f7f5:g c4d5 e8f7:g g5f6 g7f6:g a2a3 h7h6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 g7g5:g b2c3 g8h6:g e1f1 e7e5:g d3a6 h6g8:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 e4f3:g d1e2
+b e2e4 e7e5:t b1c3 f7f5:g c3e2 g8f6:g c2c4 d7d6:g b2b4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6e7 f1b5:g e7f5 e1f1:g f5e3
+b e2e4 e7e5:t b1c3 g8f6:t d1e2 f6e4:g h2h4 e4g3:g e2e5 f8e7:g
+w e2e4:t c7c5 d2d4:t e7e5 b2b4:g g8e7 c1g5:g e7c6 b4c5:g d8a5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8f7 e1e2:g f7g6 c2c3:g h8g8 e2d3:g f6d5 f3h4:g
+b e2e4 e7e5:t f1b5 b8c6:g b1c3 c6d4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 f7f5:g h2h3 d8h4:g e4f5 h4e4:g d1e2
+w e2e4:t e7e5 d2d4:t e5d4 b2b3:g a7a5 b1a3:g
+b d2d4 d7d5:t d1d3 a7a5:g d3f5 c8f5:g b2b4 f7f6:g c1h6 a5b4:g b1d2 a8a4:g
+b e2e4 e7e5:t g2g3 c7c5:g f2f4 g7g5:g f4g5 d8f6:g d1e2 d7d5:g e2f3
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f7f6:g a3c4 a7a5:g g2g3
+b d2d4 d7d5:t e2e3 g8h6:g d1f3 e7e6:g b1d2 f8d6:g f3f6 h6f5:g f6g7 e6e5:g
+w e2e4:t d7d5 f1e2:g c7c5 e4d5:g c8h3 g1h3:g b8c6
+w e2e4:t e7e5 f2f4:g g7g5 g2g4:g e5f4 b2b4:g c7c5
+w e2e4:t c7c6 g2g3:g a7a5 d1f3:g h7h5 b2b4:g
+b e2e4 e7e5:t g1h3 f8a3:g c2c3 a3b2:g d1b3 b2a1:g b3f7
+b e2e4 e7e5:t g1h3 h7h5:g e1e2 h5h4:g d2d3 c7c6:g b1a3 d7d6:g d3d4
+b d2d4 f7f5:g a2a3 c7c5:g c2c3 c5d4:g g1f3 d4d3:g
+w e2e4:t e7e5 g1f3:t d8e7 a2a3:g a7a6 f1a6:g b7a6 a3a4:g e7f6 h2h4:g
+b d2d4 g8f6:t c1f4 c7c5:g d4c5 f6g8:g g2g3 g7g5:g d1d7 c8d7:g b2b3 b7b6:g f4c1
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t e1g1 a7a5:g b1a3 d8f6:g f3g5
+b e2e4 d7d5:g b2b3 d8d7:g b1c3 d5e4:g g1e2 f7f5:g c1b2 d7d6:g b2a3
+w e2e4:t e7e5 f2f4:g d8h4 g2g3:g b8c6 f1h3:g g7g6 d1f3:g e5f4 h3e6:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 a8b8:g f3d4 g8f6:g f1d3 e5d4:g h2h4 h7h5:g f2f4 f6e4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5f1 b7b5:g f3g1 e8e7:g e4f5 c8a6:g g1f3 d7d6:g g2g3 a8b8:g
+w e2e4:t c7c6 h2h4:g g8h6 g2g3:g f7f6 a2a4:g b7b6 d1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 c4f7:g e8e7 e1e2:g e7d6 f7e6:g b7b5
+b d2d4 d7d5:t c2c4 e7e5:g c1h6 f8c5:g a2a3 c8d7:g e2e4 g7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 h2h4:g e8e7 b1a3:g b7b6 h4h5:g g7g6 c2c4:g c6b8
+b e2e4 c7c5:t d2d4 c5d4:t d1g4 b8c6:g c1d2 e7e6:g g4h3 g7g5:g d2e3 d8c7:g e3d4 c6d4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 f3d2:g g8f6 d1e2:g f6d5 e1d1:g d5c3 d1e1:g c6b8 e2d1:g a7a5
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 a7a5:g e1d1 a8a7:g d4f6 e7e5:g h2h4 d8b6:g
+w e2e4:t e7e5 a2a4:g d8e7 f2f3:g c7c5 a1a2:g c5c4 c2c3:g e7e6 b2b4:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g g8f6 b1a3:g c6e7 f1c4:g d4c3 h1f1:g c3b2 d1d6:g
+w e2e4:t e7e5 d2d4:t e5d4 d1d4:g f8a3 g2g3:g d7d5 h2h4:g c8g4 d4b4:g
+w e2e4:t e7e5 g1f3:t e8e7 h2h4:g e7f6 d2d4:g f8c5 f3d2:g
+w e2e4:t g8f6 g1e2:g b7b6 g2g4:g e7e6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d4 g4f6:g e1d2 f6e4:g d2e3
+w e2e4:t e7e5 g1f3:t d8g5 b1a3:g g5g2 f3e5:g c7c6 d1e2:g g2f3
+w e2e4:t g8h6 f2f4:g e7e6 g1f3:g b8a6 b1c3:g f8d6 f3h4:g a6b4 f1e2:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g2g4 f8a3:g b2a3 f6d5:g g4g5 d5c3:g d2d4 c8d7:g d1a4 d8g5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1b3 d8f6:g e2e3 h7h6:g b3b5 c7c6:g e3d4 f6d6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 b2b3:g c6b4 d2d4:g f7f6 c4e2:g b4a2 c2c4:g a7a6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8c6 f2f3:g g8e7 h2h4:g a7a6 g2g3:g c6a5 c1d2:g
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 f7f5:g b2b3 c8d7:g c1h6 a7a6:g d1b1 g8h6:g h2h4 b7b5:g d4e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g c6b4 a2a4:g f6d5 c1d2:g e5d4 a1a3:g d7d6 h2h4:g
+b d2d4 d7d5:t c2c4 e7e6:t b2b3 b8c6:g b1c3 h7h5:g
+w d2d4:t g8f6 a2a4:g g7g5 g1h3:g f6h5 h1g1:g b8c6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8e6 c3e4:g b7b6 b2b4:g c7c6 e1d2:g b8d7 f1c4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b2b3 e8e7:g c4c5 b7b5:g g1f3 d8d7:g f3d4 c8a6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t e8e7 e1g1:g e7d6 c4f7:g c6b8 e4f5:g d8f6 f7d5:g f6f5
+w e2e4:t c7c5 d2d4:t h7h5 d1d3:g d7d5 d3b3:g a7a5 d4c5:g b8d7
+w e2e4:t e7e5 g1f3:t c7c5 f3d4:g b8a6 f1a6:g g7g6
+b e2e4 e7e5:t f1e2 f8a3:g b2a3 d8f6:g d2d3 f6h4:g
+w e2e4:t b8a6 g1h3:g b7b6 e4e5:g d7d6
+w e2e4:t c7c5 f1b5:g d8a5 g2g4:g a5d2 e1d2:g b8c6 b1a3:g d7d6
+b e2e4 e7e5:t a2a4 f8d6:g d2d3 d6c5:g e1e2 e8f8:g
+w e2e4:t e7e6 c2c3:g c7c5 d1h5:g b8c6 b2b3:g g8e7 h5e5:g e7g8
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c6 c2c3:g b8a6 d1e2:g c8d7 c4d3:g
+w d2d4:t b7b5 f2f3:g e7e6 e1f2:g c7c5 c1g5:g e6e5 e2e3:g d7d5 f1b5:g b8c6
+b d2d4 d7d5:t f2f4 b8a6:g e2e4 c8f5:g d1e2 b7b5:g e2b5 d8d7:g
+b e2e4 e7e5:t f1c4 a7a6:g a2a3 h7h5:g c4d5
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g g7g6 h2h4:g
+w e2e4:t e7e5 f2f4:g d8h4 e1e2:g b8c6 d2d3:g d7d6 g2g4:g h4h2
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f7f6 a2a4:g b7b5 d2d3:g d7d6 d3d4:g e8f7 c1f4:g f6f5 f4d6:g
+w e2e4:t d7d5 b2b4:g d5e4 d1e2:g c8d7 a2a4:g d7f5 b1c3:g f5g6 e2a6:g d8d3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 e7e6:g e2e3 f8e7:g b1a3 e6d5:g g2g3 a7a5:g e1e2 d5d4:g
+w e2e4:t e7e5 d2d4:t f8d6 a2a3:g g7g5 f2f4:g d6a3 f1c4:g b8c6 d4d5:g a3b2
+b d2d4 f7f5:g f2f3 g8f6:g c1e3 f5f4:g e1f2 c7c5:g d1e1 h7h5:g d4c5 d8a5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c6 b1c3:g b7b5 e3e4:g b8d7
+w e2e4:t g8f6 c2c4:g b8c6 f2f3:g e7e6 a2a3:g c6e7 e4e5:g e7f5 f1d3:g f8a3
+w d2d4:t d7d5 e2e4:x g8h6 e4d5:g c8h3 f1e2:g f7f6 b2b3:g
+w e2e4:t g7g6 e4e5:g f8g7 f2f3:g b8c6 h2h3:g g7h6 d2d3:g e7e6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 a2a4:g g4f3 c4d5:g b7b6 e1f1:g g8h6 c3b1:g
+w d2d4:t d7d5 c2c4:t g8h6 c4d5:g d8d5 g2g4:g
+b e2e4 e7e5:t f2f3 f8e7:g e1f2 b8c6:g c2c4 a7a5:g a2a3 e7f6:g
+w e2e4:t e7e5 b1c3:t e8e7 d1h5:g d7d5 a1b1:g
+b d2d4 d7d5:t c1h6 e7e6:g d1d3 b8c6:g c2c4 c6d4:g d3h3
+b e2e4 e7e5:t b1a3 h7h5:g f2f4 e5f4:g g1f3 d7d6:g
+w e2e4:t e7e5 g1f3:t f7f6 f3e5:g f8c5 d2d3:g c5f2 e1f2:g c7c5 c2c3:g e8e7
+b e2e4 e7e5:t g2g4 d7d6:g f1h3 e8e7:g b2b3
+w d2d4:t g8h6 c1f4:g d7d5 d1c1:g c8f5 f4d6:g f5g4 h2h3:g h6f5 b2b4:g g4f3
+b e2e4 e7e5:t d2d4 d8e7:g c1g5 f7f6:g d4d5 f6g5:g e1e2 a7a5:g
+w e2e4:t b8a6 f1e2:g b7b5 e2d3:g d7d5
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t a2a3 b8c6:g a1a2 h7h5:g
+w e2e4:t c7c5 a2a3:g c5c4 f2f3:g d8a5 b1c3:g a5a4 g1h3:g d7d5 f1d3:g c8d7
+b e2e4 d7d5:g e4d5 g7g5:g c2c4 h7h5:g b1c3 c8f5:g
+w e2e4:t c7c5 f2f4:g b8c6 e1f2:g e7e5 a2a3:g a7a5
+w d2d4:t e7e5 d4e5:g a7a5 c2c4:g b7b5
+w e2e4:t c7c6 f1a6:g c6c5 b1a3:g d7d6
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 d7d5:g e4d5 c6e7:g b2b3 e7f5:g c1a3 f7f6:g d2d4 f5h6:g
+b d2d4 g8f6:t d4d5 f6d5:g e1d2 a7a5:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1c3 c6d8:g d1d2 a7a6:g a2a4 g8f6:g f3d4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1f3 g7g6:g d2d3 d8d7:g c1g5 f6d5:g f3d5 d7e7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b6 f1c4:g d8d5 f2f4:g d5c4 e1f2:g e7e5 d1f3:g e5f4
+b e2e4 c7c5:t f1e2 d8b6:g e2d3 b6b2:g g1e2 b2b3:g h2h4 b3c2:g e4e5 c2b1:g d3e4
+b e2e4 d7d5:g g1f3 c7c6:g e4e5 b8a6:g f3g1 d8c7:g b2b4 c7b6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b7b6 d1f3:g d8e7 e1d1:g f6d5 g1e2:g d5c3 d2c3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e1d2 h7h5:g e2e3 d6f8:g f1d3 g7g5:g c2c4 c8h3:g
+w e2e4:t b8c6 c2c3:g b7b6 d2d3:g g7g5 f2f3:g d7d5 e4e5:g
+w e2e4:t e7e5 g1f3:t e8e7 b2b3:g e7e6 f3g5:g d8g5 f1a6:g g5d2 e1f1:g b8a6 d1d2:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f2f3 g7g5:g d1d3 e7e5:g b1d2 c3c2:g a1b1
+b d2d4 d7d5:t c2c4 e7e5:g c1d2 e5d4:g f2f4 d5c4:g a2a4 d4d3:g
+b d2d4 f7f5:g a2a3 f5f4:g b1c3 e8f7:g e2e3 f7e6:g f1c4 e6f6:g e1f1 f4e3:g
+b e2e4 c7c5:t b1a3 e7e6:g d1g4 a7a5:g f2f4 d8f6:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d3 g7g5:g b2b3 c7c5:g g2g4 f6g4:g
+b e2e4 e7e5:t f1e2 g7g6:g g2g4 f8d6:g e2d3 c7c5:g d3b5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t g2g3 e7e5:g f3g1 g8e7:g d1h5 d8c7:g h5g6 c7c5:g
+b e2e4 e7e5:t c2c4 d7d6:g d1f3 f8e7:g d2d3 c8e6:g
+w d2d4:t g8f6 g2g4:g b8c6 a2a4:g f6g4 b2b3:g
+b e2e4 e7e5:t d1f3 e8e7:g f1a6 b7b5:g f3f7 e7d6:g a6c8
+b e2e4 e7e5:t g2g3 d7d5:g f1d3 d5e4:g f2f3 b8c6:g
+w d2d4:t d7d5 e2e4:x d5e4 c2c4:g f7f5 c1g5:g e7e5 f1e2:g d8d5 f2f3:g f8c5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t f3e5 d8f6:g b5c4 f6e5:g c4d5 h7h5:g c2c3 h8h6:g e1g1 e5h2:g
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 f8c5:g d2d3 h7h5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 b2b4:g d8f6 c4f7:g f6f7 f3g1:g f7f4 a2a4:g f8c5 c2c3:g c5b6
+b e2e4 e7e5:t b2b3 d8f6:g f1d3 f8b4:g a2a3 f6c6:g a3b4 a7a6:g
+w e2e4:t e7e5 g1f3:t h7h5 c2c4:g b7b6 h2h4:g b8a6 d2d4:g c7c5 d4e5:g a6b4 f3g1:g b4c2
+w e2e4:t e7e5 g1f3:t g8h6 a2a4:g d8f6 b1c3:g d7d5 b2b4:g f6f3 h2h4:g f3g3
+w e2e4:t e7e5 g1f3:t f8e7 b1c3:g a7a6 c3a4:g b7b5 g2g4:g
+w e2e4:t h7h5 d1f3:g g8f6 f3h5:g e7e6 f2f4:g
+b e2e4 e7e5:t f2f4 f8c5:g g1e2 h7h5:g c2c3 c5d4:g e2d4 b7b5:g
+b d2d4 e7e5:x d4e5 b8c6:t c2c3 g8f6:g d1d2 g7g6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8b4 b1d2:g b4f8 g2g3:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g7g6 g2g4:g f8d6 c1e3:g d6e7 f3g5:g e5d4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t e7h4 c4d3:g f7f5 c1d2:g
+w e2e4:t c7c5 f1e2:g h7h5 g2g3:g b7b5 g1h3:g d7d5 e4d5:g c8g4 f2f4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4d5 b7b5:g d1c2 f6g4:g c4b5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8d7 c4d5:g b7b5 d5b7:g f8e7 f3g1:g a7a5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1c3 b8a6:g g1f3 c8e6:g a2a3 c7c5:g
+b d2d4 g8f6:t c1g5 d7d5:g b1d2 h7h6:g g5h4 c7c5:g f2f3 f6d7:g
+b e2e4 e7e5:t f1a6 g7g5:g b1c3 b7a6:g g1h3 f7f5:g h3f4 g8e7:g a1b1 f5e4:g
+w e2e4:t d7d6 a2a4:g e7e6 d2d3:g d8g5 c1f4:g h7h6 d1c1:g
+b d2d4 e7e5:x g1f3 a7a5:g f3h4 d7d6:g h4g6
+b d2d4 e7e5:x g1f3 c7c6:g c2c3 f8d6:g f3e5 f7f5:g h2h4 c6c5:g e5g4
+b e2e4 e7e5:t d2d3 d7d5:g c1d2 f7f5:g g1f3 b8d7:g
+b e2e4 c7c5:t b1c3 e7e6:g h2h4 d8c7:g f1e2 c7d8:g e2h5 d8h4:g c3b5 h4h5:g g2g4
+w e2e4:t c7c5 c2c4:g d8a5 f2f3:g a5c3 b1c3:g e8d8 d2d4:g d7d6 d1d3:g c8h3
+b d2d4 e7e5:x d4e5 b8c6:t b1d2 b7b5:g a2a4 g7g6:g d2b3 f7f5:g c1d2 b5a4:g d2b4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g2g4 b8a6:g g1h3 c8d7:g d1a4
+b e2e4 e7e5:t a2a3 c7c5:g f1c4 d8g5:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d3 d7d6:g d3c4 d8a5:g b1d2 b7b5:g c4c5 e7e6:g
+b e2e4 d7d5:g g1f3 h7h5:g f3e5 g8h6:g e4d5 c7c5:g f2f3 h8g8:g d5d6
+w e2e4:t a7a6 h2h4:g g7g5 c2c4:g e7e6 d2d4:g g5h4 h1h2:g f8b4 b1d2:g
+b e2e4 e7e5:t f2f4 f8b4:g f4f5 h7h5:g h2h4 d8e7:g f1b5 a7a5:g d1f3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x c7c6 e4e5:g f8h6 c4b5:g b7b6 f3g1:g c8b7 b5a6:g d8e7 d2d3:g
+w e2e4:t c7c5 h2h4:g d8b6 b1a3:g h7h5 b2b3:g b6f6 h1h2:g f6f3 g2f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 e1e2:g h7h5 h1g1:g c6a5 e2d3:g b7b5 d1f1:g d8h4 f1d1:g c5b4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g5 c3c4:g c7c6 c1f4:g g5f4 d1c1:g f7f5 e4f5:g d8f6 c1e3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t d1d3 g7g5:g d3b5 b8c6:g b5b4 a7a5:g a2a3 d5b6:g b4a5 a8a6:g
+w e2e4:t d7d5 d1f3:g b8d7 f3f4:g f7f6 f4f6:g d7e5 f6e7:g d8e7 g2g4:g c8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 h7h5:g f3h4 f8c5:g e2f3 c5a3:g f3h5 h8h5:g h4f5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f4 f6h5:g g1h3 d8h4:g g2g3 h5g3:g c4c5 g3f1:g e1f1 h4h3:g
+w e2e4:t c7c5 d2d4:t a7a5 c1g5:g d7d5 g5h6:g d8b6 d4c5:g e8d7 h6g7:g b6c5 b2b4:g
+w e2e4:t b7b6 b2b3:g c7c6 h2h3:g f7f6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a6 c2c3:g g8h6 c3b4:g h6f5
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 g7g5:g e2e4 e5d4:g d1a4 f6g8:g c4c5 b7b5:g f2f4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3d5 a7a5:g c2c4 h7h5:g c4c5 a8a6:g
+w e2e4:t e7e5 f2f4:x d8h4 e1e2:g g7g5 b1c3:g b7b5 f4g5:g h4h3 a2a4:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 c7c6:g d1c2 f8a3:g d5c6 a3b2:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 g7g5:g b2b4 g5h4:g f2f3
+b e2e4 e7e5:t g1f3 c7c5:g a2a3 b8c6:g f3h4 c6b4:g d2d4 f7f5:g g2g3
+b e2e4 e7e5:t f1d3 b8c6:g b1a3 b7b5:g g1e2 g8e7:g
+b e2e4 e7e5:t f1a6 d7d6:g a6f1 g8h6:g d1f3 g7g5:g b1a3 c8e6:g a3c4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g c6b4 f1c4:g b4c2 d1c2:g g8e7 c3d4:g
+w e2e4:t c7c5 b2b4:g b8c6 f1c4:g c6e5 c4e2:g g7g6 c1a3:g e5f3 g2f3:g a8b8 c2c4:g
+w e2e4:t g8f6 g2g4:g a7a5 e4e5:g b8a6 c2c3:g f6g8 b2b4:g
+w e2e4:t e7e6 d1e2:g f8e7 e2f3:g h7h5 g1e2:g a7a6 g2g4:g c7c5
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 c7c5:g b2b4 d8g5:g b4c5 g5d8:g d6h6 d8a5:g c1d2 e8e7:g
+b d2d4 g8f6:t d1d3 h7h6:g d3h3 d7d6:g a2a4 b8a6:g c1d2 g7g5:g
+b d2d4 g8f6:t c2c4 e7e5:g b2b3 c7c6:g b3b4 e5d4:g c1h6 f6e4:g
+b e2e4 d7d5:g e4d5 c7c5:g f1b5 b8c6:g b5c6 b7c6:g a2a3 c6d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5d3 a7a5:g f3d4 d7d5:g b1c3 d5e4:g d3b5
+b d2d4 d7d5:t e1d2 c8d7:g d2e3 c7c5:g f2f3
+b e2e4 e7e5:t f1a6 c7c6:g c2c4 d7d5:g b1c3 b7a6:g f2f4
+b e2e4 e7e5:t d1f3 g7g5:g b2b3 c7c5:g c2c4
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1c4 f8b4:g c4b5 e8f8:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g7g5 f3e5:g d7d6 e5c6:g d6d5 c6b8:g
+w e2e4:t c7c5 f1e2:g g7g6 a2a4:g d8a5 f2f3:g b8c6
+w e2e4:t d7d6 e4e5:g c7c5 a2a4:g c5c4 f1c4:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 c4f7:g e8f7 h2h4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 d7d6:g c1h6 d8c7:g e2e3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g h7h6 g2g4:g f8c5 a2a4:g b7b6 g4g5:g c5b4 e1e2:g h8h7
+b e2e4 e7e5:t f2f4 c7c5:g d1g4 d7d5:g e4d5 c8d7:g g4e2
+b d2d4 d7d5:t g1f3 f7f5:g a2a4 b7b5:g b1c3 b8d7:g b2b3 d7b8:g
+w e2e4:t g7g5 f1e2:g b7b6 c2c4:g h7h5 g2g4:g f7f5 g4f5:g
+b e2e4 e7e5:t a2a3 f7f5:g f2f3 h7h5:g d2d3 f5e4:g c2c4 b8a6:g
+b e2e4 c7c5:t f1a6 e7e5:g g2g3 d8h4:g h2h3
+w e2e4:t e7e5 g1f3:t b8a6 g2g4:g h7h5 f1g2:g d7d6 b2b3:g g8e7
+w e2e4:t a7a6 d2d3:g d7d6 d1h5:g b8c6 h5g4:g g7g5 d3d4:g e7e6 b1d2:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8f6 b2b3:g d7d6 a2a4:g h8g8 h2h4:g c8d7
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c2c4 h7h5:g f2f4 c8d7:g e1f2 d5f6:g
+b e2e4 c7c5:t g1f3 b8c6:g f3g5 d8a5:g h2h4 a5d2:g c1d2
+w e2e4:t g8f6 f1e2:g d7d6 g2g4:g e7e6 e4e5:g g7g5 e2c4:g b8c6 b1c3:g f6d7
+b e2e4 e7e5:t f1b5 d8g5:g g1e2 f7f6:g
+b e2e4 c7c5:t f1a6 g8f6:g b1c3 e7e5:g h2h4 f6d5:g c3d5 d8b6:g d1f3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 a7a5:g e1e2 d7d5:g d1d3 c8g4:g f2f3 d8c8:g c1d2 d5d4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f7f5:g c1d2 h7h5:g e2e3 f8c5:g g1f3 c5f8:g h2h3 f5f4:g
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g g7g6 d1e2:g d8g5 e2h5:g g5d2 e1d2:g a6c5 d2c3:g g6h5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t f7f6 b1c3:g g8h6 d1g4:g b8c6 f1c4:g c6b8 e1d2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1a3 b8c6:g h2h4 c6e5:g a3b1 c8g4:g g2g3 f8b4:g b1c3 e5c4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 f2f4:g b4c3 b1c3:g h7h5 d1a4:g d4c3 a4b5:g d8f6
+b d2d4 f7f5:g d1d3 e7e5:g d3c3 b7b5:g c3a5 f8b4:g
+w e2e4:t b8c6 b2b3:g b7b6 c1b2:g c6d4 g2g4:g g8f6 b2d4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e7e6 c3e2:g e8e7 a2a4:g g7g5 c2c3:g f6d5 e2g3:g e7f6 h2h4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t b2b3 d5c4:g a2a4 f8d6:g g1f3 c7c6:g f3g1 c6c5:g c1f4 d6f4:g
+b e2e4 e7e5:t b1a3 h7h6:g g1f3 f8c5:g d2d3 c5b4:g e1e2 b4e1:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8d7 d1e2:g b8c6 f3e5:g d8g5 h1g1:g f7f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6e7 e4f5:g g7g5 c4a6:g b7a6 b1d2:g
+b d2d4 g8f6:t c2c4 e7e5:g g1f3 e5d4:g f3d2 f6d5:g d2e4 f8b4:g e4d2 g7g6:g f2f4 d8f6:g
+b e2e4 e7e5:t b1a3 b8c6:g a1b1 f7f6:g f1c4 b7b5:g
+w e2e4:t c7c5 f1e2:g d8a5 f2f4:g e7e6 e2h5:g g8f6 a2a4:g g7g5 b2b4:g
+b e2e4 e7e5:t f2f4 d7d5:g f1a6 d5d4:g f4f5 c7c5:g a6b7 h7h6:g b7c8 b8c6:g
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 d8f6:g b3c3 b8a6:g g1f3 f8b4:g c4c5
+w e2e4:t d7d5 b2b4:g f7f6 f1b5:g c8d7 e4d5:g h7h6 c1a3:g e8f7 b5d3:g
+b d2d4 d7d5:t b2b3 c7c6:g c1h6 e8d7:g g2g4 d8b6:g b1c3 d7d6:g e2e4 c8e6:g
+w e2e4:t c7c5 d2d4:t f7f6 c1d2:g e8f7 f1e2:g e7e6 f2f4:g f7e8 e2d3:g h7h5 d2c3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8e7 e2e4:g c8g4 c4c5:g b7b6 d1g4:g g8f6 f2f4:g f6g8 g4c8:g e7d8
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4b5 a7a6:g f3g1 g7g6:g h2h3 h7h5:g
+b e2e4 d7d5:g g2g4 c7c6:g d2d3 d8d6:g b2b4 d6h6:g g1h3 f7f5:g
+w e2e4:t e7e5 g1f3:t a7a6 f1e2:g e8e7 e2f1:g a6a5
+b e2e4 c7c5:t f1b5 f7f5:g b2b3 h7h5:g
+w e2e4:t e7e5 d2d4:t f7f6 d1h5:g e8e7 h5g6:g h7h6 c1h6:g f6f5 a2a3:g g7h6 g6h7:g
+b e2e4 e7e5:t b1a3 d8h4:g g2g4 d7d5:g d1f3 d5d4:g g1e2 b8a6:g f1h3 d4d3:g
+b d2d4 g8f6:t c2c4 e7e5:g c4c5 e5d4:g d1a4 b7b6:g g2g4 f6d5:g a4d7 b8d7:g c1d2
+w e2e4:t e7e5 c2c4:g g8f6 h2h4:g e8e7 g2g4:g
+w e2e4:t e7e5 g1f3:t d7d5 f1c4:g d5d4 c4b5:g c8d7 b1a3:g b8a6 b5a6:g f8a3 c2c3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t c7c5 f3e5:g b8c6 d1g4:g a8b8 g4d7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t h7h6 g2g3:g g8f6 f3e5:g g7g5 h2h4:g f6d5 d1g4:g c7c6
+w d2d4:t c7c6 c1f4:g g8h6 f4b8:g f7f5 b8d6:g h6g4 c2c4:g d8c7
+w e2e4:t e7e5 b1c3:t g8f6 f1d3:g f6g8 b2b4:g f8b4 c3e2:g d7d6 e2d4:g b4d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 a2a4:g b7b5 h2h3:g c6b4 c4b5:g e8f8 d1e2:g g7g5 g2g4:g
+b e2e4 e7e5:t d2d4 e5d4:g f2f3 d4d3:g c1g5 g8f6:g
+w e2e4:t a7a6 e1e2:g g8f6 h2h4:g f6e4 g2g4:g e4g3
+b e2e4 e7e5:t b1c3 b8c6:g g2g4 d8g5:g f1a6 g5f5:g h2h4 f5e6:g c3b5 b7a6:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 d8d7:g b5a4 b7b5:g d2d4 c7c5:g e1f1 f6d5:g c1g5 a7a6:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t a2a4 d5b6:g g2g3 c8f5:g d1g4 e7e6:g f1e2 b6a4:g g4f5 a4c3:g h2h3
+w e2e4:t c7c5 b2b4:g c5b4 c2c3:g b4c3 f1d3:g c3c2 h2h3:g c2d1q e1d1:g a7a6 a2a3:g
+b e2e4 e7e5:t g2g3 c7c5:g f1b5 c5c4:g
+w e2e4:t e7e5 g1f3:t f8c5 e1e2:g g8e7 b1c3:g b7b6 h2h4:g f7f5 c3b1:g e7d5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4b3 a3a4:g g8f6 d2d4:g d8a5 b1d2:g a5h5
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t g7g5 g2g4:g d7d5 c4e2:g d8d6 a2a3:g
+w e2e4:t b8a6 g1f3:g d7d5 h2h3:g g8f6
+w e2e4:t b7b6 h2h4:g f7f6 g2g3:g d7d5 f1b5:g c7c6 b5c4:g
+b e2e4 c7c5:t g1f3 d7d6:t f1b5 c8d7:g b1a3 e7e5:g b5c4 d7c6:g c4a6 f7f5:g g2g4 f5g4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d7d6 g1h3:g d8c7 c1d2:g c7c3 f1c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6b4 c4f7:g e8f7 c2c3:g c7c5 f3e5:g f7e7
+w e2e4:t b8a6 c2c4:g c7c6 b1a3:g d7d5 a3c2:g d8b6
+w e2e4:t e7e5 d1h5:g f8b4 h5g4:g b4c5
+b d2d4 d7d5:t g1f3 d8d6:g a2a3 e7e5:g h2h3 d6b4:g f3d2 c8h3:g f2f4
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1f4 d8b6:g e1d2 f6d5:g f4h6 f7f5:g g2g4 b6c6:g h6g5 e7e5:g g1h3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8c5 h2h4:g h8f8 g2g3:g f8g8 c3e2:g a7a6 a2a4:g
+w e2e4:t e7e5 d2d4:t b7b5 d1d2:g b8c6 g2g4:g f8e7 d2b4:g h7h5 f2f4:g c8a6 b4b5:g e7g5
+w e2e4:t e7e5 d2d4:g f8a3 g1e2:g b8a6
+b e2e4 e7e5:t f2f4 d7d5:g d2d3 a7a5:g b1c3 d8g5:g a1b1 g5g3:g h2g3 c8e6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f6 b2b4:g a7a6 c3d4:g b7b6 h2h4:g e8f7 f1a6:g a8a6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6g8 h2h3:g f8b4 g2g4:g h7h5 c4f7:g e8f8 c3d5:g h5h4 d5c7:g
+b e2e4 e7e5:t f2f4 e5f4:g e1f2 g8e7:g g1f3 g7g5:g f3g5 e7c6:g h2h4 d8g5:g
+w e2e4:t e7e5 g2g3:g a7a6 g3g4:g g7g6 e1e2:g f8h6 b1a3:g d8f6
+w d2d4:t d7d5 e2e4:x e7e5 c1f4:g c8f5 f4e3:g
+b e2e4 e7e5:t a2a4 f8d6:g b2b3 g7g5:g d2d4 g5g4:g f1b5 e5d4:g g1f3 d8g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g1 f6e4:g b1c3 c6a5:g c3a4
+b e2e4 c7c5:t b1c3 a7a6:g f2f4 g8h6:g d2d4
+b d2d4 e7e5:x d4e5 b8c6:t a2a3 g8f6:g g1f3 a7a5:g b2b3 f8b4:g
+b d2d4 g8f6:t h2h3 d7d5:g a2a4 a7a5:g b1c3 b7b6:g g2g4 c8g4:g f2f4 b8d7:g
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 d8e7:g f1e2 f7f6:g h2h4 c6b8:g c3b5 e7f7:g f3e5 f7b3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d4d3 d1c2:g b8a6 e3e4:g d8d6 e1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d3 g7g5:g e1g1 f5e4:g b5c6 f8g7:g
+b e2e4 e7e5:t d1g4 a7a6:g g1h3 d8h4:g f1c4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 b2b3:g c8h3 d4d5:g g8f6 c1d2:g c7c5
+w d2d4:t f7f6 e2e4:g g8h6 d1h5:g h6f7 f1c4:g e7e5 c4f7:g
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 b8d7:g f1b5 b7b6:g a2a4 g7g5:g b5d7 c8d7:g a4a5
+w e2e4:t e7e5 d2d4:t d8f6 c2c4:g e8e7 c1f4:g f6e6 d4e5:g e7d8 g1h3:g e6a6 f2f3:g
+b d2d4 g8f6:t d1d2 c7c5:g d2g5 b7b6:g c1d2 c5c4:g d4d5 a7a5:g g1f3 c4c3:g
+w e2e4:t b8c6 a2a3:g b7b6 d1f3:g g8f6 h2h3:g d7d5
+w e2e4:t b7b6 g2g3:g d7d5 f1e2:g g8h6 a2a3:g c7c6
+b e2e4 d7d5:g f1d3 c8e6:g f2f3 d5e4:g g1h3 d8d4:g a2a3 e6h3:g e1e2 d4b2:g g2g3
+w e2e4:t e7e5 d2d4:t f7f5 e4f5:g g7g6 b1c3:g d7d6 f1c4:g d8g5 c4f1:g b8c6 d1d3:g
+w e2e4:t e7e5 d2d4:t e5d4 d1g4:g f8b4 e1e2:g g7g6 c2c4:g b7b5 g4d7:g
+w e2e4:t e7e5 g1f3:t b7b6 d2d4:g g7g6 d4d5:g g8e7 f1c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1b5:g f8d6 b2b4:g d8e7 b5a4:g c6d4 f3e5:g
+w e2e4:t e7e5 g1f3:t f8d6 d2d4:g f7f6 b1d2:g b8a6
+b e2e4 c7c5:t f2f4 e7e6:g b1c3 h7h6:g d1h5 d8h4:g h5h4
+w e2e4:t c7c5 b2b4:g b8c6 d2d4:g c6b8 b4b5:g d7d5 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g g8e7 h2h4:g c6b8 f3d4:g e7d5
+w d2d4:t e7e6 e2e3:g e6e5 e1d2:g f8b4 d2e2:g b7b6
+b e2e4 e7e5:t c2c3 d7d5:g d1a4 b7b5:g a4a5 b8d7:g f1b5
+b e2e4 e7e5:t f1c4 f8b4:g d1h5 b4a5:g c4f1 b8a6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8c5 f3e5:g c5e7 a4d4:g e8f8 a2a4:g e7d6
+w e2e4:t g8h6 c2c3:g a7a6 b1a3:g b7b6 d1h5:g
+b d2d4 d7d5:t c2c4 e7e5:g g1f3 e8e7:g d1d3 e7d7:g f3d2
+w e2e4:t c7c5 f1d3:g e7e5 g2g4:g f7f6 d1e2:g d8e7 c2c3:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t b2b4 f8b4:g f1d3 h7h5:g a1b1
+w d2d4:t d7d5 c2c4:t e7e6 f2f3:g f8b4 e1f2:g b4a5 d1e1:g d8d6
+b e2e4 d7d5:g g1f3 f7f6:g f1b5 d8d7:g b5e2
+b d2d4 d7d5:t c2c4 a7a5:g c1d2 b8d7:g f2f4 f7f5:g h2h4 g7g5:g a2a4 e7e5:g b2b4
+b e2e4 d7d5:g a2a4 c8h3:g f2f4 a7a6:g g2h3 b8d7:g d1f3 d7b6:g b1a3
+w e2e4:t e7e5 d2d4:t b8c6 c2c4:g c6b4 d4e5:g d8h4
+w e2e4:t e7e5 g1f3:t b8c6 f3h4:g a7a6 f1b5:g a6a5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t d8d6 h2h4:g b5a4 d1d2:g d6d4 h1h2:g b8c6 b1c3:g e8d8
+w e2e4:t e7e5 h2h4:g h7h5 g2g4:g e8e7 f2f4:g b7b5
+w e2e4:t e7e5 g1f3:t f7f5 d2d3:g f8a3 f3e5:g e8f8 b2b3:g a3b4 b1d2:g
+b d2d4 g8f6:t b1d2 a7a5:g a2a3 a5a4:g d2c4 b8c6:g c1e3
+b e2e4 c7c5:t g1f3 g7g6:g g2g3 e7e6:g b1a3 d8a5:g f1g2 a5a6:g d2d4
+w e2e4:t c7c6 a2a4:g c6c5 d1e2:g h7h6 f2f3:g
+b e2e4 e7e5:t g1f3 d8f6:g e1e2 f8c5:g f3h4 f6f4:g h1g1 f4f3:g e2f3 d7d5:g h4g6
+w e2e4:t d7d5 g2g4:g h7h5 e4e5:g g8h6 a2a3:g b8c6 d2d4:g c8e6
+w d2d4:t d7d5 c2c4:t h7h5 e2e3:g d8d7 a2a4:g d7d8 d1h5:g
+w e2e4:t h7h5 f1b5:g e7e6 b5c4:g f8a3 c4d3:g e8f8 f2f4:g b7b5 d1h5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d2 e8d7:g f1d3 e7e5:g e1e2 a7a5:g f3e1 g7g6:g e2f3 d8e7:g
+b d2d4 d7d5:t d1d2 e7e6:g h2h3 d8h4:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 h7h5:g f1c4 e7e5:g f2f3 d8d7:g d4e5 d7d8:g a2a3 f6d7:g a3a4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5a6 b7a6:g c2c3 c6d4:g h1f1 c7c6:g e4f5 d4f3:g g2f3 f8b4:g
+w d2d4:t d7d5 c2c4:t b8a6 d1a4:g c8d7 b1c3:g d7c6 c3b1:g g7g5 a4c6:g
+b d2d4 d7d5:t g1f3 c8e6:g f3e5 c7c6:g c1g5 d8c8:g e2e4 c8d7:g f1a6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1e3 d7d6:g e3h6 b5c4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8f6 d4e5:g g8h6 c1h6:g c6e7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4d3 d1a4:g d3d2 b1d2:g
+w d2d4:t c7c5 h2h4:g b8a6 g2g4:g d8a5 d1d2:g b7b6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 c6e5:g d1d7 d8d7:g b2b3 f7f5:g a2a3 g8h6:g a3a4
+b e2e4 e7e5:t a2a3 b7b5:g g1f3 f8e7:g
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 f7f6:g c3a4 e5d4:g a2a3 f8a3:g a1b1 e8f8:g b2b3
+b e2e4 c7c5:t d1f3 f7f6:g f3c3 b8c6:g c3b4
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 b7b5:g f3d2 d7d5:g f2f4 g8h6:g a2a3 e5d4:g d1e2 g7g5:g
+b d2d4 d7d5:t c1f4 c8f5:g d1c1 g7g5:g c1e3
+b d2d4 f7f5:g g2g4 b7b6:g e1d2 f5g4:g f2f3 c7c6:g a2a3 g4f3:g b1c3 d7d6:g e2f3
+b e2e4 d7d5:g e4e5 h7h5:g b1c3 c7c5:g d1h5 a7a6:g f2f3 d5d4:g g2g3 g7g6:g
+w d2d4:t d7d5 c2c4:t h7h5 b2b3:g c8f5 h2h4:g e7e5 c1b2:g a7a6 f2f3:g g8e7 a2a4:g
+w e2e4:t e7e5 f2f4:g d7d5 f1c4:g c8h3 a2a4:g f8d6
+w e2e4:t e7e5 g1f3:t a7a6 f1e2:g g8h6 c2c3:g a6a5
+b e2e4 d7d5:g h2h3 e8d7:g d1f3 c7c5:g f3f6 d5d4:g f6e7 d7e7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3h4 c6e7:g b2b3 f6e4:g c4d3 d7d6:g g2g4 f7f5:g
+w e2e4:t e7e5 g1f3:t f8e7 f3g1:g g7g5 b1c3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 c6a5:g c4b5 f6e4:g h1f1 f8d6:g b5d7 c8d7:g g5f3 e4f2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4d3 a8b8:g b2b4 g7g5:g a2a3 e8e7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:g f8b4 b1c3:g d7d6 b2b3:g c8e6 d4e5:g e6g4 d1d6:g b4c3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t c2c3 d8d5:g h1g1 d5c6:g d1b3 c6d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 c4f7:g e8f8 d2d3:g b7b5 f3g1:g
+w e2e4:t f7f5 g2g3:g f5e4 g1e2:g c7c5 e2f4:g e7e5 d1h5:g e8e7 h5e8:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g h7h5 f1d3:g f8a3 b2a3:g c6a5 f3d4:g
+w e2e4:t e7e5 g1f3:t d8h4 a2a4:g f8d6 e1e2:g h4h3 f3e5:g h3h2 e5d3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1c4 a7a5:g b1a3 a8a6:g g1f3 e8d7:g e1g1 c7c6:g a3b5 g7g6:g c4d5
+b e2e4 e7e5:t g1f3 b7b5:g f3e5 f7f6:g g2g4
+w d2d4:t d7d5 c2c4:t g8f6 d1a4:g b8d7 b2b3:g e7e6 a4c6:g a7a6 c6b7:g d5c4
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1f4 e7e5:g b2b3 d8e7:g e1e2 c8e6:g h1g1 e6c4:g e2d2
+w d2d4:t d7d5 c2c4:t b7b6 b2b4:g e7e6 b1c3:g b6b5
+w e2e4:t e7e5 g1f3:t f8c5 c2c4:g d8e7 g2g4:g a7a5
+b e2e4 e7e5:t h2h4 f8b4:g f1a6 b4c3:g f2f4 c3d2:g d1d2 e8e7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8a3 f3e5:g a3e7 c2c4:g g8h6 h1g1:g e7b4 e1e2:g h6g4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t a7a6 b1c3:g d5c4 d1d6:g f7f5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g1 f8d6:g d1g4 e8g8:g g1f3 c6a5:g c4a6
+b d2d4 e7e5:x d4e5 b8c6:t a2a3 d7d5:g g2g3 d5d4:g f2f3 f8a3:g c2c4 a3d6:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1e2 d8e7:g a2a3 g7g5:g d2d4 h8g8:g e2e5 h7h5:g e1d2
+b d2d4 d7d5:t f2f3 h7h6:g e2e4 g7g5:g g2g3 c7c6:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g b1a3 e7b4:g c1d2 f7f5:g a1b1 c6d4:g
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 b8c6:g d4c5 c6b8:g d1a4 e7e6:g a4a5 b8a6:g
+w e2e4:t e7e5 d2d4:t c7c6 b1c3:g g8f6 g1f3:g b7b6 h2h4:g e8e7
+w d2d4:t c7c6 c1h6:g g8f6 b1c3:g a7a5 f2f4:g c6c5 h2h4:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8a3 f1a6:g c6d4 d1d4:g
+b d2d4 g8f6:t c1f4 e7e5:g g2g3 e5e4:g c2c4 f6d5:g b1a3 b8c6:g a3b1 d8h4:g c4c5
+w e2e4:t e7e5 g1f3:t e8e7 d2d3:g e7e6 b2b4:g
+b e2e4 d7d5:g e4d5 g8f6:t f1a6 b8a6:g b1c3 h7h5:g b2b4 f6d7:g d5d6 f7f6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b2c3:g d7d5 c1g5:g e8d7
+w d2d4:t d7d5 e2e4:x c7c5 c1g5:g c8d7 b1c3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8e7 e4e5:g e7e6 d2d3:g e6d5 h2h4:g f8a3 f3g1:g d5c4 b1c3:g
+b e2e4 c7c5:t d1f3 d8a5:g e1e2 a5d2:g b1d2 e7e5:g f3b3 h7h5:g
+w d2d4:t c7c5 c2c3:g d7d5 d1d2:g d8c7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 d1e2:g d8e7 h2h3:g e7d8 b2b4:g
+b e2e4 d7d5:g e1e2 d5e4:g g1f3 e4f3:g e2e3 c8d7:g e3d4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4d3 h2h3:g d7d6 d1h5:g d3d2 e1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5e2 g8h6:g f3e5 h6g8:g e2h5 c6e5:g b2b3 e5d3:g e1f1
+w e2e4:t e7e5 b2b4:g d8f6 g2g4:g f8c5 c2c4:g d7d5
+w e2e4:t e7e5 a2a3:g f8d6 d1e2:g h7h5 a3a4:g a7a6 e2b5:g d6a3
+w e2e4:t e7e5 g1f3:t b8c6 a2a3:g f8d6 f1a6:g g8h6 e1g1:g
+b d2d4 d7d5:t c2c4 f7f5:g d1a4 e8f7:g c4d5 b8d7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g b7b5 h2h4:g f8e7 f3e5:g a7a5 h4h5:g c6e5 b1a3:g
+b d2d4 d7d5:t e2e3 e7e5:g f1c4 a7a5:g
+b e2e4 e7e5:t g1f3 d7d5:g d2d4 f8b4:g b1c3 b4c3:g c1d2 c3d2:g
+b e2e4 e7e5:t f1e2 d7d5:g b1c3 d5e4:g h2h4 d8e7:g d2d3 e7d6:g e1f1 f8e7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 d8a5:g g2g4 c3c2:g e3d2 a5d2:g b1d2 c2d1q:g
+b e2e4 e7e5:t f1a6 b7b6:g g1h3 f7f5:g
+b d2d4 g8f6:t a2a3 f6h5:g c1h6 c7c6:g
+b d2d4 g8f6:t h2h4 f6h5:g c1h6 d7d6:g b1c3 b7b5:g
+b e2e4 c7c5:t g1f3 d7d5:g f3e5 d5d4:g f2f3 b7b6:g e5f7 g7g5:g f1c4
+w e2e4:t c7c5 h2h4:g h7h5 b2b4:g b8a6
+w e2e4:t c7c5 c2c3:g b8c6 d1f3:g d7d6 g2g4:g
+b e2e4 c7c5:t g1f3 d7d6:t b1a3 g8f6:g f3d4 d8c7:g h1g1 h7h5:g f1c4 h8h7:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3b1 b7b6:g d1f3 e4f3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1h5 d8f6:g h5e5 f6e5:g g1h3 b7b6:g f1b5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g4f3 h1g1:g f3h5 g2g4:g g8e7 f2f3:g
+b d2d4 e7e5:x d4e5 b8c6:t e2e4 a7a5:g c1d2 d7d5:g d2e3 d5d4:g
+w e2e4:t e7e5 b1c3:t b8a6 g1f3:g f8d6 f1d3:g g8f6 f3g5:g d6f8 d3a6:g b7a6 d1e2:g f6e4
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g g7g6 e5f7:g d7d5 f1c4:g
+w e2e4:t c7c5 d2d4:t e7e6 d1d2:g g8f6 d4d5:g f6d5 e4d5:g d8h4 f1c4:g b8c6 b2b3:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1g5 e7e5:g g5d8 h7h5:g b2b4 f8c5:g d1d4
+b e2e4 e7e5:t b1c3 c7c6:g a1b1 f8d6:g b2b4 f7f5:g d2d4
+b d2d4 f7f5:g b1a3 a7a5:g f2f3 d7d6:g a3b1 b7b5:g e2e3 c7c5:g c1d2
+w e2e4:t e7e5 g1f3:t d7d6 b2b4:g c8h3 g2h3:g d8e7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8g5 c2c4:g g5a5 f3h4:g g7g6 g2g4:g a5c3 h4f3:g g8e7 f3d4:g
+b d2d4 d7d5:t b1a3 a7a6:g f2f3 g7g6:g d1d3 f7f5:g d3c3 f5f4:g c3e3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8a6 d1f3:g d8f6 c3c4:g f6h6 f3h5:g f8d6 h5e5:g
+b e2e4 e7e5:t b1c3 g8f6:t f2f3 d7d5:g f1d3 a7a5:g c3d5 g7g5:g g2g3 f8g7:g c2c4 h8f8:g
+b d2d4 g8f6:t c2c4 c7c5:g b1a3 e7e5:g e1d2 f6g8:g g1h3 d8e7:g d2c3
+b e2e4 e7e5:t g1e2 g8f6:g f2f3 a7a5:g d2d3
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 d5e4:g g1e2 d8e7:g d2d3 e7d6:g e2g3
+b d2d4 d7d5:t c1f4 c8g4:g b1a3 c7c6:g c2c4 b7b5:g g2g3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8h6 c4e6:g d8h4 f3e5:g b8a6 e6f7:g
+w e2e4:t d7d6 f1c4:g h7h5 c4e6:g g8h6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t h7h6 f1b5:g b8d7 h2h4:g e7e6 b5c4:g f7f5 d1e2:g h6h5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 f1c4:g g8h6 g2g4:g g7g5 c1f4:g d4c3 c4f1:g a8b8
+w e2e4:t d7d5 g1e2:g b7b5 d2d4:g a7a5 h2h3:g e7e6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t b7b6 d1b3:g c7c5 g2g4:g g8h6
+w e2e4:t c7c5 d2d4:g a7a5 c2c3:g d8c7 d1d3:g g7g5 d3d1:g
+w d2d4:t d7d5 c2c4:t e7e5 d1c2:g f7f6 b2b4:g f8c5
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f8a3:g d1e2 c6e5:g e2e3 e5d3:g c2d3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d8a5 b2b4:g b8a6 e1d2:g e7e5
+b e2e4 e7e5:t a2a4 d8f6:g h2h3 f8c5:g a4a5 f6f2:g
+w e2e4:t e7e5 g1f3:t c7c5 h2h4:g d8e7 a2a4:g e7f6 g2g4:g d7d6
+w e2e4:t c7c5 h2h4:g d7d6 h1h2:g c8d7 d1h5:g d6d5
+b d2d4 g8f6:t c2c4 f6g8:g g2g3 f7f6:g e2e4 e7e5:g c1h6 g7h6:g g1e2 a7a5:g b2b3
+b e2e4 e7e5:t d2d4 c7c5:g d4e5 b8a6:g b2b3 d7d5:g
+b e2e4 e7e5:t f2f4 d7d5:g f1e2 b7b5:g b2b4 d5e4:g c1a3 d8d2:g
+b e2e4 c7c5:t g1e2 a7a6:g h2h3 d8b6:g
+b e2e4 e7e5:t f2f4 d8h4:g e1e2 b8c6:g c2c3 h4h6:g b2b4 h6e6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8e7 e4e5:g e7g5 g1h3:g g8e7 f2f3:g e7g6 h3g5:g c7c5 c3d4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 f1d3:g h7h5 b1c3:g b8d7 a3b4:g d7f6 c1a3:g d8d6 d3b5:g
+w e2e4:t d7d5 c2c3:g g7g5 d2d4:g d5e4
+b d2d4 f7f5:g e2e3 b7b5:g d1h5 g7g6:g f1d3 d7d6:g d3e4
+w e2e4:t h7h5 a2a3:g d7d5 f1e2:g b7b5
+b e2e4 e7e5:t g1f3 d7d5:g h2h4 f7f5:g e1e2 e8f7:g f3g1 f5f4:g c2c4 c7c5:g e4d5
+w e2e4:t f7f5 f1c4:g b8a6 g2g3:g d7d5 g3g4:g e7e5 b1a3:g c7c5 c4d3:g d8h4
+w e2e4:t e7e5 b1c3:t c7c6 c3b5:g h7h5 b5d6:g f8d6 a1b1:g
+w e2e4:t e7e5 g1f3:t f7f5 b1c3:g d8h4 g2g4:g g8f6 f1c4:g h4f2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d3 d8f6:g h1g1 h7h5:g c1e3 f6g6:g h2h4 g6h6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t c6b8 f3e5:g h7h5 h2h4:g f6d5 b1a3:g d5b6 e5f3:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 c1d2:g c6e7 h1g1:g h7h6 d4e5:g b4c5 d1e2:g a7a5 d2a5:g a8a7
+w d2d4:t c7c5 f2f4:g c5c4 c2c3:g b7b5 e1d2:g b8c6 g1f3:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b3 a7a6:g b3b4 f8d6:g d2d4 f7f5:g e4f5 e5d4:g g2g3 a8b8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8c6 f2f3:g c6e5 d1d6:g a8b8
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 f2f4:g b7b5 b2b3:g d4c3 d1d2:g c8b7 e1d1:g g7g5 h2h4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6 f1e2:g b8a6 d1d2:g b7b6 f2f4:g e7e5 h2h3:g
+b e2e4 e7e5:t g1f3 f8c5:g f1d3 d8e7:g f3d4 h7h6:g b2b3 e5d4:g h2h4 g7g5:g d3b5
+b e2e4 d7d5:g e4d5 g8f6:t b2b3 f6g4:g f1d3 b8c6:g d3g6
+b d2d4 d7d5:t c1d2 f7f6:g b2b3 b8c6:g d2c3 c6d4:g
+w e2e4:t h7h5 g2g3:g c7c6 f2f3:g d7d5 g1e2:g b8d7
+b d2d4 d7d5:t c2c4 e7e5:g a2a4 c7c5:g d4e5 d5c4:g g2g3 d8d2:g c1d2 c8g4:g d2g5 a7a6:g d1d3
+b d2d4 f7f5:g e2e4 f5e4:t g1h3 h7h5:g b1a3 e7e5:g c1g5 b7b5:g a3c4 d7d6:g g5f6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8e7 c4f7:g e8f7 d2d4:g f7f6 f3e5:g
+b e2e4 c7c5:t g1f3 d7d6:g f3e5 b7b5:g f1b5 d8d7:g f2f4 h7h6:g d2d3
+w e2e4:t a7a5 g1f3:g b8a6 e1e2:g b7b6 e2d3:g a6c5 d3c4:g c5d3
+b d2d4 f7f5:g f2f3 a7a5:g c1d2 e7e5:g d4e5 d8f6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8d6 f3e5:g d8h4 g2g3:g f4f3 e5c6:g d6e7
+w d2d4:t g8f6 d4d5:g b7b5 f2f3:g h7h6 c1e3:g b8c6
+b e2e4 c7c5:t d2d4 c5d4:t c2c4 d8a5:g c1d2 a5d2:g b1d2 g8h6:g
+b e2e4 c7c5:t g1f3 d7d6:t f1a6 e7e6:g b1c3 g7g5:g e4e5 d8a5:g g2g3 g8h6:g e1e2 f8g7:g
+b e2e4 e7e5:t f2f3 g7g5:g b2b4 d8f6:g g1h3 d7d6:g f3f4 c8h3:g f4f5
+w e2e4:t e7e5 g1f3:t f7f5 f1c4:g f8c5 e1e2:g c5e7 c4f7:g e8f7 c2c4:g f7g6 e4f5:g
+b d2d4 e7e5:x d4e5 d7d6:t d1d6 c7d6:g g1h3 d6e5:g c1e3 g8f6:g e3c1 f8c5:g a2a4
+w e2e4:t e7e6 d2d4:g f7f6 a2a4:g f6f5 f1b5:g g8e7 e4f5:g e6e5 b5d7:g
+w e2e4:t e7e5 g1f3:t d7d6 h2h4:g d8e7 g2g4:g f7f5 f1c4:g e7h4 f3e5:g c7c6 a2a4:g
+w e2e4:t e7e5 g1f3:t d8f6 a2a4:g h7h6 h1g1:g e8e7 g2g3:g f6f3 f1h3:g f3e3
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a5 a2a4:g c8d7 a1a2:g h7h6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t f7f5 c1e3:g f5e4 b2b3:g e7e6 f1b5:g d8b6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 d8b6:g c1f4 b6e6:g d1c2 e8d8:g f4g5 c5c4:g
+w e2e4:t b8c6 e1e2:g c6b8 d2d4:g e7e5 g2g4:g d8f6
+b e2e4 e7e5:t f1d3 d8e7:g a2a3 h7h6:g c2c3 g7g5:g h2h4 e7b4:g d1c2
+w e2e4:t e7e5 g1f3:t b7b6 b2b4:g g8f6 b4b5:g c8a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 g2g4:g f8e7 h2h4:g e7d6 c4f1:g b7b6 f3e5:g e8f8 h4h5:g d6b4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h6 g2g4:g e7e5 f1g2:g b4a3 c2c3:g d8f6
+b e2e4 e7e5:t h2h4 f7f5:g f1d3 f5e4:g d3b5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d3 f7f6:g c1g5 f6g5:g d3e3 d8c7:g f1a6 b7b6:g a6d3 e8f7:g
+w e2e4:t e7e5 g1f3:t d8g5 f3d4:g e5d4 d1h5:g b8c6 h5d1:g a7a6 b2b4:g a8b8 f2f4:g c6a7
+w e2e4:t e7e5 b1c3:t b7b6 f1e2:g c8b7 d2d3:g a7a6 f2f3:g d8f6 g2g3:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1d3 c7c5:g d3f5 b8c6:g b1a3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b5 d1d3:g d4c3 d3d7:g e8d7 f1b5:g d7d6 c1f4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t d8d6 c1e3:g g8f6 f2f3:g d6a6 c3a4:g a6a4 f3f4:g
+b e2e4 d7d5:g e4d5 g8f6:t d1h5 a7a5:g h5g4 d8d5:g
+b d2d4 e7e5:x d4e5 d7d6:t f2f4 b7b6:g e2e3 d6e5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8e7 c1h6:g f7f6 d4e5:g c6e5 f1e2:g e7c5 d1d3:g g7g5 b1a3:g
+w d2d4:t d7d5 e2e4:x c7c6 f1b5:g e7e5 b5c6:g b8c6 c2c3:g f7f5 b1d2:g g8f6
+w e2e4:t d7d5 h2h4:g d5e4 f1c4:g c8e6
+w d2d4:t d7d6 c1g5:g c7c6 e2e3:g d8d7 d1c1:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c7c6:g b5d3 f6e4:g f2f4 e4c3:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 f7f5:g e1d2 d8e7:g g2g4 e7d6:g d2e3 d6e5:g f3e5
+w e2e4:t e7e5 g1f3:t f8b4 h1g1:g h7h5 f1b5:g b4c3 b5d7:g b8d7 h2h4:g e8f8 b2c3:g
+b e2e4 e7e5:t b1c3 d7d5:g d1e2 d8d6:g e4d5 h7h5:g c3a4 d6d5:g g1f3 f8c5:g
+b d2d4 e7e5:x d4e5 d7d6:t a2a4 d8h4:g g1f3 e8d7:g c1g5 d7e8:g
+b e2e4 e7e5:t d2d3 f7f5:g a2a3 h7h6:g c1f4 c7c6:g
+w e2e4:t e7e6 e4e5:g a7a5 g2g4:g c7c5 f1b5:g g8f6 f2f4:g a5a4 e1e2:g a8a6
+w e2e4:t g8f6 d2d4:g f6g8 h2h4:g b7b6 b2b3:g c7c5
+w e2e4:t e7e5 c2c4:g c7c5 b2b4:g b7b5 d1f3:g f8e7 f3g4:g
+b d2d4 g8f6:t c1e3 e7e5:g d1d3 c7c5:g d4d5 a7a5:g
+w e2e4:t e7e5 g1f3:t f8b4 f1e2:g g7g6 c2c4:g b4c3 d2c3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f5 a2a4:g d4c3 e4f5:g d7d5 d1c2:g e7e5 f1c4:g f8b4 b1c3:g d8b6
+b d2d4 e7e5:x d4e5 b8c6:t g2g3 d7d6:g d1d2 c8d7:g a2a3
+b d2d4 g8f6:t c1e3 f6g4:g g1f3 g4e3:g f3d2 e3d1:g f2f3 h7h5:g
+b e2e4 e7e5:t d1h5 g8h6:g h5h6 f7f5:g g2g3 d7d5:g
+b e2e4 e7e5:t f1d3 c7c5:g g2g3 b8a6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6e4 b2b4:g f7f6 f2f3:g e4d2 g2g4:g f8e7 g1h3:g b8c6 c4e6:g
+w e2e4:t g8f6 d1h5:g b8c6 h5a5:g f6d5 a2a4:g d7d6 a5d5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t a7a5 c1g5:g a5a4 f1b5:g d8a5 g5f6:g e7e6 d1g4:g h7h6 g4g6:g
+w e2e4:t a7a6 d1e2:g g7g5 a2a4:g b8c6 e1d1:g
+b e2e4 e7e5:t d1f3 c7c6:g f1a6 d8f6:g f3h3 g7g5:g h3b3 b7a6:g e1e2
+b d2d4 e7e5:x b2b3 f8e7:g a2a3 g8f6:g d4d5 e7a3:g a1a3 f6d5:g h2h4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g8e7 d1e2:g c7c6 f3g5:g f8h6
+b e2e4 e7e5:t b1c3 g7g5:g f1d3 c7c5:g d3c4 b7b6:g f2f4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d5 h2h4:g f8d6 f1b5:g b8c6 b5c6:g e8f8 h1h2:g f8e7
+b e2e4 e7e5:t g1f3 h7h6:g f3g5 d7d6:g h2h4 c8f5:g f2f4 h6g5:g f1a6
+b d2d4 g8f6:t e1d2 b7b5:g g1f3 c8b7:g f3g1 b7g2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 a2a4:g c6b8 c4f1:g e8e7 h2h4:g a7a6 h1g1:g
+b e2e4 c7c5:t f1c4 d8c7:g g2g3 a7a5:g e1f1 h7h5:g c4f7
+w d2d4:t d7d5 c2c4:t a7a6 b2b4:g c8d7 c1b2:g d5c4
+w e2e4:t e7e5 f2f4:g d8h4 e1e2:g f8c5 f4e5:g h4f6
+w e2e4:t g8f6 f1e2:g f6h5 e2f1:g h5f4 d2d3:g e7e6 b1c3:g f8e7 g2g3:g
+b d2d4 d7d5:t c1e3 c7c5:g c2c3 h7h5:g g2g3 g7g5:g b1a3 f8h6:g
+w e2e4:t e7e5 c2c3:g d8e7 f2f4:g e5f4 h2h3:g f4f3 g1f3:g b7b6 f1c4:g e7e4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8a6 h2h4:g a6c5 f3g1:g g8h6 f2f4:g d8f6
+w d2d4:t d7d5 c2c4:t f7f6 b2b4:g d5c4 g1h3:g c8e6 b1d2:g c7c5 e2e3:g e6d7 d4c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c2c3:g d6f8 f3e5:g c6a5 d1c2:g a5b3 c4f7:g
+b e2e4 e7e5:t g1h3 c7c5:g a2a3 d7d5:g d1h5 b7b5:g e4d5 g7g5:g a3a4 c8a6:g a4b5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4e6 d4e6:g e1g1 d8h4:g b1c3 g8e7:g d2d4
+w e2e4:t g8h6 c2c3:g f7f5 h2h3:g a7a5
+w e2e4:t e7e5 g1f3:t b7b6 f3e5:g c7c6 a2a3:g d7d5 f1d3:g
+b d2d4 f7f5:g f2f3 h7h5:g b1c3 e8f7:g
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 b8c6:g f2f3 a7a5:g g2g3 b7b5:g b1c3 h7h6:g e2e3 f7f6:g
+b e2e4 e7e5:t f1d3 d8g5:g b2b4 f8e7:g d3b5
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 d8b6:g b1d2 b6b4:g d3c4
+w e2e4:t c7c5 d2d4:t f7f6 d4c5:g d7d6 f1b5:g b8c6 d1h5:g e8d7 c5d6:g
+w e2e4:t e7e5 g1f3:t b7b5 g2g4:g b5b4 f3e5:g c7c6 b2b3:g
+b d2d4 d7d5:t e2e4 f7f5:g f1b5 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8e7 d2d3:g f6g8
+w d2d4:t d7d5 c2c4:t e7e5 c4d5:g d8d7 b1c3:g d7c6 c1f4:g c6c3 f4d2:g
+b e2e4 c7c5:t d1g4 d8b6:g c2c4 b6b5:g f1d3
+b e2e4 d7d5:g e4d5 g8f6:t b2b3 c7c6:g f1d3 d8d6:g g2g3 d6f4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f6 d1h5:g e8d7 f1c4:g h7h6 h5f5:g d7d6 f5c5:g d6d7 c5d5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c5 a2a4:g e8e7 b2b4:g g8f6
+w e2e4:t c7c6 g1e2:g g7g6 b2b4:g f7f6 g2g4:g d7d6 d2d3:g d8a5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 b1c3:g e8f8 f2f3:g g8f6 c4d5:g
+b e2e4 c7c5:t e4e5 f7f5:g f1c4 b8c6:g f2f3 d7d5:g g1e2
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 d8d5:g g2g4 c8e6:g g1f3 e6g4:g d3e2 d5h5:g e2b5 b8c6:g
+b d2d4 d7d5:t f2f3 a7a6:g a2a3 c7c5:g c2c3 c8e6:g a3a4 d8d7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1f3 f8d6:g g2g3 b8a6:g c1f4 d6f4:g e2e3 a8b8:g
+w e2e4:t c7c5 d2d4:t f7f6 c2c4:g g7g5 d4d5:g g5g4 f1e2:g g4g3 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 h7h5:g f1c4 b7b5:g g2g4 d7d5:g d1e2
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1a6 c8e6:g h1g1 e6c8:g f3e5 c8f5:g h2h3 b7a6:g e4f5
+w e2e4:t e7e5 d2d4:t c7c6 a2a4:g d8e7 d1d2:g e8d8
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 c7c6:g d4e5 h8g8:g c4c5 b7b5:g e1d2 f6e4:g
+b e2e4 e7e5:t b1c3 g8f6:t d1f3 f6d5:g f1e2 d5c3:g a1b1 d8f6:g f3h3 g7g6:g h3g4 f6f3:g
+b d2d4 d7d5:t g2g3 a7a6:g g1h3 c7c5:g
+w e2e4:t e7e5 g1f3:t f8c5 f3e5:g c5f2 e1f2:g d8e7 d1f3:g c7c5 f3g4:g f7f5
+w d2d4:t b8a6 e2e3:g e7e5 b2b4:g f8b4 c1d2:g a8b8 e1e2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t h2h3 a7a5:g b2b3 f7f5:g c1e3 d8e7:g b1c3 e7e5:g d1d3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8h3 g2h3:g b8c6 a2a4:g d8d5 d1f3:g a7a5 f3g2:g
+w e2e4:t e7e5 g1f3:t b8c6 f3g5:g f8c5 h2h3:g d8e7 a2a4:g
+b d2d4 g8f6:t d1d3 d7d5:g h2h4 f6d7:g e2e3 b8c6:g g1f3
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c8h3 g1h3:g b5a4 f1e2:g d8c8 h1f1:g f7f6 e2c4:g c8g4 d1g4:g
+b d2d4 e7e5:x b1a3 b8c6:g g1h3 e5d4:g a3b5 f8d6:g b5d4 c6e5:g
+b e2e4 e7e5:t g2g4 f7f6:g b2b4 f8b4:g f1h3 b4e7:g d2d4 h7h6:g b1d2
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 f6d7:g b5a4 f7f5:g b2b3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 h1g1:g f8d6 f3h4:g d8f6
+w e2e4:t e7e5 f2f4:g d8h4 e1e2:g h4h5 g2g4:g h5h2 e2e1:g h2g3 e1e2:g
+b d2d4 g8f6:t c1g5 b8c6:g g1f3 c6d4:g e2e4 d4b3:g c2c3
+b e2e4 e7e5:t g1f3 d7d6:g f1c4 c8g4:g c4b3 d8f6:g c2c3 a7a5:g
+w d2d4:t d7d5 c2c4:t e7e5 e1d2:g e8d7 a2a4:g d5c4 b1a3:g f8b4
+w e2e4:t b8c6 f2f3:g b7b6 a2a4:g h7h5 g2g3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t a7a6 c1h6:g c8e6 h6g7:g b8c6
+b e2e4 d7d5:g d1f3 e7e6:g f1a6 h7h5:g a2a3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x d2d3 d4b3:g c2c3 b3a1:g c1h6
+w e2e4:t e7e5 c2c4:g f8e7 e1e2:g b7b6 b1a3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c7c5 f2f4:g c5d4 a2a4:g d8b6 f4f5:g f7f6 f1d3:g b6e6 a1a2:g
+b e2e4 c7c5:t d2d4 f7f6:g b1a3 h7h5:g c1f4
+w e2e4:t g8f6 a2a4:g e7e6 c2c3:g a7a5 d2d4:g g7g5 f1c4:g f8d6 d1h5:g
+b d2d4 d7d5:t g2g3 b7b6:g b1c3 f7f5:g h2h3 e7e5:g c3b1 e5e4:g b1d2 b6b5:g e2e3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 e4e5:g f6e4 d1h5:g d8c7 g1e2:g h8g8
+w e2e4:t h7h6 b1a3:g d7d5 e4d5:g a7a6 a3b1:g h6h5 f1b5:g d8d7 b1a3:g f7f6
+b d2d4 d7d5:t b2b4 b8c6:g a2a4 c8h3:g c1g5 e7e6:g g1h3 f8b4:g d1d2 b4d2:g
+w e2e4:t e7e5 f2f4:g g8h6 b1c3:g f8d6 b2b3:g b7b5 c1a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4f1:g b4d3 f1d3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3e5 a7a5:g b1c3 g7g5:g h1g1 b8d7:g g2g3 c7c5:g f1c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 h2h3:g b4d2 e1d2:g a7a5 f3e1:g d8h4 b1a3:g h7h6
+b e2e4 e7e5:t g2g4 h7h5:g g4g5 f8d6:g h2h3 h8h7:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g g2g3 e7a3:g d1d4 c6e7:g e2e4 a3a5:g c1d2 a5a2:g f1b5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c4c3 f2f4:g c7c6 f4f5:g a7a6 d1c2:g d8c7 c2e2:g a8a7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 b8c6:g d4c5 c6e5:g d1d5 b7b5:g c5d6 e5d7:g d5b3 d8a5:g c2c3
+b e2e4 e7e5:t b1a3 g7g6:g d1g4 f8d6:g g4f3 c7c5:g f1a6 h7h6:g d2d3 b8c6:g a3b5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 f8d6:g d1a4 f6d7:g a4a3
+w e2e4:t a7a6 d2d4:g d7d6 d1e2:g c7c6 e2b5:g h7h6 b5b7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 f2f3:g c8e6 b1c3:g f7f5 d4d5:g f5f4 d1b3:g c4b3 c3e4:g e6c8
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 g7g5:g f1a6 c6e5:g b2b4 e8e7:g h2h3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 c4f7:g e8f7 c2c3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1a6 d5f6:g c2c3 c7c6:g a2a4 d8a5:g h2h4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t h7h6 f1e2:g c8h3 a4b5:g b8d7
+b d2d4 d7d5:t c1h6 g8h6:g g2g4 b8d7:g g4g5 c7c5:g a2a4
+w e2e4:t e7e5 b1a3:g b7b5 f1b5:g g8f6 c2c4:g
+w e2e4:t e7e5 g1f3:t b7b5 c2c4:g d8f6 h2h3:g f6a6 b1c3:g c8b7
+b e2e4 c7c5:t h2h4 g7g6:g b1c3 d7d6:g f1d3
+b d2d4 d7d5:t c2c4 e7e6:t g1h3 a7a6:g c1e3 g8h6:g d1d3 e6e5:g h3g1 c8d7:g d3c3
+b e2e4 c7c5:t g1f3 d7d6:t a2a3 a7a5:g f3h4 e8d7:g f1b5 b8c6:g d1f3 g8h6:g f3h3 h6f5:g h3f5
+b e2e4 d7d5:g f2f4 c7c6:g e1e2 b7b5:g d2d3 d5e4:g d1d2 e4d3:g e2f3 b8d7:g
+b d2d4 g8f6:t c2c4 c7c5:g c1h6 d7d5:g b1c3 g7g5:g h6g5 b8d7:g e2e3
+w e2e4:t h7h5 a2a4:g b8c6 b1c3:g b7b6 b2b4:g g8h6 e4e5:g g7g5 a4a5:g
+b d2d4 g8f6:t a2a3 e7e6:g c2c4 h7h6:g g2g3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b6 d1d3:g d8g5 g2g4:g e8d8 c3d4:g
+w e2e4:t e7e6 g1e2:g b7b5 e2c3:g h7h6 b2b3:g a7a6 a2a4:g g8f6 c3e2:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 f8d6:g d2d4 g8e7:g c1d2 g7g6:g d4e5 c6b4:g a2a3 b4c2:g
+b e2e4 e7e5:t b1c3 d7d6:g h2h4 d8f6:g e1e2 g7g5:g h1h3 f6d8:g c3a4 c8h3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 e8e7:g d2d4 e7e6:g b5a4 g7g6:g
+w e2e4:t h7h6 e4e5:g a7a6 g1f3:g c7c6 f1a6:g b7a6 c2c4:g d7d5 e1g1:g a8a7
+w d2d4:t b8a6 b2b3:g e7e6 a2a3:g f8d6 e2e3:g a6c5
+w e2e4:t e7e5 f2f4:g c7c5 a2a4:g b8c6 f1e2:g
+b e2e4 d7d5:g g1h3 a7a5:g f1c4 e7e6:g c4d5 f7f5:g
+b e2e4 e7e5:t d1g4 h7h5:g c2c3 g7g5:g g4h5 h8h6:g h5f7 e8f7:g
+b e2e4 d7d5:g c2c3 f7f6:g h2h3 e7e5:g
+w e2e4:t b8a6 f2f4:g d7d6 d1g4:g c8e6 c2c4:g g8f6
+w e2e4:t e7e5 f2f4:x d8e7 f1b5:g g7g5 b5d7:g e8d7 f4e5:g e7e6
+w e2e4:t c7c6 a2a4:g d7d5 g1f3:g f7f5 f3e5:g a7a6 f2f3:g f5e4 e1e2:g
+b d2d4 f7f5:g e2e4 a7a6:g g2g4 f5g4:g b1a3 d7d5:g g1f3 g4f3:g c1g5 d5e4:g d1b1
+w e2e4:t e7e5 g1f3:t a7a6 f3e5:g d8h4 e5c4:g b8c6 a2a4:g h4e7 c4e5:g e7f6 e5f7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6e7 d1d3:g g7g5 f3e5:g e7f5 e4f5:g
+b e2e4 e7e5:t d1h5 g8e7:g f1d3 c7c5:g h5e2 h7h5:g a2a3
+w e2e4:t e7e5 f1d3:g c7c5 g1e2:g c5c4 h2h3:g b8a6
+b e2e4 e7e5:t g1f3 g8f6:t b1c3 f6e4:g b2b3 e4f2:g c3a4 b7b5:g a4b2 f7f6:g b2c4
+w d2d4:t d7d5 c2c4:t c8g4 g1f3:g h7h6 d1b3:g g4d7 f3e5:g g7g5 e5d7:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 a7a5:g f2f4 b7b5:g g1h3 e7e5:g e2e3 b8c6:g e1d2
+w e2e4:t c7c5 g1e2:g d7d5 e4e5:g b8a6 f2f3:g a6b8 e2f4:g c8e6 c2c4:g
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 d7d6:g f4d6 h7h5:g d6e7 c8e6:g b1c3 b8a6:g e7d8 f7f5:g c3a4
+w e2e4:t e7e5 g1f3:t b7b6 d2d4:g c7c5 h1g1:g f7f5
+w e2e4:t f7f6 c2c4:g f6f5 d1c2:g e7e5 f2f4:g e5f4 c2d3:g
+w e2e4:t e7e5 g1f3:t d7d5 d2d4:g b8d7 f3g5:g e8e7 f1e2:g e5d4 g5e6:g d7b6 e4d5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t e2e3 b5c4:g h2h3 f6d5:g d1h5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1d3 g7g5:g e2e4 b8c6:g g1h3 d5e4:g c3e4 f6e4:g
+w e2e4:t e7e5 f1d3:g a7a5 c2c4:g d8f6 d1g4:g b8c6 g1h3:g g8h6 d3c2:g c6d4
+b d2d4 d7d5:t c2c4 e7e6:t g1h3 f8b4:g d1d2 b8d7:g c4c5 d7c5:g b1a3 d8d7:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f4 h7h5:g g2g4 h5g4:g a2a3 h8h6:g h2h3 e6e5:g g1e2 b8c6:g h3g4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1h3 g7g5:g b1c3 d8d5:g c3b1 d5g2:g h3g1 g2f1:g
+b d2d4 d7d5:t f2f3 b8a6:g b1c3 g7g5:g f3f4 h7h5:g c1e3 d8d7:g
+w e2e4:t e7e5 d2d4:t b7b5 h2h4:g c8b7 c2c4:g f8d6 f2f4:g f7f6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1a3 g4e5:g d1d7 d8d7:g f2f3 e5c4:g c1h6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 d1d4:g b8a6 d4a7:g a6c5 b1d2:g c3d2 e1d2:g a8a7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 g8h6:g d1e2 e7e5:g c3d5 f8b4:g c1d2 b4d2:g e1d2 e8g8:g e2c4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g a8b8 f1e2:g f7f6 d2d3:g d7d5 c1e3:g
+b d2d4 d7d5:t g1f3 c7c5:g d1d3 f7f5:g d3b5 b8c6:g
+w e2e4:t c7c5 e1e2:g b7b6 f2f4:g d7d6 b2b4:g c8f5 h2h4:g g7g5 b4c5:g g5h4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 f1d3:g e7e6 d3a6:g d8g5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c6 h2h4:g g7g5 b2b4:g f8h6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8d7 f3g1:g d8e8 c4b5:g b8c6 d1e2:g f7f5 e4f5:g h7h5 h2h3:g
+b e2e4 e7e5:t g1f3 d8g5:g f1d3 g5h4:g d3b5 h4f4:g b1a3 f4h2:g g2g4 g7g6:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 a7a6:g b1c3 b7b6:g c4f1
+b e2e4 e7e5:t f1e2 d7d6:g g2g3 c7c6:g b2b3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 e4e5:g g7g6 b2b4:g c8g4
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 b8a6:g c1e3 e5d4:g c4c5 a6c5:g g1h3 g7g6:g d1a4
+b d2d4 d7d5:t c1f4 d8d7:g c2c3 b7b6:g h2h3
+b e2e4 d7d5:g d1f3 c8h3:g a2a3 d5e4:g f3f7 e8f7:g b2b3 a7a6:g f1d3
+b e2e4 e7e5:t h2h4 f7f5:g h1h2 f5e4:g f2f4 h7h5:g f4e5 b8a6:g e5e6 c7c5:g
+b d2d4 g8f6:t c1f4 c7c5:g b1c3 d8b6:g
+w e2e4:t c7c6 b2b3:g g7g5 d2d3:g f8g7 c1g5:g
+b e2e4 c7c5:t d2d3 e7e6:g b1c3 d8e7:g c1g5 g7g6:g d1f3
+b d2d4 f7f5:g f2f4 d7d5:g g1f3 e7e5:g b1c3 d8h4:g e1d2 h4h2:g f3e1 e5f4:g
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 f8b4:g g1h1 a7a5:g
+w e2e4:t e7e5 g1f3:t f8b4 g2g3:g a7a6 f1d3:g g7g6 f3d4:g g8f6 d4c6:g
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 c7c6:g c1g5 c8f5:g a4c6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h5 b1d2:g d4c3 f1e2:g b7b6
+w d2d4:t f7f6 a2a3:g b8c6 c1g5:g g7g6 g5h6:g d7d6 g1f3:g c8h3 h6g7:g c6d4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7 a2a3:g g8f6 c2c4:g f6e4 d2d4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4c5 d7d6:g g1f3 d8a5:g c1d2 b8a6:g b1c3 a5c5:g
+w e2e4:t b7b6 e1e2:g b8a6 f2f4:g c7c6 a2a4:g h7h6 g1f3:g
+w e2e4:t g8f6 f2f4:g h8g8 f1b5:g f6d5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a6 c3b1:g f8e7 b2b4:g e7f8 d1a4:g c7c6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t f7f5 d1d3:g c4d3 e3e4:g c7c5 d4c5:g g8f6 b2b4:g g7g5
+b d2d4 f7f5:g a2a3 d7d5:g b2b4 e8f7:g c1g5 b8d7:g g2g3 d8e8:g g3g4 b7b6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f8e7:g c1h6 c8h3:g b1a3 b8c6:g d1a4 h3g2:g e1d2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t e7e6 f1b5:g f8d6 h2h4:g d8h4 d1d3:g h7h6
+w e2e4:t f7f5 f2f4:g h7h5 e4f5:g d7d5 c2c4:g b8d7 f1d3:g
+w d2d4:t b8c6 a2a4:g g7g5 g2g4:g a7a6 e2e4:g c6d4
+b d2d4 e7e5:x d4e5 g7g5:g d1d4 c7c6:g c1d2 f8b4:g d4d6
+b e2e4 d7d5:g e4d5 g8f6:t d2d3 f6d5:g e1e2 d5b6:g b1d2 a7a5:g d2b1
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6b8 d2d4:g d8f6 f3e5:g f6f2 e1f2:g g8e7
+b e2e4 e7e5:t d1h5 d7d6:g g1h3 g7g5:g f1c4 b8c6:g
+w e2e4:t e7e5 c2c4:g f8e7 a2a3:g e8f8 f2f4:g b8a6 g2g4:g e5f4 g1e2:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t f2f3 b5c4:g e2e3 g7g6:g e1e2 f6e4:g f3e4 f8g7:g h2h4 g7e5:g h1h3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f5 e4f5:g b7b6 d2d4:g f8d6 f5f6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 c8g4:g d2f3 g4f5:g f3d4 d8e7:g c1h6 a7a5:g d4e6
+w e2e4:t e7e5 g1f3:t f7f5 f3g1:g c7c6 d1h5:g e8e7 h5f3:g b7b6 d2d4:g h7h6 c1g5:g h6g5
+w e2e4:t b8c6 g2g3:g a7a5 c2c3:g g8f6 b1a3:g b7b6 e4e5:g c6d4
+w e2e4:t a7a5 f1b5:g b8a6 b5d7:g c8d7 f2f4:g
+w e2e4:t h7h6 c2c3:g h6h5 g2g4:g c7c6 f1g2:g
+b d2d4 d7d5:t d1d2 e7e5:g g1h3 e5d4:g d2e3 f8e7:g
+w e2e4:t e7e5 g1f3:t b8c6 a2a4:g f8a3 g2g4:g d8h4 f1b5:g c6a5 b2b3:g h4g3
+b d2d4 e7e5:x d4e5 d7d6:t d1d2 b8c6:g d2d4 a7a5:g g1h3 c6b4:g
+w e2e4:t c7c5 b2b4:g b8c6 f2f4:g g8f6 d2d3:g c6a5
+w e2e4:t g8h6 b2b4:g h6f5 e4f5:g e7e5 c2c4:g e8e7
+b d2d4 d7d5:t b2b3 b7b5:g d1d2 h7h6:g f2f3 h8h7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:g f6d5 g5f7:g
+w e2e4:t g8f6 h2h4:g h7h6 d2d4:g e7e5
+w e2e4:t e7e5 f2f4:g c7c6 f4e5:g f8d6 e5d6:g g8f6 b2b4:g b7b6
+w e2e4:t e7e5 d1f3:g b8c6 a2a4:g d8e7 h2h3:g f7f5
+b e2e4 e7e5:t f1d3 a7a5:g f2f4 f7f6:g d3b5 e5f4:g b2b3 b7b6:g a2a4
+w d2d4:t e7e6 c2c4:g f7f5 c4c5:g b7b5 e2e4:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1f3 g7g6:g b1a3 d8d5:g c4c5 d5e5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g e1f2 g7g5:g g1f3 f8g7:g a2a3 d8d5:g f3g5 e8d7:g g5f3
+b e2e4 e7e5:t d1e2 b8a6:g e2e3 c7c5:g f1e2
+w e2e4:t f7f6 g1f3:g a7a5 f1a6:g h7h5 f3g5:g f6g5 a6c4:g b7b5 b1c3:g g7g6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 f7f5:g d1d2 g7g5:g b1a3 d8c7:g
+b e2e4 d7d5:g a2a4 g7g5:g a4a5 b8c6:g d1f3 d5e4:g f3f6 d8d6:g f1d3 d6a3:g
+w d2d4:t d7d5 c2c3:g g7g6 e2e3:g b8a6 d1f3:g f8g7 f1a6:g h7h6 a6f1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 b7b6:g c6d7 f6d7:g f3e5 a8b8:g b2b4 c7c6:g e5d7 e8d7:g
+b e2e4 e7e5:t d2d4 f8b4:g b1d2 b4f8:g g2g3 g8e7:g
+b d2d4 g8f6:t c2c4 c7c5:g b1d2 a7a5:g d2b3 e7e6:g a2a4 c5d4:g c1d2 b8c6:g
+w e2e4:t f7f5 d2d4:g g7g5 c1e3:g b8a6 e3g5:g g8f6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8e7 c1d2:g f7f6 b2b3:g b8a6 h2h4:g a6c5 c3b5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b2b3 f6g4:g b3b4 c8a6:g b1c3 g4f2:g a1b1 f2d3:g d1d3
+w e2e4:t e7e5 g1f3:t b8a6 h2h4:g f8e7 f1a6:g e7d6 a6e2:g
+b e2e4 e7e5:t g1f3 d7d5:g f1d3 a7a5:g b1c3 c8e6:g f3g1 e6c8:g h2h4 h7h5:g
+w e2e4:t e7e5 g1f3:t g8e7 d2d4:g g7g6 d4e5:g g6g5 h2h3:g f8g7
+w e2e4:t c7c5 c2c3:g b8c6 d2d3:g e7e6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g6 f2f3:g e7e6 b1c3:g b8a6 c3a2:g a8b8 a3a4:g
+b e2e4 e7e5:t d2d3 g7g5:g g1e2 f7f5:g a2a4 b8c6:g c1g5 c6e7:g c2c4 d7d6:g b1c3
+w e2e4:t e7e5 d2d4:t g8h6 b1d2:g f8d6 d1f3:g g7g5 d2c4:g c7c5 c1f4:g g5g4 f4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4d3:g f6e4 c2c4:g a7a5 d3e4:g f7f6 g2g4:g f8a3 e4g6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8d7 g1f3:g g8f6 c3d5:g d7e5 d5b6:g f6g4
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 f8a3:g f1b5 a3b4:g b1a3 b4a3:g
+b e2e4 e7e5:t f2f4 d7d5:g g1h3 a7a6:g a2a3 b8c6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b8c6 a2a4:g d4c3 d1d7:g d8d7 b2c3:g c6e5 g1e2:g h7h5
+w e2e4:t e7e5 f2f4:x f7f5 f1a6:g b7a6 c2c4:g f5e4 f4e5:g g8f6
+b e2e4 c7c5:t f1e2 e7e5:g e2d3 b7b5:g b1a3 d7d6:g a3b1 f7f5:g
+w e2e4:t b8a6 c2c4:g f7f6 d1a4:g f6f5
+w e2e4:t e7e5 g1f3:t b7b5 e1e2:g f8c5 h2h3:g d8g5 h3h4:g c5d4 d1e1:g g5e3 f2e3:g
+w e2e4:t c7c5 b1a3:g g7g6 g2g4:g b7b6 d2d4:g e7e5 b2b3:g a7a6 c1g5:g
+b e2e4 e7e5:t g1f3 d8e7:g f3e5 b8a6:g d2d4 c7c5:g f1b5 e7f6:g c1g5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g7g6 c1b2:g f7f5 a3b4:g c8e6 d5e6:g d8d2 b1d2:g b7b6
+w e2e4:t c7c5 d2d4:t g8f6 c1e3:g a7a5 d4c5:g h7h5 e3f4:g d7d6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d7 c8d7:g e5e6 b7b5:g f3g5 d7e6:g
+w e2e4:t e7e5 g1f3:t g8f6 d2d3:g f6g8 d3d4:g d7d5 d4e5:g a7a6 e4d5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8g7 h1h3:g g7e5 f1d3:g c7c6 h3h1:g e5d4
+w d2d4:t d7d5 c2c4:t b8c6 e2e4:g e7e5 d4e5:g a7a5 g1h3:g f7f6
+w d2d4:t d7d5 c2c4:t g7g6 b2b4:g a7a6 e2e4:g g8h6 c4d5:g d8d6 a2a3:g
+w d2d4:t d7d5 e2e4:x h7h6 f1c4:g h6h5 c4b5:g b8c6 b5f1:g a7a5 c1d2:g d8d6
+w e2e4:t h7h5 h2h4:g d7d6 d1h5:g c7c6 h5f5:g d8c7 f5f3:g
+b d2d4 e7e5:x d1d2 a7a5:g d2f4 f8b4:g b1c3 b7b5:g f4e3 b8a6:g g1f3 b4e7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 b7b5:g b1a3 a7a5:g f3e5 f8d6:g b2b3
+w e2e4:t e7e5 f2f4:g f8e7 c2c3:g e7f6 h2h4:g d7d6 d1c2:g c7c5 f1e2:g
+b d2d4 e7e5:x d4e5 b8c6:t g2g3 d8h4:g b2b3 c6e5:g g1f3
+w d2d4:t b8a6 b1d2:g a8b8 d2b3:g d7d5 h2h3:g c8e6 e2e3:g e6c8 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4f7:g e8e7 g2g4:g c5e3 f3g1:g e7f7 a2a3:g e3f2
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 d8d5:g f2f4 e7e6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:g f7f5 a2a4:g a7a6 c4f1:g a8b8 f3g1:g b7b6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 d8d7:g b1d2 e8d8:g d5d6 d7b5:g d2b1 h7h6:g d6c7 d8e7:g g1f3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8e6 c4e6:g c7c6 h1g1:g d8h4
+b e2e4 e7e5:t b1a3 a7a6:g g2g3 f8d6:g f1e2 d6f8:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1c3 d6h2:g f2f3 g8h6:g c1h6 a7a5:g g2g4
+w e2e4:t e7e6 f1d3:g g8f6 d3f1:g f8c5 d1g4:g
+w e2e4:t b7b5 f1b5:g b8a6 e1f1:g e7e5 b5a6:g d8h4 c2c4:g h4h2 c4c5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t a7a6 d1d4:g g8f6 f3h4:g f8b4 c2c3:g
+w e2e4:t c7c6 f1c4:g a7a5 c4f7:g e8f7 d2d4:g e7e5
+w e2e4:t g8f6 f1e2:g e7e6 g2g4:g g7g6 h2h3:g f8b4 b2b3:g b4f8 e4e5:g d8e7
+w e2e4:t e7e5 d2d4:t e5d4 d1d4:g g8f6 d4d7:g b8d7 g1f3:g f8a3
+b d2d4 e7e5:x e2e3 c7c6:g b2b4 g7g5:g d1g4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 a2a3:g f8d6 c4d5:g h8f8 a3a4:g c6d4 d5f7:g e8f7 a4a5:g f8h8
+w e2e4:t e7e5 g1f3:t d8f6 d2d4:g f8b4 c2c3:g f6g5 f1b5:g g5e3
+w e2e4:t c7c5 b2b4:g c5b4 f2f4:g g8h6 g1e2:g d8b6 e4e5:g b6e6 g2g4:g d7d6 h2h4:g
+w e2e4:t e7e5 g1f3:t b8a6 b1c3:g c7c5 f1a6:g d7d6 a6b7:g d8a5 c3d5:g g8e7
+b d2d4 d7d5:t b1d2 b8c6:g b2b4 c6d4:g e2e3 d4c6:g e1e2 a7a5:g b4a5
+b d2d4 d7d5:t f2f3 g7g5:g b2b3 d8d6:g a2a3 b8c6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g c7c5 h4g5:g d7d5 f1d3:g g8e7 d3b5:g e7c6
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 d8f6:g a3a4 f8d6:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t e2e4 d5c4:g c3d5 f6e4:g g2g4 f8d6:g f1e2
+w e2e4:t b8a6 f1a6:g d7d6 b1a3:g g8h6 a6b5:g c7c6 b5c6:g b7c6 d1e2:g
+w d2d4:t d7d5 e2e4:x f7f6 f1c4:g d8d7 b2b4:g b8a6 a2a4:g e8d8
+w d2d4:t d7d5 c2c4:t e7e5 g2g4:g f8e7 h2h4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8c5 d1a4:g b8d7 a4d1:g c5f2 e1f2:g d8g5 e5e6:g g5g2
+w e2e4:t a7a6 f1a6:g d7d6 g2g3:g b7b5 c2c4:g c8b7 h2h4:g b7c8 d1g4:g
+b e2e4 d7d5:g e4d5 e8d7:g d5d6 h7h5:g f1b5 b8c6:g d1f3 e7d6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b5 f3d4:g b5b4 f2f4:g f8d6 c2c3:g h7h5 d1b3:g e5d4
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 e5d4:g e2e3 f8d6:g e1d2 b8a6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 b2b3:g f8e7 d1e2:g g7g6 e4d5:g h7h5 e2e4:g a7a5 c3d4:g f7f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 c4a6:g f8d6 b2b3:g d6b4 f3d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f3g1:g a7a6 b2b4:g g8f6 e1e2:g d7d5
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g f8d6 f3d4:g h7h5 f1g2:g d8g5 d4c6:g b7b6
+b e2e4 e7e5:t b1c3 g8f6:t c3d5 b8c6:g d5b6 c6d4:g f1d3 d4f3:g g2f3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c7c5:g b1d2 e8d7:g c2c3
+w e2e4:t c7c5 d2d4:t c5d4 d1d3:g e7e5 d3c3:g h7h6 c3c5:g a7a6
+b d2d4 f7f5:g c1h6 b7b6:g a2a4 c8a6:g h6g7
+b e2e4 c7c5:t b1c3 h7h5:g f1d3 a7a6:g g2g3 h5h4:g
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 c5d4:g f1e2 d8a5:g e1f1
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t e1e2 f7f5:g g2g3 d7d5:g e2e3 b8c6:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1f3 c7c6:g g1e2 b7b5:g f3e4 f8a3:g b2a3 g7g6:g
+b e2e4 e7e5:t a2a4 g8f6:g g1f3 a7a5:g f1e2 f6e4:g e2f1 e4d2:g f3d2
+b d2d4 e7e5:x d4e5 b8c6:t d1d5 h7h5:g f2f3 g7g5:g d5d3 h5h4:g b1d2 f7f6:g
+b e2e4 e7e5:t f1b5 g7g6:g f2f3 h7h5:g h2h4 d8f6:g d2d3 f6f3:g
+b d2d4 f7f5:g e1d2 h7h6:g f2f3 a7a5:g d2e1 e7e5:g d1d2 e5d4:g
+b d2d4 g8f6:t a2a3 h7h6:g c2c4 e7e5:g c4c5
+b e2e4 c7c5:t g1e2 f7f6:g d2d3 d8a5:g d1d2 e7e6:g g2g4 a5d8:g d2h6 d8b6:g
+b e2e4 e7e5:t c2c4 a7a5:g d2d3 b7b5:g d1e2 h7h5:g
+b d2d4 e7e5:x d1d3 b8c6:g d3h7 f8c5:g c1d2 f7f5:g d2g5
+w e2e4:t b8a6 d2d3:g h7h6 h2h4:g a8b8 d1f3:g f7f5 g2g3:g d7d6 e1e2:g c7c5
+b d2d4 f7f5:g b1a3 g8f6:g c1d2 d7d6:g d1b1 b7b6:g
+w e2e4:t e7e5 g1f3:t h7h6 f3e5:g b8c6 f1d3:g e8e7 a2a3:g b7b5 e1g1:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1g4 a7a6:g g4g5 a6a5:g g5h5 f6h5:g c3d5 h5f4:g h2h3 g7g6:g
+w e2e4:t e7e5 g1f3:t g8f6 f1a6:g f8b4 a6e2:g h8g8 b2b3:g c7c5 a2a4:g b4a5 b1c3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8a3 b2b3:g a3d6 c3c4:g e8f8 d1d4:g d8f6 c1b2:g d6a3 d4f6:g a3e7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 b2b4:g b8a6 g2g3:g f6d5 f1e2:g e7e5 c1g5:g d8b6 e2b5:g f8b4
+w e2e4:t e7e5 g1f3:t b8a6 h1g1:g f8d6 f1d3:g e8f8 d3c4:g a6b4 c4f7:g g8e7 f3e5:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f4 e8e7:g d1a4 b8c6:g h2h4
+b d2d4 f7f5:g h2h3 e7e5:g c1f4 c7c5:g d4e5 g7g6:g f2f3 h7h5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6 e3e4:g a7a6 d1e2:g c7c6 e2c4:g f6g8 h2h4:g e8d7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5c4:g g1f3 d8d1:g e1d1 g7g5:g c1g5 h7h6:g d1e1 c8f5:g
+b e2e4 e7e5:t f2f4 c7c5:g g1h3 f7f5:g b1c3 g7g5:g a2a4 d8c7:g g2g3
+w e2e4:t d7d6 f1e2:g g8h6 b2b3:g c8e6 a2a4:g e6f5 e1f1:g b8a6
+b d2d4 e7e5:x a2a3 b7b5:g d4e5 f8b4:g d1d2 b4a3:g e5e6 g7g6:g d2d6
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 a8b8:g b2b3 d8e7:g h2h4 g7g5:g d1d2
+b e2e4 e7e5:t f2f3 b8a6:g f1c4 c7c6:g g2g4
+w e2e4:t f7f6 g1e2:g g8h6 e2g1:g e7e6 f1a6:g b8c6 a6b5:g c6d4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8a3 f1c4:g a3f8 h2h3:g d7d5 g2g4:g d8h4 f3h4:g c7c5 d2d4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a6 c3d4:g g8f6 b2b4:g d8b6
+w e2e4:t h7h6 a2a3:g e7e5 g1h3:g g7g6 d2d4:g f8c5 f2f4:g c5e7 f4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g a8b8 h2h4:g f8b4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 e4d5:g f8a3 f3d4:g d8g5 d5d6:g
+w e2e4:t e7e6 d1g4:g f8d6 g4e6:g f7e6 a2a4:g d6c5 e4e5:g
+w e2e4:t g8h6 c2c4:g g7g5 f2f4:g b7b5 d1h5:g b5c4 h5h6:g f7f6 h6f6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8b4 h2h4:g b4c5 a2a4:g c6d4 c3d4:g c5b4 h1g1:g b4c5
+b d2d4 f7f5:g e2e4 f5e4:t c1f4 g7g5:g f4c7 d7d5:g c7a5 e7e6:g f1c4 g5g4:g c4e2 b8a6:g
+w e2e4:t e7e5 g1f3:t d8h4 b2b4:g h4h5 f3g5:g f8b4 c2c4:g b4a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t a7a5 f3g5:g a5a4 b1a3:g g8h6 c4d5:g c6b8 c1d2:g a8a6 g5f7:g
+b d2d4 f7f5:g d1d3 e7e6:g d3d1 b8a6:g c1e3 h7h5:g e3f4
+w e2e4:t c7c6 f1c4:g g8f6 c4d3:g f6g8 e4e5:g d8a5 h2h3:g d7d5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t b2b3 f6d7:g h2h4 b8c6:g h1h2 f7f6:g c4d5 a7a5:g g2g3
+b d2d4 g8f6:t c2c4 e7e5:g b1a3 b8a6:g c1e3 f8a3:g d4d5 g7g6:g e3b6 f6g4:g
+w e2e4:t e7e5 g1f3:t d7d6 c2c4:g c8e6 a2a4:g d8c8 d1c2:g
+b e2e4 c7c5:t f2f3 e7e6:g d2d3 f7f5:g c1d2
+b e2e4 d7d5:g g1e2 h7h5:g d2d4 g7g6:g e2g1
+b d2d4 f7f5:g e2e3 b7b5:g h2h3 g7g6:g c2c3 e7e5:g g1e2 e5d4:g
+w d2d4:t d7d5 c2c4:t b8c6 c4d5:g d8d5 b2b3:g d5a5 b3b4:g a5a2 a1a2:g b7b6
+b e2e4 e7e5:t f1a6 d7d6:g c2c3 d8f6:g g2g3 f6f3:g a6f1
+w d2d4:t e7e6 b2b4:g e8e7 e2e3:g c7c5 f2f4:g g8f6 f1c4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c8h3:g c1f4 c7d6:g f4c1 h3g2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:g f8b4 b1c3:g b8a6 e2e4:g g8f6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6 b2b3:g f6h5 d1f3:g g7g6 b3c4:g
+w e2e4:t e7e5 g1f3:t f8a3 h1g1:g g8f6 f3e5:g a3d6 a2a4:g f6g8
+b d2d4 f7f5:g g1h3 b7b5:g h3g1 g7g5:g c1e3
+b e2e4 e7e5:t h2h4 b8c6:g f1a6 d7d6:g f2f3 h7h6:g a2a4 a8b8:g b1a3
+b e2e4 e7e5:t f2f4 f8e7:g c2c4 e7h4:g g2g3
+w e2e4:t g7g6 g1e2:g f8g7 f2f4:g c7c5 g2g4:g
+b e2e4 e7e5:t e1e2 h7h6:g f2f4 d8e7:g f4e5 c7c5:g g1h3 a7a6:g
+w e2e4:t e7e6 d1h5:g d8e7 h5h7:g e7h4 h7g7:g h4h7 b1c3:g e8d8 a2a4:g f8c5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f7f6 c1h6:g d7d5 g2g3:g c8d7 b2b4:g g8h6 d1c2:g d5e4
+b e2e4 d7d5:g e4e5 c8d7:g f1a6 d7b5:g b1a3 f7f5:g a6b5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8e7 f3g5:g c6b4 a2a3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d5 d7d6:g b1d2 b7b5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6b8 b2b4:g f8c5 c1b2:g c5d6 b4b5:g d6c5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c4e6:g d8e7 d1e2:g a8b8 c2c4:g f7f6 a2a4:g d7e6 h2h4:g
+b d2d4 g8f6:t c2c4 e7e5:g a2a3 f8b4:g c1d2 b4c3:g d2c3 h7h6:g
+b e2e4 e7e5:t g1f3 d7d5:g g2g3 b7b6:g f3e5
+w e2e4:t b8c6 b1c3:g g7g5 d2d4:g f8g7 c3e2:g g7d4 e2f4:g d4b2 c2c4:g f7f5
+w e2e4:t d7d6 f1b5:g d8d7 b5c6:g d6d5 c6d7:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 h7h6:g d2d3 f8d6:g c1g5
+b d2d4 d7d5:t c2c4 e7e6:t a2a4 f7f5:g a1a2 f8c5:g f2f3 d8h4:g
+b d2d4 e7e5:x d4e5 b8c6:t e5e6 f7f5:g c1f4 g7g5:g e6d7 d8d7:g d1d7 e8d7:g f4d6
+w d2d4:t e7e5 b2b4:g b7b5 c2c3:g g8h6 d1d3:g g7g6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d2 c3b2:g g2g4 h7h5:g d2d5 d8a5:g b1c3 b7b5:g
+b e2e4 e7e5:t f2f4 d7d5:g f1b5 b8c6:g b5a4 b7b6:g e4d5 e8d7:g g1h3 g7g5:g a4b5
+w e2e4:t e7e5 g1f3:t g8h6 f1e2:g f8c5 e2c4:g f7f6 c4f7:g e8f7 a2a4:g c5f2
+w e2e4:t d7d5 b2b3:g a7a5 c1b2:g c8f5 f1c4:g g8h6 g1e2:g d5e4
+w d2d4:t e7e6 c1f4:g b8c6 f2f3:g b7b6 f4g5:g b6b5 g5h6:g c6b8 a2a4:g b8a6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4 g8e7:g c4b5 e7d5:g b5a6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1a4 c7c6:g g1h3 e8d7:g e5e6 d7e6:g a4b5 d8d6:g
+w e2e4:t c7c5 d2d4:t g8h6 d1d3:g b8a6 c1h6:g d8b6 g1e2:g c5d4 e2f4:g b6b4
+w e2e4:t e7e5 f2f4:g f8c5 f4e5:g h7h6 g1f3:g d7d6 h2h4:g b8d7 d2d3:g
+b e2e4 c7c5:t h2h3 a7a5:g f1d3 f7f6:g c2c3 h7h5:g g2g4 g7g5:g d1f3 h5g4:g
+w e2e4:t e7e5 d2d4:g f7f6 d1h5:g e8e7 h5g6:g g8h6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t g7g6 e1e2:g d7d5 a1b1:g f8d6 h2h3:g h8f8 c4b3:g
+b e2e4 e7e5:t c2c3 g7g5:g g1f3 h7h5:g f3g5 d8g5:g d1e2 g5d2:g c1d2
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g f8d6 d1f3:g d8h4 d2d3:g a6b8 e5d7:g d6h2 f3f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f3g5:g d8g5 d2d4:g a7a6 d4e5:g f8c5 c1g5:g
+w e2e4:t g8h6 b1c3:g h6g4 a1b1:g d7d5 d1g4:g d5d4 g1e2:g
+w e2e4:t c7c5 f1b5:g g8h6 d1f3:g g7g6 f3f7:g h6f7 d2d4:g e7e5
+w e2e4:t e7e5 f2f4:g d7d5 c2c4:g c7c6 e1f2:g d5e4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 c8e6:g b1c3 f7f5:g a1b1 d8d7:g a2a3
+b d2d4 f7f5:g c2c4 b8c6:g e2e3 c6d4:g
+w e2e4:t c7c6 g2g4:g b8a6 f2f4:g d8b6
+w d2d4:t d7d5 c2c4:t e7e6 a2a3:g g8f6 g2g4:g g7g6 f2f3:g
+w e2e4:t f7f6 g2g3:g h7h5 b1c3:g c7c5 d2d4:g b8c6 d1h5:g g7g6 h5h8:g d8b6
+w e2e4:t e7e5 f1c4:g e8e7 d2d4:g a7a5 g2g3:g c7c5 c1g5:g g8f6 c4a6:g b8c6
+w e2e4:t d7d5 f1b5:g b8c6 e4d5:g c8f5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e8e7 f1a6:g b7a6 h1f1:g e7f6 a2a3:g f8d6 b2b4:g d6b4
+w e2e4:t e7e5 d2d4:t f7f5 b2b3:g f5e4 h2h4:g f8c5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1f3 f6e4:g g1e2 h7h5:g f3f7 e8f7:g e2g1 g7g6:g f1d3 f8h6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 b2b4:g b8c6 h2h4:g c6b4
+w e2e4:t b8c6 a2a4:g a8b8 d1f3:g f7f6 e1d1:g
+w e2e4:t e7e5 d2d4:t e8e7 g2g3:g b8c6 f1g2:g e5d4 d1d3:g e7d6 d3d2:g g8f6
+b d2d4 d7d5:t h2h3 e7e6:g c1f4 c7c5:g f2f3 f8d6:g e2e3 d8f6:g b1a3
+b e2e4 e7e5:t g1f3 b8a6:g a2a3 f8b4:g e1e2 e8e7:g f3e1 g7g5:g b2b3 d8f8:g
+w e2e4:t e7e5 f2f4:g f8c5 g1e2:g b7b6 a2a3:g e5f4 h2h4:g c5d4 e2f4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g d7d6 f3h4:g c6b4 c4f7:g e8f7 d1h5:g f7f8 h5h7:g
+b e2e4 d7d5:g f1b5 c8d7:g b1c3 f7f6:g g1h3 h7h6:g h3f4 e7e5:g f4h3 b7b6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 h1f1:g d4c2 d1c2:g c7c5 f3e5:g g8e7 c2b3:g b7b6 b3g3:g
+w d2d4:t d7d5 b2b4:g c7c6 e2e4:g f7f5 h2h4:g a7a6 d1f3:g d5e4 f3h5:g
+b d2d4 e7e5:x b1d2 g8h6:g d2f3 c7c5:g c1g5 d7d6:g g5h4 e5d4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b8c6 c3d4:g a7a5 c1h6:g d8c7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a5 f1b5:g g8f6 f2f3:g a8a7 e4e5:g b8a6 b5d7:g c8d7
+w e2e4:t g8f6 d1h5:g f6g8 f1a6:g g7g5 d2d3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 b1c3:g b4c5 d1d5:g c5b4
+b e2e4 e7e5:t d1f3 g7g5:g f3f7 e8f7:g e1d1 h7h6:g f1c4 f7f6:g a2a3 g8e7:g c4b3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f6 h2h3:g f8a3 b2b3:g a3b2 c1b2:g a8b8 e1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 g2g4:g c5e3 f2e3:g b7b6 b2b4:g g7g6
+w e2e4:t c7c5 h2h4:g b8c6 b2b4:g f7f5 c2c4:g
+b e2e4 e7e5:t f1e2 g7g5:g e2h5 f8d6:g g1h3 b7b5:g h3g5 d8g5:g d1f3
+b e2e4 e7e5:t g1f3 d7d6:g f3d4 c7c5:g f2f4 d8d7:g f1c4 d7h3:g
+b d2d4 d7d5:t h2h4 h7h5:g c2c4 b7b5:g c4d5 f7f6:g b2b4 c8f5:g c1e3
+w e2e4:t e7e5 f2f4:g g8e7 c2c4:g e5f4 h2h4:g b8c6 b2b4:g f4f3 g2g4:g e7d5
+b e2e4 e7e5:t d1h5 a7a6:g f1c4 g8f6:g h5e2 d7d5:g g1h3 b7b5:g c4d3
+b e2e4 c7c5:t d2d4 c5d4:t g1h3 b8c6:g b2b3 d8a5:g c2c3 g8h6:g h3g5 a5c7:g f1b5
+w e2e4:t d7d6 b2b3:g d8d7 h2h4:g d7b5 c1b2:g c7c5 g1h3:g
+w d2d4:t d7d5 e2e4:x b7b6 f2f4:g a7a6 f1b5:g a6b5 e4d5:g h7h6 e1e2:g b8a6
+b d2d4 g8f6:t c2c4 e7e5:g d1a4 g7g5:g c1d2 f8c5:g d2c1 e5e4:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 f6g4:g e1f1 a7a5:g d5d6 d8d6:g c4f7 e8f7:g c2c4 g4e3:g
+w e2e4:t e7e5 g1f3:t d8f6 f3e5:g b7b5 b2b4:g f8b4 e5f3:g c8a6 a2a4:g f6d8 a1a2:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t d8d7 a4b5:g e7e6 a1a5:g b8c6
+b e2e4 e7e5:t f1c4 a7a5:g c4d5 b7b6:g g1h3 b8c6:g
+b d2d4 g8f6:t b1a3 c7c6:g d4d5 c6d5:g e2e4 a7a5:g g1f3 d5d4:g a1b1
+w e2e4:t g7g6 f1e2:g f8g7 g2g3:g e7e5 d2d4:g c7c6 a2a4:g
+b d2d4 d7d5:t b2b3 d8d6:g c1a3 e8d7:g g1h3 d6g6:g g2g4 g6e4:g b3b4 h7h6:g
+b e2e4 e7e5:t e1e2 c7c6:g h2h4 d7d5:g e2f3 d8f6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3e4 f6g4:g e4g5 g4e3:g c1e3 d7d5:g f1a6 d8d6:g
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 g8f6:g f3e5 g7g5:g e5c6 d7d6:g e2c4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 f3g5:g g7g6 e4f5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d8e7 d1d4:g f7f5 f3e5:g g8f6 h2h4:g c6d4 h4h5:g d4c6
+w d2d4:t d7d5 e2e4:g c8d7 c2c4:g b8c6 g2g3:g f7f5 d1d3:g d5e4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 b8d7:g f2f3 e7e6:g b1d2 h7h6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 d8f6:g b1c3 f8c5:g c4f1 a7a6:g f1e2 f6h4:g e2f1
+w d2d4:t d7d5 c2c4:t e7e6 c4d5:g d8h4 b1c3:g h4f4 h2h4:g f4f6
+w e2e4:t e7e5 g1f3:t f8c5 b2b4:g e8f8 a2a3:g d8g5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g8e7 e4e5:g e7c6 f1b5:g c6e5 f3g5:g e5d3 b5d3:g f8c5
+w e2e4:t b7b5 d1h5:g c8b7 h2h4:g b7e4 h5f7:g e8f7 f1d3:g e4f5 d3b5:g
+b d2d4 f7f5:g e2e4 f5e4:t f1d3 c7c5:g c2c4 e7e6:g c1g5 b8a6:g f2f4
+w e2e4:t e7e5 b1c3:t g8h6 e1e2:g h6g4 e2f3:g g4e3
+w e2e4:t c7c5 c2c3:g d7d5 d1a4:g d8d7
+b e2e4 c7c5:t d1g4 b7b5:g c2c4 b5c4:g g4d7 e8d7:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 f8d6:g b1c3 b7b6:g c3b5 d6e7:g c1f4 d8d5:g f4e5
+b d2d4 e7e5:x c1g5 h7h5:g b2b3 f8d6:g g5h6 b7b5:g c2c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d4:g c6b8 b1a3:g g8f6 g2g3:g b7b6 c1d2:g a7a5 c4g8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t f7f5 d1d5:g e7e5 d5d7:g d8d7 c3a4:g d7d4
+w e2e4:t e7e5 g1f3:t g8h6 f1e2:g c7c5 c2c3:g
+b e2e4 e7e5:t c2c4 d8e7:g d1a4 b8c6:g g2g3 f7f6:g g1h3 g7g5:g
+w e2e4:t e7e6 b2b3:g g8h6 f1b5:g h8g8 d1g4:g
+b e2e4 c7c5:t f1d3 g7g6:g h2h4 e7e5:g d3c4 a7a5:g
+w e2e4:t g7g6 d1h5:g g6h5 h2h3:g c7c5 f1d3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g h7h5 f3g5:g f7f6 g2g4:g f6g5 c2c4:g g8e7 h4g5:g c7c6
+w d2d4:t d7d5 c2c4:t d5c4 b2b3:g e8d7 c1f4:g d8e8 f4e3:g c7c6 d4d5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g8f6 h2h4:g d8d5 a3b4:g d5b3
+w e2e4:t e7e5 g1f3:t a7a6 f1a6:g d8h4 a2a4:g h7h6 f3e5:g f8e7 e5f7:g a8a6 f7d6:g
+b e2e4 e7e5:t d1h5 b7b5:g h5e5 d8e7:g e5e7 e8e7:g
+b e2e4 e7e5:t g1f3 d7d5:g a2a4 h7h5:g a4a5 d5e4:g f3h4 f7f6:g h1g1 e8f7:g f1c4 c8e6:g c4e6
+w e2e4:t f7f6 d2d3:g b8c6 c1d2:g c6b8 f2f4:g b8a6
+w e2e4:t d7d6 f1c4:g c8d7 g1h3:g d7g4 f2f3:g g4e6 e1f1:g e6c8 g2g4:g b7b5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8h6 b1c3:g b8d7 c4f7:g h6f7 h2h3:g c7c5 c3a4:g
+w e2e4:t e7e6 d1f3:g d7d6 f1b5:g b8c6 c2c4:g g7g5 f3f6:g g8f6
+b d2d4 e7e5:x f2f3 b8a6:g b2b3 d7d5:g c1e3 d8g5:g e3g5 g8f6:g g2g3 g7g6:g
+w e2e4:t e7e5 f2f4:x d7d5 f1c4:g f8d6 c4a6:g g8f6 a6f1:g
+w e2e4:t e7e5 d2d4:t e5d4 a2a4:g c7c5 c2c4:g f8e7 d1c2:g b7b6 a4a5:g
+b e2e4 c7c5:t d1f3 e7e6:g a2a4 g8e7:g f3e3 d8c7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8g4 b2b4:g h7h6 d1e2:g d8d5 e2e3:g d5d4 c3e4:g d4e4
+w e2e4:t c7c5 b2b4:g d7d5 g2g4:g c8e6 f2f3:g d5e4
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d5 c6d4:g f3d4 e7e5:g d4e6 a7a5:g
+b e2e4 c7c5:t c2c4 d7d6:g g1f3 a7a6:g e4e5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 g2g4:g c8g4 f2f3:g
+b e2e4 d7d5:g f1e2 e7e6:g e4e5 a7a5:g e2d3 a8a6:g g1e2
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t h7h6 d2d4:g g4h3 c3b5:g d6d5
+b d2d4 g8f6:t c2c4 a7a5:g f2f3 f6h5:g e1f2 h5f6:g b1d2 d7d6:g d1a4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 g8f6:g g2g3 f6g4:g g1e2
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t h7h5 b1a3:g c8d7 c4f7:g e8f7 f3e5:g
+b d2d4 g8f6:t d4d5 a7a6:g h2h3 f6e4:g d1d3 d7d6:g d3d1
+w e2e4:t e7e5 f2f4:g g7g6 f4f5:g b7b6 f5f6:g f8c5 g1h3:g c5f8 d1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 e1e2:g d8g5 b1c3:g a7a5 d2d4:g
+b d2d4 g8f6:t h2h3 h7h5:g g1f3 g7g5:g c1e3 f6d5:g e3d2 b8c6:g f3g5
+w e2e4:t b8c6 c2c4:g a7a5 g1h3:g a8a7 b1c3:g c6e5
+w e2e4:t h7h5 b1c3:g g8f6 f1c4:g f6d5 c4b3:g d5e3 d1e2:g
+b e2e4 c7c5:t g2g3 b7b5:g d1f3 g7g6:g c2c3
+w d2d4:t b8c6 c1d2:g c6b8 f2f4:g f7f5 b2b3:g
+b d2d4 f7f5:g e2e4 b7b5:g c2c4 e7e5:g b1c3 f5e4:g c3b5
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 b8a6:g d2d4 f8b4:g b1d2 d8d6:g h2h3 d6d5:g h1h2 e5e4:g
+b d2d4 g8f6:t f2f3 d7d5:g c1d2 f6e4:g c2c4 b8a6:g c4d5 b7b5:g
+b d2d4 g8f6:t a2a4 g7g5:g c1e3 a7a6:g d4d5 c7c5:g a1a2 d8b6:g
+b e2e4 c7c5:t d1h5 b8c6:g f1d3 b7b5:g h5h7 h8h7:g
+b e2e4 e7e5:t b1c3 h7h5:g c3b5 b8a6:g b5a7 a8a7:g d1g4 g7g5:g g4e6
+b d2d4 d7d5:t b2b4 a7a5:g c1d2 c7c6:g
+b e2e4 c7c5:t d1g4 b7b6:g g4g3 c5c4:g g3b8 g8h6:g
+b e2e4 e7e5:t f1a6 h7h5:g a6b7 a7a6:g b1a3 d7d5:g a3b5 c8e6:g d2d4 e6c8:g
+b d2d4 g8f6:t a2a3 c7c6:g c1g5 h7h5:g g5f4 d7d6:g
+b e2e4 e7e5:t g1f3 d7d5:g f1b5 d8d7:g b5c4 g8e7:g c4b5 b8c6:g b5c6 e7c6:g h2h3
+w d2d4:t g7g6 e1d2:g c7c6 e2e3:g f8g7 f2f4:g
+b e2e4 d7d5:g g1f3 e7e6:g f1a6 c7c5:g g2g3 d8a5:g f3g5 a5a6:g
+b e2e4 e7e5:t b1c3 f7f5:g c3d5 f5e4:g a2a4 g8e7:g f1c4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t e8e7 e4e5:g c7c6 b2b4:g g7g5 c2c4:g g8f6 e5f6:g
+w e2e4:t c7c5 d2d4:g c5d4 d1d4:g e7e5 f2f3:g d7d6 d4e5:g c8e6 g1h3:g
+b d2d4 d7d5:t c2c4 e7e5:g d1d3 g7g6:g f2f4 d5c4:g g2g4 f8b4:g b1c3 h7h5:g e1f2
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5c4:g d1d7 c8d7:g c1g5 a7a5:g f2f3 f7f5:g h2h3 f5f4:g
+b d2d4 g8f6:t f2f4 e7e6:g c2c4 e8e7:g c1e3 b7b5:g c4b5 e7e8:g g1f3
+w e2e4:t e7e5 d2d4:t f8c5 d4e5:g a7a5 c1g5:g c5e3 f1c4:g b8a6
+w e2e4:t c7c6 g1f3:g f7f6 a2a4:g d7d5 f3e5:g d8c7 e1e2:g
+b e2e4 c7c5:t b1c3 c5c4:g d2d4 h7h6:g d1d2 e7e6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4f7 e8e7:g f3e5 d7d6:g e5d3
+w e2e4:t e7e5 g1f3:t g7g5 b2b4:g f7f5 f3g5:g b7b6 g5h3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8e7 g1e2:g d7d6 f2f4:g c8f5 e4f5:g
+w e2e4:t c7c5 b2b4:g d8a5 b4c5:g a5b5 h2h4:g a7a5 g2g3:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t h1g1 c7c5:g b1c3 d7d6:g
+b e2e4 d7d5:g e4d5 g8f6:t h2h3 f6d5:g d1f3 a7a5:g d2d4
+w e2e4:t g7g6 b2b4:g h7h5 d1h5:g h8h5
+b e2e4 e7e5:t g1h3 f8c5:g f1d3 c5f2:g e1f2 d8h4:g
+b d2d4 g8f6:t c2c4 c7c5:g d1c2 d8a5:g c2c3 c5d4:g
+b d2d4 d7d5:t h2h4 f7f5:g a2a3 d8d7:g a3a4 d7a4:g c1g5 e7e5:g g5e7 b7b6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t b7b6 e1d2:g d8g5 f2f4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d2d3:g c8f5 d3d4:g d8d6 e4d5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t c6e5 c1h6:g g8h6 d1d3:g h6g8 d3c3:g a7a5
+w d2d4:t h7h6 b2b3:g d7d5 e2e3:g d8d7 h2h4:g e7e5 f2f3:g e5e4 b3b4:g
+b d2d4 d7d5:t c2c4 e7e5:g d1d3 h7h5:g g1f3 d8d6:g f3g1 g8h6:g d3c2 c8d7:g c4c5
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t c3e2 g7g5:g d2d3 f8h6:g a1b1 h8f8:g c1f4 c6e7:g f4e5
+b e2e4 e7e5:t d2d4 a7a5:g f1a6 g8e7:g a6b7 c7c6:g
+b d2d4 f7f5:g e2e4 f5e4:t d1h5 g7g6:g g1h3 g8h6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g8f6 e1f2:g c7c5 f3d4:g f8e7 d1g4:g b8c6 g4e6:g
+w e2e4:t e7e5 g1f3:t g7g6 f1e2:g c7c6 g2g4:g a7a5
+b e2e4 c7c5:t f2f4 b8c6:g d1g4 g7g5:g d2d3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t h7h6 c1g5:g b8d7 e1e2:g c7c5 g5c1:g e4e3 c3e4:g d8b6 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8a3 d1d2:g a3d6 d2d3:g g8f6 d4e5:g
+w e2e4:t e7e5 c2c3:g g8e7 f1c4:g f7f5 g1f3:g e7c6 h1g1:g b8a6
+w e2e4:t e7e5 g1f3:t c7c6 e1e2:g d8a5 f3e5:g f7f5 e2d3:g a5c3 b2c3:g f8d6
+w e2e4:t h7h5 b2b4:g b8a6 g1f3:g a6c5 e1e2:g
+b e2e4 e7e5:t g1f3 g8f6:g h2h3 h7h5:g b1c3 d7d5:g f1c4 c8h3:g
+w e2e4:t g8h6 d1h5:g h8g8 b1c3:g g7g6 h5g6:g g8h8 d2d3:g b8c6 g6e6:g
+w e2e4:t c7c5 d2d4:t c5d4 b1c3:g d7d6 h2h3:g g7g6 f1e2:g c8e6 c3b5:g a7a5 e2c4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t f7f5 b2b4:g d8d6 h2h3:g d6d4 e3d4:g b8a6 d1h5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t h7h5 f3e5:g g7g6 b1c3:g f7f6 d1h5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d6 g1f3:g d6b4 f3d2:g
+b e2e4 e7e5:t f1d3 h7h5:g d3e2 a7a5:g g2g4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 c4d3:g f6f5 c2c3:g g8h6 d1a4:g c6e7 f3d4:g h6g8 h2h4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d8h4 d1g4:g c8g4 a2a3:g f8e7 e3d4:g e7f6 f1e2:g h4h5 d4d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b1a3 f6h5:g e1e2 d8f6:g b5a6 b7a6:g
+w e2e4:t d7d6 b2b4:g e7e6 e4e5:g g8e7 f1b5:g b8c6 a2a3:g h7h6
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b7b5 g2g3:g d8f6 g3g4:g f6b2 f1b5:g b2a2
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 d1d2:g b4a5 b2b4:g a7a6 g1f3:g d8g5 g2g4:g g5g4 b4a5:g
+w e2e4:t e7e6 d2d4:g b8c6 g1f3:g g7g6 f3g1:g e6e5 c1h6:g c6a5 d4e5:g f8h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8a6 g2g4:g f8c5 f2f3:g g7g6 b1d2:g c5d6
+b e2e4 e7e5:t g2g3 f8e7:g g1e2 a7a5:g b2b3 b7b6:g b1c3 c7c5:g e2d4 e7d6:g
+b e2e4 e7e5:t h2h3 d8f6:g d2d4 f8c5:g g1f3 a7a5:g a2a3 d7d5:g
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f8a3:g f1d3 b7b5:g h1g1 e8e7:g f3d4 e7d6:g
+b d2d4 d7d5:t c2c4 e7e6:t b1a3 d5c4:g c1f4 f8b4:g d1d2 g7g5:g d2c3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x a2a3 c7c6:g f3g5 d4b3:g c2c3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:g b1c3 d7d6:g e1d2 b8c6:g c3d5 c8h3:g d5e7 e8e7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f5 d4d5:g h7h5 f1c4:g d8d5 d1f3:g g8f6 f3h5:g h8h5 c3d5:g
+w d2d4:t g8f6 g2g4:g b8a6 h2h4:g d7d5 c1g5:g c8d7 b2b4:g e7e6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:g d8f6 c4e6:g f6g6 f3g1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4d5:g d8h4 a2a4:g f8c5 f3d4:g c6d4 d5c6:g
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g f8d6 f1g2:g c6a5 h2h4:g h7h5 d2d4:g
+b d2d4 f7f5:g e2e4 g8h6:g c1h6 c7c5:g f1a6 e7e5:g d4c5 e8f7:g d1d6 d8e8:g
+b e2e4 c7c5:t c2c4 e7e5:g f1e2 b8c6:g e2d3
+w d2d4:t h7h5 e1d2:g h8h6 d2e3:g g8f6 a2a3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t e8e7 a2a4:g g4f5 h2h3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4d5:g f6g8 a2a4:g f8c5 d1e2:g c5f2
+w e2e4:t e7e5 g1f3:t f8d6 f3g5:g g7g6 a2a3:g f7f6 g2g4:g d8e7 f1d3:g h7h5
+w d2d4:t a7a6 e2e4:g f7f5 d1d2:g h7h6 g2g4:g c7c6 e4f5:g g8f6 c2c3:g d7d6
+b d2d4 d7d5:t c1d2 b8a6:g d2a5 g7g6:g g1f3 f7f6:g f3e5 c8f5:g b1a3 c7c5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c7c5 f2f4:g b8c6 f1d3:g g7g5 f4f5:g e7e6 d4c5:g
+b d2d4 e7e5:x d4e5 d7d6:t d1d4 h7h6:g d4h4 c8g4:g c1f4 b7b5:g e2e4 h8h7:g g1e2 d6e5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8a6 f2f3:g g7g6 h2h4:g f6g4 e1e2:g h7h5 c4d3:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c8d7:g d2d4 a7a5:g b1d2 f6d5:g e1f1 d8c8:g b5e2 d5b6:g
+w e2e4:t g8f6 g2g4:g f6g4 d1f3:g f7f6 b2b4:g g4h2 g1e2:g d7d6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1e2 f8b4:g e2b5 e8f8:g h2h3 f7f5:g b5b4
+b e2e4 e7e5:t b2b4 f8e7:g b1a3 e7b4:g g2g4 b4d2:g d1d2
+w d2d4:t d7d6 g1h3:g c8h3 c2c4:g f7f5 g2h3:g f5f4 c1e3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:g f3e5 g8f6:g b2b4 f6g4:g d2d3 g4e5:g c1d2 e5d3:g e1e2
+b e2e4 e7e5:t d1h5 d7d6:g h5e5 d6e5:g g1e2 f7f5:g e1d1 c7c5:g
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 f8b4:g d2d4 b4d2:g e2d3 g7g5:g h1g1 b7b6:g d4d5 c6b8:g f3g5
+b e2e4 e7e5:t g1f3 g8f6:t f3h4 d7d6:g b1a3 f8e7:g d1h5 e8d7:g c2c3 f6h5:g
+w e2e4:t g8f6 e4e5:g d7d5 b1c3:g b8d7 e5e6:g f6h5 c3b1:g h5f6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c4c5 g4e3:g b1d2 g7g6:g d2b1 b8c6:g b1d2 c6b4:g a2a4
+b d2d4 e7e5:x d4e5 d7d6:t a2a4 d8e7:g b1c3 e7d7:g d1d6 a7a5:g d6f8 e8f8:g c1e3
+w e2e4:t e7e5 b1c3:t g8f6 d2d3:g g7g6 a2a4:g a7a5 f2f3:g a8a7 d1e2:g b8c6 e2d1:g
+w e2e4:t e7e5 d2d4:t f8c5 f1a6:g c5e7 a6f1:g f7f6 f1e2:g h7h6 b2b3:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t d7d5 a2a4:g c6b8 b2b4:g c7c5 f1a6:g f6e4 c1a3:g f8e7
+w e2e4:t e7e5 a2a4:g d8g5 b1a3:g g5g3
+b e2e4 e7e5:t g1f3 d7d5:g f1d3 c7c6:g d3e2 f7f5:g b1c3 g8h6:g f3d4
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 c8e6:g f1d3 f6d5:g b1c3 e8d7:g d3f1 d5e3:g h2h4 e6g4:g
+b d2d4 d7d5:t b2b3 f7f6:g g2g4 c8f5:g g4f5 e7e5:g c1e3 e5d4:g d1d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t e7b4 e1e2:g e5d4 h1e1:g e8f8 f3e5:g d8f6 e5d7:g f8e7 c1g5:g
+w e2e4:t e7e5 f2f4:g d8h4 e1e2:g h4f2 e2f2:g f8c5 f2e2:g
+b e2e4 e7e5:t f1c4 d7d6:g b1a3 d8g5:g a1b1 g5d2:g d1d2 b8c6:g d2d4 g8h6:g
+w d2d4:t d7d5 c2c4:t e7e6 e1d2:g f7f6 g1f3:g f8a3 c4c5:g d8d7 g2g4:g a3b4 d2e3:g
+w e2e4:t e7e5 g1f3:t b8a6 a2a4:g d7d5 e4d5:g f8e7 f1a6:g c8e6 e1e2:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t a7a6 a2a4:g e6e5 c4d5:g c8e6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 c7c6:g e1f2 d8d5:g g2g3 c8e6:g f4f5 c6c5:g d1f3 e8d8:g
+b d2d4 g8f6:t c1f4 h7h5:g f2f3 c7c5:g e2e4 h8g8:g b2b4 c5d4:g f4g3 f6e4:g
+b d2d4 e7e5:x f2f4 f8b4:g b1c3 c7c5:g d1d2 e5f4:g
+b e2e4 c7c5:t c2c4 h7h6:g d1f3 d8b6:g f3e3 g8f6:g a2a3 b6a5:g e3c5 a5d2:g
+b e2e4 e7e5:t f2f3 d7d5:g f1d3 f8a3:g d3a6 a3f8:g a6c4 f7f6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 d7d6:g d2d3 b7b5:g
+w e2e4:t d7d5 f2f4:g g7g6 d1f3:g h7h5 f1d3:g b8c6
+w e2e4:t e7e5 d2d4:t f8b4 c1d2:g e8e7 b2b3:g e5d4 d1g4:g f7f5 c2c4:g g8f6 g4f5:g
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 c7c6:g c1d2 c8g4:g h2h3 g4f3:g a4a7 e5d4:g g1f3
+w e2e4:t c7c5 f1c4:g f7f6 b2b4:g e7e6 b4b5:g f8d6 c1a3:g e8f8 a3c5:g f8e7
+b d2d4 d7d5:t c2c4 e7e6:t a2a4 b8c6:g h2h4 a7a5:g b2b4 a5b4:g a1a3 e8e7:g e2e3
+w e2e4:t e7e5 f2f4:x g7g6 g1f3:g d8g5 d2d3:g c7c5 b1d2:g f8e7 c2c3:g e7f6 f4g5:g
+b d2d4 d7d5:t e2e4 c8e6:g c1e3 c7c6:g e3h6 g8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g f7f5 f3e5:g e8e7 f1c4:g f5e4
+w d2d4:t c7c6 a2a4:g e7e5 c1d2:g g8h6 d4e5:g
+b e2e4 e7e5:t f1e2 f8c5:g g1h3 a7a5:g e2g4 d8g5:g f2f3 c5d4:g
+w e2e4:t e7e5 g1f3:t b7b5 c2c4:g b8c6 b2b3:g f8c5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 d7d5:g f3d4 d8e7:g d1f3
+w e2e4:t e7e5 f2f4:g c7c5 f4e5:g d7d6 b2b4:g c5b4 e5d6:g g8f6
+w e2e4:t c7c5 h2h4:g f7f5 d1h5:g g7g6 c2c3:g d8c7
+b e2e4 e7e5:t d1h5 g7g5:g c2c3 f8a3:g e1e2 d7d6:g h5g5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f8d6:g d1g4 f6e4:g g4f4 e4g5:g c2c3 g5f3:g e1f1 e5f4:g c4a6
+w e2e4:t g7g5 c2c3:g d7d6 f1b5:g d8d7 g2g4:g h7h5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 c3b4:g h7h5 d1d4:g d8f6 d4d2:g
+w d2d4:t d7d5 f2f4:g h7h5 c1d2:g c8g4 h2h4:g g4c8 e2e3:g c8h3
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 d8f6:g a2a3 f6h6:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1e3 c8e6:g e3d4 b8c6:g b1d2 h7h5:g g2g3 d6g3:g d4e5
+b e2e4 e7e5:t b2b3 f7f6:g f1e2 h7h5:g d2d3 a7a6:g c1g5 f8c5:g d1d2 c5f2:g e1f2
+w e2e4:t e7e5 g1f3:t d7d5 e4d5:g e8e7 b1a3:g c8f5 f1e2:g f5e4 a1b1:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t a2a3 b5c4:g d1b3 d8a5:g b3b4
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g2g3 b5b4:g d1c2 f6g8:g c1f4 e7e5:g
+w e2e4:t e7e5 g1f3:t g8h6 f1d3:g c7c5 f3e5:g d8c7 e5g4:g h6f5
+b e2e4 d7d5:g e4d5 g8f6:t g2g3 h7h5:g g1h3 c8e6:g f1c4 e6h3:g d2d3
+w e2e4:t e7e5 d1f3:g h7h6 b2b3:g a7a5 f3f5:g b7b6 d2d3:g f8c5
+b e2e4 d7d5:g a2a3 d8d7:g f2f3 g7g5:g f1e2 d7f5:g g2g3 f5h3:g
+w e2e4:t c7c5 d2d4:g b7b5 f2f4:g a7a5 g1f3:g b8c6
+w e2e4:t f7f6 h2h4:g b8a6 d1h5:g g7g6 h5h7:g h8h7 b2b4:g a8b8
+b d2d4 f7f5:g f2f4 c7c5:g c1e3 d7d6:g g1h3 g8f6:g h3g1 a7a5:g e3f2 f6g4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g2g3 c8h3:g c1d2 h3f1:g b1c3 g7g6:g h2h4
+b e2e4 e7e5:t g1h3 h7h6:g f1d3 a7a6:g g2g4 f7f5:g
+b e2e4 e7e5:t b1c3 f8e7:g a2a4 e7c5:g g1e2 g7g5:g e2g1 c5f8:g f1e2
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 h7h5:g e5c6 f7f5:g b1a3 d7c6:g e4f5
+b e2e4 c7c5:t b1a3 f7f6:g d1e2 b7b5:g g2g4 g8h6:g f1g2 g7g5:g
+w e2e4:t c7c5 d2d4:t d8a5 b1d2:g a5d2 d1d2:g a7a5 c2c4:g h7h6 d2d3:g g7g6 f2f3:g
+b e2e4 e7e5:t b2b4 c7c6:g h2h3 f7f5:g e4f5 a7a6:g f2f3 b7b5:g f1b5
+b d2d4 d7d5:t c2c4 e7e5:g c1h6 d8e7:g b1a3 e7b4:g h6d2 f8d6:g d2b4 b8a6:g a3c2
+w e2e4:t e7e5 g1f3:t b7b6 b2b4:g d8e7 c1a3:g c8b7 c2c4:g c7c6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t h2h3 b5c4:g b1c3 f6d5:g d1d5 f7f5:g
+b e2e4 c7c5:t c2c3 g8f6:g e4e5 a7a5:g g1h3 b7b5:g h3f4 f6g4:g f1c4
+w e2e4:t e7e5 g1f3:t c7c5 f1d3:g e8e7 f3h4:g g8f6 d3b5:g e7e6 d2d4:g
+w e2e4:t e7e5 g1f3:g d8f6 d2d4:g f6h4
+b d2d4 g8f6:t b1d2 g7g6:g a2a4 b7b5:g a1a3 c7c5:g d2f3 b5a4:g
+b e2e4 e7e5:t b1c3 d8e7:g f2f4 f7f6:g h2h3
+b d2d4 g8f6:t c2c4 e7e5:g c1h6 e5d4:g e2e4 c7c6:g h6g7 f8a3:g e1e2 a3b2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 b2b3:g a8b8 c4g8:g h8g8 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 c4b5:g a3d6 f3e5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 d1c2:g b7b5 g1f3:g d4d3 c2d3:g b8a6 c1d2:g
+w e2e4:t e7e5 f2f4:x d7d6 c2c4:g d8f6 d1c2:g b7b6 d2d3:g f6h6 c4c5:g c7c6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8d6 c1d2:g h7h6 f2f3:g d6a3 d1a4:g
+b e2e4 c7c5:t h2h4 h7h5:g d1g4 h8h6:g g4e2 f7f5:g e4f5 g7g5:g e2e7
+w e2e4:t e7e5 f1c4:g b8c6 c4d3:g c6a5 b2b3:g
+b d2d4 f7f5:g b1c3 h7h5:g d4d5 g8f6:g e2e3 b7b5:g f1d3 c8a6:g d1d2 f6h7:g d3f5
+b e2e4 d7d5:g e4d5 g8f6:t g2g4 g7g5:g f1b5 c7c6:g b5e2 b7b5:g e2b5 f6d5:g d2d3 d5f4:g
+b d2d4 d7d5:t c2c4 e7e6:t g2g3 g8f6:g b1a3 h8g8:g g3g4 f8d6:g c1e3 d6f4:g c4d5
+w e2e4:t e7e5 f2f4:g b8c6 b2b4:g b7b5 c2c4:g g8h6 e1e2:g c6b8 c4b5:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 d8d5:g f1c4 d5d3:g c4d3 e8d7:g
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g e7h4 f1b5:g c7c6 c2c3:g d8b6 b5d3:g
+w e2e4:t e7e5 g1f3:t g8h6 h2h4:g g7g6 g2g4:g c7c5 f3e5:g c5c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 f3h4:g f6e7 d2d4:g c6d4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 c8f5:g d2d4 e4f3:g h2h4 d8e7:g e1d2 b8d7:g d1e1 e7e1:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g8f6 b1a3:g f6h5 e1f2:g c7c5 d2d3:g a7a6 d1e1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g a7a5 f3e5:g g7g6 e1d2:g b7b6 c4f7:g
+w e2e4:t e7e5 d2d4:t d8f6 d4e5:g h7h6 g1f3:g f6d6 b1c3:g e8e7 f3d4:g c7c5 d4b5:g
+b e2e4 c7c5:t a2a3 h7h5:g g2g4 f7f5:g f2f3 e7e6:g f3f4 c5c4:g e4e5 d7d5:g f1h3
+w e2e4:t f7f5 f1d3:g e8f7 a2a4:g f7e6 h2h4:g b7b6 b2b4:g e6d6
+w e2e4:t e7e5 f2f4:x d7d5 c2c3:g c7c6 f1e2:g b8a6 g1f3:g d8f6 f4f5:g a6b4
+w d2d4:t d7d5 h2h3:g g7g5 a2a4:g b8d7 c1e3:g c7c5 d4c5:g
+b e2e4 d7d5:g e4d5 g8f6:t d5d6 c7c6:g f1d3 e8d7:g g1f3 e7d6:g h1g1 d8e7:g f3e5 d6e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g f7f5 e1e2:g a7a5 d2d3:g g7g5 b2b4:g
+w e2e4:t f7f5 c2c3:g f5e4 h2h4:g g8h6 h4h5:g b7b5 b2b3:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t h7h6 b2b3:g b8c6 g2g3:g b7b6 c4a6:g f6g4 a6c4:g g4h2 c3a4:g
+w e2e4:t c7c5 d2d4:t d7d5 d1g4:g e7e5 a2a4:g f8e7 c2c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f8c5:g f1a6 f7f5:g b1a3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 c8e6:g d5e6 d8d6:g h2h3
+b d2d4 g8f6:t c2c4 e7e5:g b1c3 e5d4:g e2e3 d8e7:g g1f3 d4e3:g g2g4 e7e4:g f3g5 b8a6:g
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 g8f6:g b1c3 f8e7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 b7b5:g c2c4 d8g5:g b1c3 c6d8:g h1f1 a8b8:g
+w e2e4:t c7c5 d2d4:t a7a5 g2g3:g b8a6 f1e2:g g8h6
+b d2d4 g8f6:t c1d2 c7c6:g g1f3 g7g5:g d2e3 h7h6:g b1c3 e7e6:g c3b5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5d3 d7d6:g a2a4 g8f6:g f3d4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 c4f7:g e8e7 b2b4:g d8e8
+w e2e4:t e7e5 g1f3:t b8c6 h1g1:g g7g6 h2h4:g b7b6 f1d3:g d8g5 f3d4:g g5g4 d4c6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g7g5 c3c4:g d8b6 a2a4:g d7d6 a1a3:g f8h6
+b e2e4 e7e5:t g1f3 d8h4:g f3e5 h4e4:g f1e2 b7b5:g c2c4 e4b7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1a6:g d8g5 h1g1:g f8a3 a6d3:g g5g6
+b d2d4 f7f5:g b1a3 e7e5:g c2c3 f8d6:g h2h4 c7c5:g g1h3 d6f8:g e2e4 d8h4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d7 d8d7:g c4c5 d7d8:g f2f3 d8d2:g
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 d7d6:g a2a4 d8a5:g c2c3 b7b5:g g2g4 a5a4:g f3e5 a4d1:g
+w d2d4:t c7c5 f2f4:g d8b6 d4d5:g c5c4 d1d4:g g8f6
+w e2e4:t e7e5 b1c3:t a7a6 d1e2:g g8e7 e2a6:g e7f5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1g5 d7d6:g b1d2 h8g8:g g5d8 b8c6:g g1h3 a7a5:g h3f4
+w e2e4:t c7c5 d2d4:t h7h6 g1f3:g e7e5 d4e5:g e8e7 c1d2:g b7b5 h2h3:g g7g5 a2a4:g
+w e2e4:t e7e5 g1f3:t f7f5 c2c3:g h7h5 f3d4:g
+b d2d4 d7d5:t a2a3 b7b5:g h2h3 a7a5:g c1e3 c7c5:g f2f4 h7h5:g e3d2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 h7h5:g c1h6 g7h6:g e2e4 f8g7:g a1b1 a7a5:g
+w e2e4:t e7e5 d2d4:t f8d6 d1f3:g d6b4 e1e2:g d7d5 b1d2:g b4d2 e2d2:g d8f6 c2c4:g c8d7
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 a7a5:g g1f3 b7b6:g d1d2 d8d5:g h1g1 e7e5:g d4e5 f8c5:g b2b4
+w e2e4:t e7e5 g1f3:t h7h5 b2b3:g d8f6 a2a4:g f8e7 f3h4:g e7c5 f1c4:g b8a6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8e7 d1d4:g g8h6 d4f6:g h6f5
+w e2e4:t e7e5 f2f4:g g8f6 g2g4:g g7g6 b1a3:g
+b e2e4 e7e5:t a2a4 f7f6:g d1f3 f8a3:g f3e3 b8c6:g g1f3 d7d5:g e3c5 h7h5:g
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 g8h6:g f3d4 a7a5:g f1b5 b8d7:g f2f4 g7g5:g d4f3
+b e2e4 c7c5:t g1e2 f7f5:g e2f4 b7b5:g c2c4 d7d5:g
+b d2d4 d7d5:t e2e4 g7g5:g e1d2 d8d6:g f1b5 b8d7:g a2a3
+w e2e4:t e7e5 g1f3:t c7c6 h2h3:g d8h4 a2a4:g f8b4 f1a6:g g8e7 h1h2:g b4d6
+b e2e4 e7e5:t a2a4 f8c5:g f1a6 c5f2:g e1f2 d7d5:g
+w e2e4:t e7e6 d1g4:g b7b5 g4h5:g g8f6 g1f3:g
+b e2e4 e7e5:t g2g3 d8f6:g c2c4 b8c6:g g3g4 h7h5:g d1a4 b7b5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c6e7 c4b3:g c5f2 e1f2:g e7g6
+w e2e4:t e7e5 g1f3:t d7d5 c2c4:g f8e7 e4d5:g e7c5
+b d2d4 d7d5:t c2c3 e7e5:g d1a4 b8c6:g e2e3 g8h6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 h7h6:g d1f3 d4d3:g a6d3 e7e6:g f3h3 d7d6:g b1d2 e8d7:g h3e6
+b e2e4 e7e5:t f2f3 d8h4:g e1e2 h4g4:g a2a4 g4e6:g a1a3 g7g6:g a3a1 e6b6:g d1e1
+w e2e4:t e7e5 g1f3:t c7c6 f3h4:g a7a5 c2c4:g f8c5 h4f5:g
+b e2e4 c7c5:t e4e5 f7f6:g f1a6 f6e5:g h2h4 b8c6:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g7g5:g b2b4 g8f6:g b5c6 f8e7:g f3g5 h7h5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c2c3 h7h5:g f3g1 c8f5:g f1d3 g8h6:g d3f1
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 c1g5:g d8e8 b2b4:g g8h6 a2a4:g f8c5 e5e6:g c5d4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t h2h4 f6e4:g b5c4 g7g5:g d2d3 a7a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f8c5:g b5c4 c5f8:g f3e5 f7f6:g d1f3 f8c5:g e5d3 d7d5:g g2g3
+b e2e4 c7c5:t e4e5 d7d5:g e5e6 f7f5:g b1c3 b7b5:g d1f3 f5f4:g f3d3
+b d2d4 f7f5:g c1e3 b7b6:g e1d2 a7a5:g c2c4 g7g5:g e3g5 b6b5:g g5e3
+w e2e4:t e7e5 g1f3:t d7d6 f3e5:g c8e6 f1b5:g d8d7 e5g6:g e6b3 a2a4:g f8e7
+b e2e4 e7e5:t g2g4 d8f6:g f1c4 f6f2:g e1f2 f8c5:g f2f1 g8e7:g d2d4 f7f5:g
+b d2d4 g8f6:t c2c4 e7e5:g c4c5 b7b5:g g2g4 b8a6:g e2e3 h7h5:g d4e5
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 g7g5:g g1h3 h7h6:g c1g5 e5d4:g
+b d2d4 d7d5:t h2h3 e7e5:g b1a3 c8e6:g c1f4 c7c5:g a3c4
+w e2e4:t c7c5 g2g3:g b7b6 h2h3:g b6b5 e1e2:g f7f6 d2d4:g h7h6 c2c4:g
+b e2e4 e7e5:t f1a6 f7f6:g a6b7 g7g5:g d1h5 e8e7:g b7c6 a7a5:g h5g5 b8c6:g
+w d2d4:t d7d5 c1e3:g h7h5 h2h3:g d8d6 b1a3:g h5h4 e3h6:g d6c5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t a2a4 f8b4:g b1c3 b4c3:g b2c3 g4e5:g h2h4 b8c6:g e2e4 e5c4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g2g3 h8g8:g a2a4 a7a5:g f2f4 b8a6:g d1d3 g7g5:g d3a6
+w e2e4:t g8f6 f1a6:g b8c6 c2c4:g f6e4 a2a3:g e7e5 d1c2:g f8e7 g1e2:g e4f6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a3 e7e6:g d1d5 b7b5:g d5b3 h7h6:g b3c3 h8h7:g c3a5
+w e2e4:t e7e5 f1e2:g f7f5 c2c4:g f8d6 e2h5:g e8f8 d1a4:g d6c5 a4d7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 c4f7:g e8f7 f3g5:g f7f6 d1f3:g
+w e2e4:t g8f6 a2a4:g a7a6 f2f3:g f6g8 f1b5:g g8h6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3e5 f6g4:g d2d4 g4f2:g d1h5 c6b8:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 h2h3:g a8b8 h1h2:g f8a3
+w e2e4:t e7e6 d2d3:g g8h6 c2c4:g f8e7
+w e2e4:t f7f6 d1e2:g g8h6 e2d1:g d7d6 f1b5:g
+b e2e4 e7e5:t d1f3 f8b4:g f3d1 b8a6:g g1h3 c7c5:g f1a6 b4d2:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 a8b8:g b2b3 c6d4:g c1d2 f6g4:g f3g5 d8f6:g f1c4 g4h2:g
+w e2e4:t e7e5 g1f3:t b7b6 f1d3:g d7d6 a2a4:g c8g4
+w d2d4:t g8h6 b1c3:g h6f5 h2h4:g g7g6 c3b5:g f7f6 b5c7:g d8c7
+b d2d4 d7d5:t c2c4 e7e6:t g1f3 c8d7:g c4d5 c7c5:g f3d2
+b d2d4 d7d5:t b2b4 c7c6:g g2g3 f7f5:g
+w e2e4:t g7g6 c2c4:g a7a6 f2f3:g f8h6 b2b3:g h6e3
+b d2d4 e7e5:x d4e5 d7d6:t c1f4 g8f6:g f4e3 h7h6:g d1d6 a7a5:g
+b d2d4 g8f6:t g1h3 e7e5:g f2f3 d7d6:g d1d2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3d5 d8d5:g c4d5 f6d5:g c1d2 g7g5:g d2g5 d5f4:g g5f4
+b e2e4 e7e5:t a2a4 h7h6:g g2g4 f8d6:g f1a6 h6h5:g d2d3 d8f6:g a6b7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t e7e6 d1d7:g c8d7 h2h4:g f8e7 f1d3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 g2g3:g g8e7 e1e2:g d7d5 d2d3:g f7f6 e4d5:g e5e4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 d1f3:g d7d5 c1e3:g d8d7 f1e2:g d5e4 f3f6:g d7d5 f6g7:g d5a2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t e7e5 f1c4:g b4b3 d1h5:g f8c5
+w e2e4:t e7e5 b1c3:t a7a6 f1a6:g b7a6 c3e2:g
+b e2e4 d7d5:g b1c3 e7e5:g c3b1 h7h5:g e4d5 b8a6:g g1f3 c7c6:g f1d3
+w e2e4:t c7c5 f2f4:g a7a5 h2h3:g g8h6 d1g4:g h6g4 d2d3:g g4f2 e1f2:g h7h5
+b d2d4 e7e5:x d4e5 d7d6:t b1c3 b8c6:g a2a3 c6b8:g h2h4 d6d5:g c3a2 f8d6:g e5e6 f7e6:g
+w e2e4:t e7e5 f2f4:g d7d5 d2d4:g e5f4 h2h3:g f8d6 c2c4:g f4f3 b1a3:g d6a3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 f6e4:g f1e2 a7a6:g e2f1 d8g5:g a2a3 f8b4:g
+w e2e4:t e7e5 d2d4:t d8g5 g1e2:g g5h5 a2a4:g h5g4 g2g3:g
+w d2d4:t e7e6 h2h4:g f8a3 b1c3:g f7f5 g2g4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1f3 c8f5:g f3d3 a7a5:g d3e4 f5e4:g a2a3
+b d2d4 e7e5:x c1g5 d7d6:g d1d2 f8e7:g g1f3 c7c6:g c2c4 d8c7:g f3e5 h7h5:g e5g6
+b e2e4 e7e5:t b1a3 f8a3:g g2g4 a7a5:g g1f3 c7c5:g b2a3 b8c6:g f1c4
+w e2e4:t e7e5 g1f3:t b8a6 b2b3:g g8h6 h2h4:g c7c5 b1c3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d4 d7d5:g f3g1 d8e7:g b5c6
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 e8e7:g d1b3 a8b8:g b3e3 e7d6:g b2b3 g8h6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 e4f5:g d8c7 c1h6:g e7e6
+w e2e4:t c7c5 d2d4:t b8c6 b2b3:g g7g6 e1d2:g b7b6 d4c5:g c6e5
+b e2e4 c7c5:t g1f3 d7d6:t h2h4 b7b5:g f1b5 b8c6:g f3d4 d6d5:g b5c4 c5d4:g e4d5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8f6 g2g3:g e7e6 d1d7:g d8d7 f1a6:g f6e4 h2h3:g
+b e2e4 c7c5:t d2d4 c5d4:t c1h6 f7f5:g d1d4 g8f6:g d4f6 f5e4:g f1d3 d7d5:g f6e7
+b d2d4 d7d5:t g1f3 h7h6:g f3h4 h8h7:g b1c3 b8d7:g
+w e2e4:t b8a6 e4e5:g b7b5 e5e6:g g8h6 e6d7:g e8d7
+b e2e4 e7e5:t h2h3 b8a6:g b2b4 a6c5:g f1a6 a8b8:g
+w d2d4:t g8f6 c1e3:g a7a6 g1f3:g b8c6
+b d2d4 f7f5:g e2e4 f5e4:t a2a3 h7h5:g c2c4 b7b5:g g1h3 e8f7:g d1g4
+w d2d4:t c7c6 d1d2:g b8a6 d2b4:g h7h6 b4b7:g g8f6 b7a7:g
+w e2e4:t d7d6 h2h3:g g8f6 e4e5:g h7h6
+w e2e4:t e7e5 f2f4:g d7d6 f4e5:g f7f6 g1e2:g c7c5 e5d6:g c8f5 c2c4:g e8d7 e2g1:g d7d6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1c2 d4d3:g e2e3 d8f6:g e5f6 a7a5:g f1d3 a5a4:g e1d2
+b e2e4 e7e5:t c2c4 f8d6:g b2b4 d6f8:g d1f3 g7g5:g b1c3
+b d2d4 f7f5:g e2e4 a7a5:g f2f3 b7b6:g g1h3 d7d6:g a2a3 c7c5:g c2c3
+w e2e4:t d7d5 e4d5:g e7e5 f1b5:g b8d7 b2b4:g g8e7 b5c4:g f7f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d5 c3e2:g d8a5 c1d2:g g7g6 e2c3:g d5d4 a2a3:g a5a3 f1a6:g
+b d2d4 e7e5:x d4e5 b8c6:t g2g3 c6e5:g f2f4 e5c4:g
+b e2e4 e7e5:t f2f4 b8c6:g b1a3 f7f6:g d1f3 f8c5:g f3g3 c6a5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8d6 c1h6:g c6b8 e1d2:g g7g6
+w d2d4:t d7d5 e2e4:g b8a6 h2h4:g a6b4 f2f4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 d4d5:g g7g6 h2h4:g d8d5 d1h5:g d5e5 h5g4:g f8g7
+w e2e4:t c7c5 d2d4:t d7d5 d4c5:g d8a5 b1d2:g c8h3 f1b5:g a5b5 d1g4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t a2a4 d8a5:g b1c3 a5c3:g
+w e2e4:t e7e6 g1e2:g b8a6 f2f3:g d8h4 g2g3:g h4f4
+b e2e4 c7c5:t d2d4 c5d4:t g1e2 b7b5:g f2f4 h7h5:g c2c3 c8a6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c6 c3d4:g g8h6 c1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 g7g5:g f3g5 f8b4:g e1e2 d7d5:g g5f7 d8d6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f6 f1b5:g c7c6 d1g4:g f6f5 b5c6:g b7c6 c3a4:g e8f7 g4g7:g
+w e2e4:t e7e5 g1f3:t b7b5 a2a4:g e8e7 f3d4:g e7f6 d1e2:g d8e8 h2h4:g f8d6 c2c4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h6 b2c3:g b8c6 g2g3:g c6d4 c1f4:g d7d5 c4d5:g d4f3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t a1b1 c7c6:g d1f3 c6c5:g e1d2 c5d4:g c3e2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 e1d2:g e7e5 f2f4:g d8b6
+b e2e4 d7d5:g d2d3 c8h3:g g1h3 d8d6:g c2c3 e7e6:g d1g4
+b e2e4 c7c5:t d2d4 c5d4:t b1a3 e7e5:g c1e3 d8e7:g d1f3 e7f6:g f3f6 b7b5:g e3f4
+w e2e4:t f7f6 a2a4:g a7a5 b1a3:g b8a6 d2d4:g a8a7 d1h5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t a2a3 d8f6:g d1d5 d6b4:g a3b4 g7g5:g c1f4 f6d6:g d5c5 d6e6:g e1d1
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 g8f6:g d1d3 e7e5:g d3f3 b8c6:g f4h6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6 g1f3:g d8d4 f3e5:g e7e6 e5f7:g d4d2 b1d2:g f8c5 f7d6:g
+b e2e4 e7e5:t d1h5 f8e7:g f1b5 e7d6:g h5h4 c7c5:g h4f4 a7a5:g g2g3
+b e2e4 e7e5:t f1e2 c7c6:g h2h4 f7f5:g h1h2
+w e2e4:t e7e6 h2h4:g d8f6 g1h3:g b8a6 b1a3:g f6f2 h3f2:g
+w e2e4:t e7e5 g1f3:t f7f5 g2g4:g a7a6 f1e2:g g8h6 e4f5:g h6f7 b1c3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 f8d6:g d1f3 a7a5:g f3f7
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f7f6:g e5f3 c6b8:g f3h4 c7c6:g c2c3 b8a6:g d2d4
+w d2d4:t d7d5 g2g3:g b8d7 b2b4:g f7f6 a2a3:g g7g5 f2f4:g d7b6 e1d2:g
+b e2e4 e7e5:t d1f3 f7f6:g a2a4 g8h6:g b2b3 h8g8:g f3c3 g7g5:g
+w e2e4:t e7e5 g1f3:t h7h5 f3h4:g f8a3 b1a3:g g8f6 h4g6:g f6d5 h2h3:g h8h7 g6e5:g a7a6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t h2h3 h7h6:g d1d4 b7b6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8f6 c4e2:g c3c2 d1d7:g b8d7 a2a4:g c7c5 c1e3:g f6e5 e2d3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t e7e5 f2f4:g d8e7 d1d3:g e8d8 e1f2:g
+w e2e4:t e7e5 g1f3:t f8b4 a2a3:g d8g5 f3e5:g c7c5 e5f7:g e8f8 f1d3:g g5g2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 c4f7:g e8e7 b2b3:g g8f6 h1g1:g d7d5 c2c4:g d5e4 d2d3:g e7f7
+b e2e4 e7e5:t f1a6 c7c6:g c2c3 d7d5:g a6d3 f7f6:g h2h3 h7h5:g a2a4 f8c5:g
+w d2d4:t d7d5 c2c4:t d8d6 e2e4:g c7c5 d1h5:g d6e5 b1c3:g b8c6
+w e2e4:t e7e5 d2d4:t b8a6 g2g3:g f8b4 c1d2:g b4d6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t a7a5 c4d5:g d8f6 d1a4:g b8c6 b1a3:g f6d6 c1h6:g
+b e2e4 d7d5:g e4d5 g8f6:t d1g4 b8c6:g g4g5 d8d5:g g5e3 a8b8:g a2a4 e7e5:g c2c3
+w e2e4:t b7b6 h2h4:g d7d6 b1c3:g d6d5 f1b5:g b8c6 a2a3:g d8d6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 d2d4:g d8h4 h1g1:g h4f2 e1f2:g f8c5 h2h4:g h7h5
+b d2d4 d7d5:t c2c4 e7e5:g d1c2 f8b4:g c1d2 d8d6:g e2e4 d6c6:g g1f3
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g d7d5 f1b5:g c8d7 h1g1:g g8h6 f3e5:g f8b4 h4g5:g d7b5 e5c6:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1c4 d8b6:g h1f1 b6c5:g f1g1 d4d3:g h2h3 e7e6:g c4e6 f7f5:g
+b d2d4 d7d5:t c1h6 b7b5:g e2e4 g7h6:g f1b5 c7c6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8g5 h2h4:g b7b5 d1e2:g c7c6 f3e5:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g c6b4 f1g2:g g8e7 a2a4:g b4c6 h1f1:g e7f5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d7 c8d7:g c1f4 b7b6:g b2b4 g4e5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8e7 g2g4:g f6e4 d2d4:g e5d4 c4b5:g e4f2 d1f3:g f2h1 b5e2:g e7f8
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8h3 b2b4:g g8e7 f3e5:g e7f5 c1b2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1c3 h7h6:g c1h6 f8d6:g g2g3 d4c3:g f2f3 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t f3g1 g7g5:g b5a6 b7a6:g d2d3 d8e7:g d1h5 g8h6:g
+b d2d4 f7f5:g d4d5 e7e6:g e2e4 f8b4:g c1d2
+w e2e4:t a7a6 b1c3:g c7c5 h2h3:g d7d5 g1e2:g g7g5 c3d5:g d8a5
+w e2e4:t e7e5 g1f3:t h7h5 c2c4:g c7c5 d1b3:g b8c6 d2d4:g f7f6
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 c6d4:g e1d2 d8h4:g f3e5 g8e7:g e5c6 d4c2:g h1g1 b7b5:g
+w e2e4:t e7e5 g1f3:t h7h5 d2d4:g e8e7 c1f4:g e7e6 h2h4:g f8d6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t c8f5 h2h4:g f5d7 f2f4:g d7e6 d1e2:g b7b6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 a7a5:g b1a3 c7c5:g h2h3 d5f6:g
+b e2e4 e7e5:t g1f3 f7f5:g f3g5 d8g5:g e4f5 g5e3:g
+b e2e4 e7e5:t f2f3 c7c6:g f1d3 b8a6:g d3a6
+w d2d4:t a7a5 b1a3:g c7c6 h2h4:g h7h5 e2e4:g d7d5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g b7b5 c4f7:g e8e7 d1d2:g d7d6
+b e2e4 e7e5:t g1f3 c7c5:g f3g5 g8h6:g f2f3 d7d6:g g5h7 f8e7:g e1e2 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 b1d2:g g8f6 c2c3:g d7d5 a2a4:g d4b5
+b e2e4 d7d5:g a2a4 f7f5:g b1c3 d5e4:g f1c4
+w d2d4:t d7d5 e2e4:g c8h3 g1h3:g g8h6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t d1d3 g7g6:g b1c3 b5c4:g e1d1 d8c7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h5 c4d3:g c6d4 c2c4:g d4c2 d1c2:g g8f6 e1e2:g
+w e2e4:t e7e5 f2f4:g e8e7 f1c4:g b7b5 f4f5:g f7f6 c4b5:g b8c6 b5c6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8h6 c3c4:g b8a6 h2h4:g h6g4 d1d2:g d8f6 b1c3:g f6e7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t e1e2 f7f5:g e2d3 g8e7:g b5a6 c6b4:g d3e3 a8a6:g f3d4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b7b5 g1h3:g d7d5 f1e2:g e7e6 e2b5:g
+b e2e4 c7c5:t d1f3 a7a6:g f1a6 b7a6:g d2d4 d8a5:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 c6e7:g c2c4 e7c6:g d1a4 d8h4:g d2d3 h4g4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g7g5 f2f4:g g8h6 c3d5:g b8a6 f1b5:g c7c6 b5c4:g h6f5 a2a3:g e7e6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3e5 c6e7:g b5a4 a8b8:g e5f3 b7b5:g f3d4
+w e2e4:t c7c5 d2d4:t g7g6 d4c5:g f8h6 c2c4:g b7b6 f1e2:g a7a6
+b e2e4 c7c5:t c2c4 f7f5:g g1f3 g8h6:g b1a3 d8b6:g e4f5 e7e5:g
+b e2e4 e7e5:t f2f3 f8e7:g g2g3 d7d5:g g3g4 c7c5:g
+w e2e4:t d7d6 a2a4:g c8f5 f2f4:g e7e5 d2d4:g d8d7 f1c4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t c7c6 b1a3:g g7g5 f1c4:g d7d5 a3b1:g f8d6 c4d5:g d6a3 f3e5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8b4 b1a3:g d8f6 d1e2:g b4c3 e2b5:g c3b2 d2d3:g b2c1 e1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 f3d4:g a7a5 f2f3:g c6b8 c4f7:g e8f7 h2h3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g h7h6 a2a4:g g8e7 f3g5:g e7d5 b2b4:g f8c5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 c1f4:g d7d5 d1d4:g e8d7 d4e3:g b7b5 e3a7:g
+w e2e4:t g8f6 d2d4:g f6g4 c2c4:g e7e6 b1c3:g g4e5 d4e5:g h8g8 a2a4:g d7d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 h7h6:g a2a4 f7f6:g e1e2 g7g5:g c1d2 d4d3:g e2e3
+b e2e4 e7e5:t g2g3 c7c5:g f1g2 d7d6:g g1h3 c8e6:g h3f4
+w e2e4:t h7h6 c2c3:g g8f6 d1a4:g e7e5
+b e2e4 d7d5:g e4d5 e8d7:g f1b5 c7c6:g d1h5 a7a5:g f2f4 d8c7:g d5c6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t a7a6 f3e5:g a8b8 c1f4:g e7b4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1h5 f6e4:g a2a4 d8e7:g a4a5 b7b5:g b1a3 e4f2:g a3c2
+b e2e4 e7e5:t g1f3 b8c6:g h2h3 f7f6:g e1e2 c6e7:g a2a3 e7d5:g d2d3 g7g6:g b2b3
+w e2e4:t b8c6 d1e2:g f7f5 g2g4:g e7e5 f1g2:g f8e7 g4f5:g e7a3
+b d2d4 d7d5:t b1a3 d8d6:g e1d2 e7e5:g g1h3 d6b4:g
+b e2e4 c7c5:t b1c3 h7h6:g d1e2 h8h7:g e2c4 d7d5:g f1e2 b7b5:g f2f3 h7h8:g
+b e2e4 d7d5:g c2c4 c8g4:g c4c5 d8c8:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 d7d6:g d3f1 d8f6:g d2d4
+w e2e4:t e7e5 g1f3:t d8f6 c2c4:g f6h4 a2a4:g f8c5 b1c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 g2g4:g c6a5 d2d3:g
+b d2d4 e7e5:x d4d5 e8e7:g e2e4 d7d6:g f1a6 f7f6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 d8a5:g b1d2 a5a6:g f2f4 h7h6:g f4f5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c4:g g7g5 a2a4:g c6e7 h1g1:g d7d6 c1e3:g
+b e2e4 d7d5:g e4d5 g8f6:t f2f3 d8d5:g d1e2 h7h5:g e2b5 c8d7:g b5d7 d5d7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1d2 f7f5:g d1a4 b7b5:g b2b4 c8d7:g h2h4
+w e2e4:t e7e5 f2f4:x f8b4 g2g4:g d8h4 e1e2:g e8e7 c2c4:g b4d2 b1c3:g h4e1
+w e2e4:t c7c5 d2d3:g a7a6 c2c4:g a8a7 d1a4:g a6a5 g2g4:g d8c7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6 b1d2:g b8c6 f1d3:g h8g8 e1e2:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g4f3 c4d3:g d8g5 b2b4:g g5d2 d1d2:g
+b d2d4 e7e5:x d4e5 d7d6:t d1d2 d6e5:g d2d7 c8d7:g a2a3 f8a3:g e2e4 a3b4:g c1d2
+b e2e4 d7d5:g e4d5 d8d5:g f2f4 e8d7:g
+b e2e4 c7c5:t c2c4 h7h5:g f1d3 h8h6:g g1f3 f7f5:g b1a3 d8b6:g e1e2 b6e6:g d3b1
+b e2e4 d7d5:g c2c3 c8e6:g f1e2 a7a5:g b2b3 d5e4:g g1f3 d8d2:g d1d2 g7g5:g
+b e2e4 e7e5:t d1f3 h7h5:g g2g3 h8h6:g f3f6 b8c6:g b1a3 f8a3:g
+w e2e4:t e7e5 c2c4:g b8a6 d1f3:g f8e7 f3a3:g e8f8 g1e2:g a8b8 e2f4:g a6c5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6b4 d4d5:g f8c5 d5d6:g g7g5 a2a4:g b4c2 d1c2:g c5f2
+w e2e4:t e7e5 g1f3:t f8d6 f1c4:g c7c6 b2b4:g b7b5 e1f1:g d6e7 a2a3:g
+b e2e4 c7c5:t f2f3 b7b6:g d2d4 c5c4:g d1d2 d7d6:g g1e2 d8c7:g d2f4
+b d2d4 d7d5:t c1f4 c7c5:g f4c7 g8h6:g h2h3 g7g5:g c2c3 b7b5:g c7h2 c8g4:g
+w e2e4:t g8h6 c2c4:g b7b6 d2d3:g d7d5 h2h4:g e7e6 e4d5:g e8e7 c1g5:g f7f6
+w e2e4:t g8h6 c2c4:g b8a6 h2h3:g d7d6 f1d3:g f7f6 d3e2:g c8f5 e4f5:g e7e6
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 h7h5:g f1b5 b7b6:g h1f1 d8f6:g a1a2 g8h6:g
+w e2e4:t a7a5 b1c3:g a8a7 a2a4:g e7e5 g2g4:g c7c6 d2d4:g b7b6
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 g2g4:g g8e7 d1e2:g e7c6 e4e5:g f7f6 e1f2:g f6e5 f2g1:g
+b e2e4 e7e5:t b1c3 b7b5:g f1d3 h7h6:g g2g4 g7g5:g b2b4 c7c5:g c3d5 f8d6:g
+w e2e4:t d7d5 h2h4:g c8f5 d2d3:g g8h6 a2a4:g f5e4
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 b8c6:g e1d1 f8e7:g a2a3
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 a7a5:g e1e2 g7g5:g b2b3 g8f6:g c1g5
+w d2d4:t d7d5 c2c4:t f7f6 c1g5:g b7b5 h2h4:g c8b7 g5c1:g b7c6 c1f4:g g8h6
+w e2e4:t e7e5 f1a6:g d8g5 a6b7:g f8e7 b7c8:g e8d8 g1f3:g g5g2 b2b4:g
+w e2e4:t e7e5 g1f3:t g8f6 f3e5:g d7d6 b2b4:g h7h5 f1b5:g
+w e2e4:t c7c6 f1b5:g b8a6 g2g4:g d8b6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t f2f3 b5c4:g g2g3 f6d5:g b1c3 d8c7:g h2h4 b8c6:g c3d5 c7d6:g
+w e2e4:t e7e5 d2d4:t c7c5 g1e2:g h7h6 d1d2:g h6h5
+w e2e4:t c7c5 d2d4:t e7e5 d4e5:g c5c4 d1d7:g d8d7 c1d2:g d7e6 g1h3:g f8a3
+w d2d4:t d7d5 c2c4:t c8g4 f2f4:g d8d6 d1d3:g b7b5
+w e2e4:t e7e6 b1a3:g f8d6 b2b3:g d6a3 h2h3:g g7g6 d1g4:g
+w e2e4:t b8a6 f1e2:g g8h6 b1a3:g c7c6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d2d3 f8a3:g f2f4 a3b4:g d1d2 b4d2:g b1d2 f6e4:g a2a4
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g g7g6 f1g2:g b8c6
+w e2e4:t e7e5 a2a4:g g8e7 f2f4:g g7g6 h2h4:g h8g8
+b e2e4 c7c5:t h2h3 g8h6:g b2b3 b8c6:g h3h4 f7f5:g e1e2
+w e2e4:t a7a5 f2f3:g e7e5 f3f4:g b8a6 g2g4:g g7g5 f1e2:g f8d6
+w e2e4:t e7e5 g1f3:t b8a6 f3h4:g a6c5 c2c3:g d7d6 f2f4:g c8f5 e1e2:g c5b3 e2e3:g
+w e2e4:t b7b6 f1a6:g d7d5 e4d5:g c8h3 b1c3:g e8d7
+b e2e4 c7c5:t d2d4 c5d4:t g2g3 a7a5:g h2h3 d7d5:g d1f3 c8h3:g f1c4 h3f1:g
+w e2e4:t c7c6 c2c4:g b7b6 d1c2:g g8f6 g2g3:g d7d6 e4e5:g
+w e2e4:t e7e5 g1f3:t f8d6 d2d4:g d8e7 b2b3:g d6a3 d1d2:g
+w d2d4:t d7d5 c2c4:t h7h6 e2e3:g c8d7 h2h4:g b8c6 d1d3:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 h7h6:g b1c3 d8a5:g f3e5 g7g5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t h7h5 e1e2:g g8e7 h2h4:g d7d6 d2d3:g g7g6
+w e2e4:t e7e5 d2d4:t a7a6 d4e5:g f8c5 d1d2:g b7b6 a2a4:g d8g5 a4a5:g c5e7
+w e2e4:t e7e6 b1a3:g e8e7 f2f4:g b7b6 g2g4:g c7c6
+w e2e4:t c7c5 d2d4:t c5d4 h2h4:g b8a6 d1d4:g g8f6 c2c4:g
+w e2e4:t e7e5 f2f4:g h7h6 f1b5:g d8h4 e1e2:g b8a6 b1a3:g a6b4
+w e2e4:t e7e6 g1f3:g c7c5 a2a4:g h7h6 a4a5:g
+w e2e4:t e7e5 b1a3:g b8c6 f2f4:g h7h5 g1f3:g c6d4 f3d4:g
+b e2e4 e7e5:t d2d4 g7g5:g d4d5 c7c6:g f1e2
+w e2e4:t e7e5 g1f3:t b8c6 d2d3:g a7a6 e1e2:g c6d4 e2e1:g d4c2
+w d2d4:t e7e5 c2c3:g e5e4 g1f3:g g7g6 c1f4:g f8a3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:g h1f1 f8b4:g g2g3 c6d4:g f3d4 d8e7:g b5d7 e8d7:g
+w e2e4:t e7e5 g1f3:t b7b6 f3e5:g d7d5 b2b3:g f8d6 f2f3:g c8a6 e1f2:g g7g5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 e4e5:g d8c7 c3c4:g d4d3 d1d3:g c6d4 d3h7:g d4b3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8a3 d1d4:g g8f6 d4d2:g c7c6
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 d5c4:g d4d5 g7g5:g d1c2 f8a3:g c2a4 b8d7:g a4a5 a3b4:g a5b4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8a6 d1d3:g a8b8 c3d4:g e7e6 h2h3:g f8b4 c1d2:g g8h6 d3c3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t b2b4 a7a5:g f1e2 c7c6:g b1a3 d8f6:g f3d4 f6d4:g
+w e2e4:t b8a6 e4e5:g g7g5 d1h5:g g8f6 g1h3:g b7b5 h5h7:g
+b d2d4 e7e5:x d4e5 d7d6:t c1e3 h7h5:g c2c3 d8g5:g a2a4 g5e5:g e1d2 f7f6:g
+b d2d4 f7f5:g e2e4 f5e4:t c1f4 e7e6:g a2a3 e8f7:g f4d6 h7h6:g d6f8 e4e3:g f1b5 e3f2:g e1f2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8g5 c3d5:g e6e5 a2a4:g g5f6 g2g4:g b7b5 c4b5:g
+w e2e4:t e7e5 b1c3:t f8b4 c3a4:g b4d2 c1d2:g c7c5 h2h4:g
+b d2d4 f7f5:g f2f3 e7e5:g c1g5 d8e7:g c2c4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d3 f8b4:g e1d1 g4e5:g f2f3 b4f8:g d3e4 f8d6:g
+w e2e4:t f7f5 g2g4:g b8c6 f1h3:g e8f7 c2c4:g b7b5
+b e2e4 e7e5:t d2d3 f8b4:g b1c3 g7g6:g c1g5 b4d6:g
+b e2e4 d7d5:g g1e2 b7b6:g e2g1 a7a6:g f1c4 d5c4:g a2a4 d8d2:g
+w e2e4:t e7e6 b2b4:g f8b4 a2a4:g f7f5
+w d2d4:t d7d5 c2c4:t f7f5 c1e3:g b7b6 b2b4:g d8d7 f2f4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t a1b1 c7c6:g c3d5 e7e5:g g1h3 b7b5:g h1g1 d8a5:g c2c3 h7h6:g d1e2
+w e2e4:t e7e5 d2d4:t g8f6 b2b4:g g7g5 c1b2:g b8c6 h2h4:g c6a5 f1d3:g
+b e2e4 e7e5:t c2c4 d8g5:g h2h4 c7c5:g b1c3 g5h6:g c3d5 g8f6:g d2d3 h6h4:g
+w e2e4:t a7a6 f2f4:g g7g6 d1h5:g d7d6 f1a6:g c8d7 h5g6:g h7h5
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 d7d5:g d2d3 a7a6:g c1f4
+w e2e4:t d7d6 g2g3:g c8h3 d1f3:g h3g2 f3h5:g
+b e2e4 e7e5:t f2f4 d7d5:g d2d4 e8d7:g c2c3 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 a2a3:g g8f6 f3e5:g h7h5 d1d4:g a7a6 a1a2:g d7d6 d4b4:g f6e4
+w d2d4:t d7d5 c1h6:g c7c6 b2b4:g c8e6
+b d2d4 g8f6:t d4d5 h7h5:g c1f4 a7a6:g
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 b8c6:g f2f3 f7f5:g a2a4
+w d2d4:t f7f6 f2f3:g b7b5 a2a4:g b5b4 g2g3:g b8c6
+w e2e4:t b7b5 g1f3:g g7g6 b2b4:g e7e5 g2g4:g h7h5 f1b5:g f7f6 f3e5:g f8h6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b1a3 c6b4:g c2c4 b4d3:g e1e2 f6g4:g b5d7 c8d7:g f3e5 g4e5:g
+w e2e4:t d7d5 f2f3:g d5e4 f3f4:g c8h3 f1b5:g d8d7 f4f5:g b8a6 d2d4:g h3g4
+b d2d4 f7f5:g e2e4 f5e4:t f1d3 c7c5:g d4c5 d7d6:g f2f3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 d7d6:g c4d5 c6b4:g
+b d2d4 f7f5:g e2e4 f5e4:t c1g5 e7e5:g g5f4 f8d6:g f4c1 e5d4:g c1g5 g8h6:g b1d2
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 c6d4:g f1e2 d4f3:g e1f1 b7b5:g d2d4 h7h5:g b2b3 h8h7:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3c2 b1d2:g h7h6 e1e2:g d7d5 e4d5:g f8a3 f2f4:g c8d7
+b e2e4 e7e5:t f1c4 a7a6:g c2c3 f7f5:g d2d3 f5e4:g d3d4 f8c5:g g1f3 d7d6:g e1f1
+w e2e4:t e7e5 g1f3:t d8f6 f3g1:g f6c6 d1f3:g c6c2 g1h3:g c2d1
+w d2d4:t b7b6 h2h4:g b8c6 g1f3:g h7h6 c2c4:g h8h7 d4d5:g f7f6 c1f4:g h7h8
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 h7h6:g a2a4 c6b4:g d2d3 f7f5:g f3d2 f5e4:g d2b3 b4c2:g d1c2
+w e2e4:t e7e5 g1f3:t g8e7 a2a3:g e7f5 h2h4:g b8c6
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 a8b8:g c3c4 b8a8:g f3g5 a7a5:g a2a4 d7d5:g f2f4 d8g5:g g2g4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8b4 a4b4:g d5d4 g2g4:g c6a5 f1e2:g c8e6 c3d4:g f7f6 e2b5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e4 d7d6:g d1d6 g4f2:g d6f8
+w e2e4:t g8f6 e4e5:g c7c5 f1c4:g d7d5 c4b5:g b8d7 b5a4:g
+b e2e4 e7e5:t g1h3 e8e7:g f1e2 b7b5:g c2c3 g7g6:g b2b3 c7c6:g c1a3 b5b4:g h3g5
+w e2e4:t c7c5 f1c4:g e7e5 c4d5:g d8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 f3h4:g a3b2 g2g3:g a7a5 c4d3:g d8h4 g3h4:g
+w e2e4:t e7e5 g1f3:t g8e7 h1g1:g b7b5 d2d4:g b8c6 a2a4:g h8g8
+b d2d4 d7d5:t c2c3 b7b5:g g1f3 c7c5:g d1c2 h7h5:g c1d2 d8b6:g e2e3 b6c6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g8h6 f3e5:g g7g5 d1g4:g b8a6 h2h3:g h6g4 e5f3:g a6b4 c4b5:g
+b d2d4 d7d5:t b2b3 b8c6:g c1a3 c6d4:g c2c4 d4f3:g
+w e2e4:t e7e5 g1f3:t f7f5 h2h3:g e8f7 f3e5:g f7f6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3e5 a8b8:g e5g4 b7b6:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 g4h2:g f4g5 d8g5:g d1d6 f8d6:g f2f3 g5c1:g
+b d2d4 g8f6:t c1f4 a7a5:g d4d5 h7h5:g a2a4 e7e5:g g1h3
+b d2d4 g8f6:t d4d5 f6e4:g c1h6 e4g5:g c2c4 f7f5:g d1b3
+w e2e4:t e7e5 f1c4:g b8a6 f2f4:g g8f6 h2h4:g a6b8 c4f7:g e8f7 f4e5:g f6g8
+w e2e4:t b8c6 g2g3:g d7d5 d1h5:g d8d7 f1b5:g
+b e2e4 e7e5:t h2h3 f7f5:g b2b4 f8b4:g c2c3 b7b6:g f1b5 c7c5:g c1b2 g7g5:g
+b e2e4 e7e5:t f2f4 d7d5:g d2d3 c8f5:g g1f3 f8b4:g b1c3 e8f8:g f3d2
+w d2d4:t d7d5 c2c4:t g7g5 c1e3:g c7c6 e3g5:g f8h6 c4d5:g c8e6 d5c6:g d8c8 b1c3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 e4e5:g g8e7 b2c3:g e7d5 b1a3:g
+w d2d4:t d7d6 b2b4:g g8f6 c1h6:g f6d5
+w e2e4:t e7e5 g1f3:t f8e7 e1e2:g e7h4 c2c4:g d8e7 c4c5:g h4f2
+w e2e4:t e7e5 f2f4:x c7c5 c2c4:g d7d5 b1c3:g f7f5 h2h4:g d8a5 d1e2:g f5e4 e2f3:g
+b e2e4 d7d5:g d2d3 b8c6:g e4e5 d5d4:g b1a3 f7f5:g d1f3 e8d7:g
+b d2d4 e7e5:x d4e5 d7d6:t g2g4 g7g6:g b2b3 d6e5:g d1d8 e8d8:g b1c3 f7f6:g c3b5 f6f5:g g1f3
+b e2e4 c7c5:t b2b4 d8b6:g g1h3 f7f6:g f1e2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g7g5 f2f4:g f8d6 f4g5:g d8d7 c3b5:g
+b e2e4 c7c5:t g1f3 b8c6:g f3d4 a7a6:g d1f3 c6e5:g f3f4 d7d5:g f1e2
+w e2e4:t c7c6 f2f3:g b7b6 f1c4:g g8h6 c4d3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 b1a3:g e8e7 c4f1:g h6g8
+b e2e4 e7e5:t b2b3 a7a5:g g1e2 c7c5:g c1a3 f7f6:g h2h3
+w d2d4:t d7d5 g1f3:g c7c5 e1d2:g e7e5 d2e3:g
+w e2e4:t e7e5 b2b4:g g8h6 h2h4:g b7b5 c2c3:g b8a6
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 b7b5:g c2c4 f8c5:g f3g5 b5c4:g g5f3 a7a5:g d3f1 c5f2:g
+b e2e4 e7e5:t e1e2 a7a5:g b2b3 g8f6:g e2e3 d7d6:g
+b e2e4 c7c5:t f2f4 g8f6:g g1h3 f6e4:g d2d3 d7d5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1b3 f8c5:g b3g3 c5f8:g h2h4 c7c6:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 f8b4:g b1c3 f7f6:g c1g5 b4c3:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1d2 h8g8:g a2a3 d7d5:g c3a2 g7g6:g f1b5
+b e2e4 e7e5:t f1e2 b7b6:g e2f3 f8c5:g e1e2 d7d5:g e4d5 d8g5:g h2h4 c5f2:g c2c4
+b e2e4 e7e5:t g1f3 b8a6:g f1b5 f7f6:g b5a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 c2c3:g c8h3 c4a6:g h3g4 f3e5:g c6a5 d1a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 b2b4:g f5e4 c4g8:g b7b6 g2g4:g c6a5 f3e5:g d8e7
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8c5 f1d3:g g8f6 e4e5:g c5g1
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 f6e4:g e1e2 e4d6:g h2h3 e8d7:g e2f3 f7f5:g f3e2 d6f7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t h7h5 f3e4:g f6e4 g2g4:g e4c5
+w d2d4:t d7d5 c2c4:t e7e6 d1a4:g e8e7 a4b4:g e7e8 b4b3:g g7g5 f2f3:g f8h6 b3b5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 e7e6:g f1a6 c7c5:g c1h6 d7d5:g a6e2
+b e2e4 e7e5:t g1f3 d7d5:g d1e2 f7f5:g c2c3 g7g5:g f3e5 f5e4:g e5g4 f8e7:g
+b e2e4 e7e5:t d2d3 f7f5:g b1c3 g7g5:g c3d5 d7d6:g d5c7 d8c7:g g1e2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 c4e6:g e7d6 f3e5:g d6e7 e6b3:g g7g5 b3f7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8h6 f1d3:g c6b4 d4e5:g h6f5 f3d4:g f5e3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 d8g5:g c4f7 e8e7:g d4b3 g8f6:g d1g4 g5e3:g d2e3 b7b5:g
+w d2d4:t d7d5 e2e4:x e7e5 a2a4:g h7h5 d1d3:g g8h6 d3b5:g
+w d2d4:t e7e5 d1d3:g f8b4 b1c3:g e5e4 g1h3:g f7f6 a2a4:g d8e7 c1d2:g e8d8
+b e2e4 c7c5:t f2f3 f7f5:g e4f5 d7d5:g b2b4 b8c6:g c1a3 d5d4:g a3c1
+b e2e4 e7e5:t b2b3 a7a5:g d2d4 a5a4:g c1e3 b8a6:g b1a3 e5d4:g c2c3
+b d2d4 g8f6:t a2a4 a7a6:g h2h4 c7c5:g
+b d2d4 f7f5:g e2e4 f5e4:t a2a3 g7g5:g g1h3 b8a6:g f1b5 a6c5:g e1d2 e4e3:g d2e1 c5d3:g c2d3
+w e2e4:t c7c5 b2b4:g h7h6 f2f3:g d8b6 b4c5:g d7d5 e1e2:g d5e4 c2c4:g b6b1 d1c2:g
+b d2d4 e7e5:x c2c4 f8b4:g c1d2 e8f8:g d2b4 f8e8:g d4d5 a7a6:g a2a3 b7b5:g b4d6
+b d2d4 f7f5:g b1d2 c7c5:g g2g3 f5f4:g b2b3 c5c4:g a2a3 e7e5:g f2f3 c4b3:g d4e5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5 d4e5:g c6a5 d1d4:g
+b e2e4 d7d5:g e4d5 g8f6:t g1h3 c8h3:g d2d4 h3g2:g b2b3 c7c6:g f1g2 f6d5:g b1c3 h7h5:g
+b e2e4 e7e5:t d2d4 f7f6:g d1e2 f8b4:g e1d1 b4e1:g b2b4
+w e2e4:t f7f6 d1g4:g b8c6 g4g6:g h7g6 a2a4:g f6f5 b1c3:g e7e6
+b e2e4 c7c5:t b2b3 a7a5:g d1g4 b8a6:g c2c3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 g7g6:g g5f7 f8c5:g f7d8 c5f2:g e1f2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 d1d4:g d7d6 d4a7:g c8d7 c1g5:g
+b e2e4 e7e5:t d1h5 b8a6:g d2d3 d7d5:g c1f4 e5f4:g b2b3 f8b4:g
+b d2d4 d7d5:t b1d2 h7h5:g a2a4 g8h6:g d2f3 c8d7:g a1a3 d7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8e7 c1e3:g e5d4 f3g5:g e7b4 c2c3:g d4c3 h1g1:g d7d6
+b d2d4 d7d5:t b1a3 e7e6:g b2b4 d8d6:g g2g3 c7c6:g f1g2 a7a5:g g2f3
+b d2d4 g8f6:t g1h3 b8c6:g a2a3 f6g4:g d1d3 g7g6:g
+b e2e4 c7c5:t b2b3 g7g5:g e1e2 f7f5:g c2c3 g5g4:g
+b e2e4 e7e5:t h2h4 d8g5:g f2f4 g5g2:g f1g2 h7h5:g e1e2 g8h6:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 g7g5:g e2e3 d7d5:g e3g5
+b e2e4 e7e5:t b1c3 g8f6:t c3b1 d7d5:g e4d5 g7g5:g e1e2 b8d7:g
+w e2e4:t e7e5 g1f3:t g8f6 h2h3:g a7a5 g2g4:g a8a7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 a7a6:g f1a6 g7g5:g a2a4 f7f5:g
+b e2e4 e7e5:t b2b4 c7c6:g d1e2 b7b5:g e1d1 d8a5:g e2d3
+w e2e4:t e7e5 g1f3:t b8a6 f3d4:g a6b4 h2h4:g e5d4 b2b3:g d7d6 f1e2:g b4c2
+b e2e4 e7e5:t g1f3 d7d5:g b2b3 h7h6:g a2a4 d5e4:g c1b2
+b e2e4 d7d5:g h2h4 c7c6:g f1a6 e7e5:g a6b7
+w e2e4:t g8f6 e1e2:g d7d5 d2d3:g c8d7 g2g4:g f6g4 f2f3:g g4e5 b1c3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c8h3:g c1e3 b8c6:g e3a7 d8g5:g a7e3 c7d6:g
+b d2d4 d7d5:t b2b3 c8h3:g c1e3 b7b5:g e3g5 h3g2:g
+w e2e4:t c7c5 h2h3:g f7f5 b1a3:g d7d6 d1h5:g
+b d2d4 d7d5:t e2e3 c7c5:g h2h3 b7b5:g e3e4 e7e5:g b1d2 a7a5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d8g5:g c1d2 c7c6:g f2f3 f8d6:g
+b d2d4 d7d5:t g2g3 d8d7:g f1h3 g8h6:g h3g2 e7e5:g g2e4
+b d2d4 d7d5:t d1d2 d8d7:g b1c3 h7h5:g g1h3 b7b6:g h3f4 b6b5:g h2h4
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e2e3 c7c5:g d1d3 f7f6:g d3g6
+b e2e4 d7d5:g e4d5 g8f6:t d2d3 f6e4:g e1e2 d8d5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g h7h5 a2a4:g c7c6 a1a2:g
+w d2d4:t d7d5 e2e4:x c8g4 b2b4:g a7a6 f1e2:g g7g5 e2a6:g g4f5
+b e2e4 c7c5:t g1f3 d7d6:t h2h4 c8g4:g f3d4 g4d1:g
+b e2e4 c7c5:t d2d4 b8c6:g b1c3 c5c4:g c3b1 c6e5:g f1c4 d8a5:g c1d2 a5a2:g c2c3
+w e2e4:t g8f6 a2a4:g f6e4 f2f4:g f7f6 d1h5:g g7g6 h5e2:g e4f2 e2d1:g b8c6
+w d2d4:t d7d5 c2c4:t g7g5 g1h3:g f7f6 c1g5:g c8e6
+b d2d4 f7f5:g e2e4 f5e4:t c1e3 h7h5:g b2b3 d7d5:g f1d3 c8e6:g d1f3 a7a5:g
+b e2e4 e7e5:t d1g4 a7a5:g g4d7 d8d7:g b1a3 f8c5:g g2g3 d7d5:g
+b e2e4 e7e5:t b1c3 d8e7:g a1b1 b7b5:g d1e2 d7d5:g c3d5 b8a6:g
+b d2d4 g8f6:t e1d2 a7a5:g d2c3 d7d5:g c1h6 e7e5:g
+w e2e4:t e7e5 f2f4:g d8f6 g1h3:g e5f4 h3g5:g f8d6
+w d2d4:t d7d5 c2c4:t d5c4 f2f4:g c8f5 h2h4:g b8d7
+w e2e4:t d7d6 f2f3:g g7g6 c2c4:g c7c6 f1d3:g b7b6 e4e5:g
+b e2e4 e7e5:t b1c3 d7d6:g g1f3 c7c6:g c3e2 b8d7:g f3g1
+b e2e4 c7c5:t g1f3 d7d6:t g2g4 g8f6:g d2d4 d8c7:g e1d2 c8f5:g d2e3 f5e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 c4f7:g e8f7 d1e2:g d8e7 f3e5:g f7e8 g2g4:g h7h6 f2f4:g
+w e2e4:t e7e5 g1f3:t d8e7 f3e5:g b7b6 b2b4:g e7d8 e5f7:g
+b d2d4 d7d5:t f2f4 g8f6:g a2a3 b7b5:g e2e3 e7e5:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 d1d2:g b7b6 c4d5:g
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 g7g6:g h2h4 f7f6:g c2c3 g8e7:g e2d3 e7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t c2c4 f6d5:g f3h4 f8a3:g b2a3 d8f6:g
+b e2e4 e7e5:t g1h3 a7a5:g d2d4 b8a6:g h3g5 c7c5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d5 d1f3:g d5e5 f3b7:g e5d6 b7b6:g b8a6 e1d1:g c7b6
+w e2e4:t e7e5 g1f3:t g7g6 c2c3:g f8g7 f1c4:g b7b5 f3e5:g c7c6 d1b3:g d8e7 h1g1:g g7f8
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t g2g3 a7a6:g f1a6 c6b4:g e1e2 b4c6:g h1g1 c6b4:g
+w e2e4:t d7d5 e4d5:g g7g6 d5d6:g c8e6 d6d7:g d8d7 d2d4:g
+b e2e4 e7e5:t b1c3 g8f6:t c3e2 d7d5:g e4d5 h7h5:g b2b4 b7b5:g g1f3
+b e2e4 e7e5:t d1h5 f8e7:g c2c4 d7d5:g g2g3 e7f6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 d1d2:g d4c3 g2g3:g b8c6 d2f4:g c6d4 f1e2:g
+w e2e4:t e7e5 c2c4:g d7d6 h2h4:g b7b6 f2f3:g c8f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5f8 b1a3:g g8e7 a3b5:g e7d5 f3g1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4d5 a8b8:g f3d4 a7a5:g d5b7 c7c5:g g2g4 f7f5:g b1c3
+b d2d4 g8f6:t c1f4 g7g5:g f4d2 f6d5:g b1a3
+w e2e4:t c7c6 f2f3:g e7e6 f3f4:g b7b6
+w e2e4:t c7c5 b2b4:g a7a6 d2d4:g d7d5 e1e2:g c5d4 h2h4:g d8b6 h1h3:g g7g6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 d1e2:g f7f5 b2c3:g h7h5 e2h5:g h8h5 g2g3:g f5f4 c1e3:g
+w e2e4:t e7e6 f1e2:g g8e7 e2a6:g e7f5 a6c4:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g a2a3 h7h5:g d2d4 e6d5:g b1d2 d5c4:g
+w e2e4:t e7e5 b2b4:g f8d6 f1e2:g c7c6 b1c3:g b7b6
+w e2e4:t g8h6 c2c4:g c7c5 a2a4:g e7e6 h2h4:g d8h4 b1c3:g b8a6 d1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g d8f6 b4c5:g g7g5 c4b5:g
+b d2d4 g8f6:t c2c4 b8a6:g e2e4 d7d5:g g1e2 d8d6:g b1c3
+w e2e4:t b8a6 f1c4:g a6b4 a2a4:g b7b6
+w d2d4:t d7d5 e2e4:x c8e6 f1d3:g e6d7 e4d5:g b8a6 c2c3:g d7f5 d3f1:g f5b1 b2b3:g
+w d2d4:t c7c5 e2e4:g a7a6 a2a4:g h7h6 d4d5:g b7b5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h6 e4e5:g d7d5 b1a3:g d5c4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8c5 c4f7:g e8f7 a2a3:g c5b6 e4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f8d6 a2a4:g a7a5 a1a3:g e8e7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h6 c1h6:g b7b6 h6c1:g e7e6 b2b3:g d4c3 c1g5:g
+b e2e4 c7c5:t g1h3 b8c6:g b1a3 a7a6:g f1a6 c6a7:g a6b7 e7e6:g b7c8
+b e2e4 e7e5:t g1f3 b8c6:t f3g5 g8e7:g d2d4 e7f5:g b1a3 f8b4:g c1d2
+b e2e4 c7c5:t f1d3 e7e5:g d1g4 b8a6:g g4g6
+w e2e4:t c7c6 f2f4:g d7d6 f1b5:g e7e6 g1f3:g g8e7 b5d3:g e7g6
+w e2e4:t g7g6 d1f3:g b8a6 f3f6:g g8f6 f1c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5d3 e8e7:g d3a6 f5e4:g e1f1
+b d2d4 d7d5:t g1f3 g8f6:g a2a3 b7b6:g b2b4 c7c5:g
+w e2e4:t e7e5 f2f4:x e5f4 f1a6:g g8f6 h2h4:g f8b4 d1f3:g
+w e2e4:t f7f5 e4f5:g d7d6 f1a6:g b8d7 c2c3:g d7f6 g1f3:g
+w e2e4:t g8f6 f2f4:g c7c5 f1c4:g f6g4 g1f3:g b8c6 a2a4:g g4h2 f3h2:g c6b8
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a6 f1a6:g b4a3 c2c4:g e7e5 a1a3:g f8c5 d1c2:g b8a6
+w d2d4:t d7d5 c2c4:t d8d7 h2h3:g h7h5 b2b4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t h1g1 a6b5:g g2g4 a8a2:g a1a2
+b d2d4 f7f5:g g2g3 e7e6:g d1d2 g7g6:g b2b4 h7h5:g c2c4 a7a5:g c4c5 d8h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 e1f1:g c6d4 f1e1:g d4c6 h1f1:g c6d4 b1c3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 h2h3:g f8e7 c1h6:g g8h6
+w d2d4:t d7d5 c2c4:t c7c6 b2b4:g c6c5 c1f4:g d8a5
+w e2e4:t c7c5 d2d4:t c5d4 c1d2:g a7a6 f1e2:g b7b6 f2f3:g
+b d2d4 d7d5:t c1f4 h7h6:g f4d6 e7d6:g g1f3 c8g4:g
+w e2e4:t c7c5 d2d4:t d7d6 f2f4:g c8h3 d1e2:g c5d4
+b e2e4 e7e5:t g1f3 c7c6:g f1c4 f8c5:g f3g1 d8h4:g b2b3 h4h2:g
+b e2e4 e7e5:t h2h4 b7b5:g h1h2 d7d5:g
+w e2e4:t g8h6 e1e2:g h6f5 d1e1:g f5g3 e2f3:g g3e4 c2c3:g e4f2 h2h3:g
+b e2e4 d7d5:g a2a3 f7f6:g g1f3 g7g5:g f3d4 b8d7:g h2h3 c7c6:g
+w e2e4:t c7c6 g1h3:g e7e6 f1d3:g g7g5 f2f4:g f8c5 d1h5:g e8f8
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g a7a6 h2h4:g g8h6 c4d3:g d7d6 b2b4:g c8f5 b1c3:g b7b6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 g8f6:g f1d3 g7g5:g d3e2 b8c6:g e2g4
+w e2e4:t c7c6 f1c4:g b8a6 e1e2:g a8b8 h2h4:g a6c7 h1h3:g a7a5 d1f1:g c7a8
+w d2d4:t d7d5 g2g4:g g8h6 b2b3:g d8d6 g1h3:g d6b4 b1d2:g b4c3
+w e2e4:t e7e5 d2d4:t g7g6 f2f3:g g8e7 g2g4:g
+b e2e4 c7c5:t d1f3 d7d5:g f3h5 g7g5:g f2f3 e7e5:g e4d5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t a2a3 g4e5:g b2b4 f8b4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 c7c5:g d5d6 d8f6:g c4f1 f6c3:g f1c4 c3b2:g a2a4
+w e2e4:t e7e5 g1f3:t b7b5 a2a4:g d8f6 c2c4:g b8c6 h2h3:g f6f4 b1c3:g f4f3 b2b4:g d7d5
+w d2d4:t g8f6 c1f4:g d7d5 g1h3:g c8g4 c2c4:g b7b5 f4c1:g
+b e2e4 e7e5:t a2a4 g7g5:g h2h4 g5h4:g g2g3 h4g3:g f1a6 b8a6:g h1h2 f8g7:g f2f3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8e6 f3g1:g f7f6 g1f3:g a7a5 b1c3:g b8d7
+w e2e4:t e7e5 b1c3:t f8e7 a1b1:g b7b6 f1c4:g b6b5 b2b3:g e7g5
+w e2e4:t e7e5 g1f3:t f8e7 f3d4:g h7h5 g2g4:g e7c5 a2a3:g c5b6
+b e2e4 e7e5:t f2f4 d7d5:g d2d4 c7c5:g b2b4 e5d4:g c1d2 e8d7:g e4d5 a7a6:g h2h4 f7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t a7a5 h2h4:g f6e4 g5f7:g
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 g8h6:g a2a4 c6b4:g f1b5 d8h4:g b5c6 h8g8:g g2g3 h4h3:g g1h1
+b d2d4 g8f6:t c2c4 e7e5:g f2f3 g7g6:g g2g4 f8b4:g c1d2 b4d6:g d1a4 d8e7:g d2a5
+w e2e4:t e7e6 h2h4:g b8c6 b2b3:g a7a5 f2f4:g
+b e2e4 c7c5:t d2d4 c5d4:t f1b5 e7e5:g e1f1 g8e7:g d1d4 e7c6:g b5c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c4e2:g c6b4 e2f1:g g8e7 g2g4:g e8f8 b1c3:g a7a5
+w e2e4:t c7c5 d2d4:t g7g5 c1g5:g c5d4 a2a3:g b8c6 d1d2:g
+b d2d4 d7d5:t f2f4 a7a5:g a2a3 b8c6:g
+w e2e4:t e7e5 g1f3:t f8d6 f1a6:g h7h6 e1f1:g g7g6 c2c4:g d6c5 a2a4:g c5f2 f1f2:g
+w e2e4:t e7e5 g1f3:t g8f6 d2d4:g b8c6 f3g1:g h7h5 d1e2:g b7b6 g1h3:g f6e4
+b d2d4 d7d5:t g2g4 c7c6:g b2b4 a7a5:g c1e3
+b e2e4 d7d5:g g2g4 b7b5:g e4e5 g7g6:g a2a3 g8h6:g f1b5 d8d7:g g1e2
+w e2e4:t c7c6 c2c4:g f7f6 b2b4:g d7d5
+w e2e4:t e7e5 g2g4:g b8c6 d2d3:g a8b8 c1d2:g f8b4 g1h3:g g8f6 f1g2:g
+b d2d4 d7d5:t c1h6 e8d7:g e1d2 g8f6:g f2f3 e7e5:g g2g4 f6e4:g d2e3 g7h6:g
+w e2e4:t h7h5 f1d3:g b7b6 d1g4:g e7e6 g4h4:g f8e7 h4g5:g c7c6 d3f1:g e7f8
+b e2e4 e7e5:t g1f3 d7d5:g f3h4 f8e7:g d1f3 c7c6:g c2c4 d8a5:g f3e3
+w e2e4:t c7c6 c2c3:g e7e5 a2a4:g d8f6 f2f4:g f6f4 f1b5:g f4e3 d2e3:g
+w e2e4:t e7e5 g1f3:t g8f6 f1a6:g c7c5 a6d3:g f6h5
+b d2d4 d7d5:t c2c4 e7e6:t c1e3 b7b5:g e3d2 f8a3:g c4b5 g8e7:g
+w e2e4:t e7e5 g1f3:t d7d5 c2c3:g e8e7 d1e2:g b8d7 e2b5:g g8h6 c3c4:g a7a5
+w e2e4:t b7b5 h2h4:g g7g5 d1h5:g b8a6 c2c4:g h7h6 c4b5:g f8g7 g1e2:g
+b d2d4 g8f6:t c2c4 e7e5:g c1f4 f8e7:g d1c1 d7d5:g c1e3 f6e4:g e3c3 e4f2:g f4e5 f7f6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g8f6 a2a4:g b7b5 f3g1:g b5a4 d1g4:g f6g4 g2g3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g g8f6 h2h4:g g7g6 h1h3:g h7h6 d2d4:g c5d4 c4a6:g b7b6
+w e2e4:t c7c6 f2f4:g d8b6 f4f5:g b6e3 d2e3:g g8f6 b1c3:g
+b e2e4 e7e5:t a2a4 f7f5:g e4f5 c7c5:g c2c4
+w e2e4:t e7e5 b1c3:t f8a3 f1d3:g d8e7 d1g4:g e8f8 e1d1:g f8e8 d1e1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 b2b4:g g8h6 c4f7:g e8f7 h1g1:g f7g6
+b d2d4 d7d5:t d1d3 a7a5:g b1d2 a8a6:g d3h3 d8d7:g e2e4
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 c7c5:g c4b5 c8d7:g b5d7 e8d7:g b1a3
+b d2d4 f7f5:g a2a3 c7c6:g g2g3 a7a5:g c2c4 g7g5:g b1c3 g8h6:g c3a2 e7e5:g
+w e2e4:t e7e5 g1f3:t d7d6 f3d4:g f7f5 d4b3:g d8f6
+b e2e4 e7e5:t a2a4 b8c6:g c2c3 g8f6:g c3c4 f8c5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 c8g4:g f2f3 b8d7:g d1a4 f8e7:g c1e3 g7g5:g e3d2 c7c5:g
+b e2e4 e7e5:t c2c3 g7g5:g d1c2 e8e7:g h2h4 e7e6:g f1c4 e6d6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 d1d5:g f7f6 a2a4:g e7e5
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c7c5:g e1d2 e8d7:g d2c3 g7g6:g
+w e2e4:t b8a6 d2d4:g g8f6 f1a6:g c7c5 a6b7:g e7e6 d4d5:g h8g8
+b e2e4 e7e5:t g1f3 d7d5:g f1a6 c8f5:g a6b5 b8c6:g a2a4
+w e2e4:t a7a6 d1g4:g h7h6 c2c3:g c7c5 f1e2:g d7d5 e2d1:g d5e4 b2b4:g h6h5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b1c3 a8a7:g f3d4 d7d5:g d4b3 a7a8:g f2f4 a8a7:g b3c5
+w e2e4:t e7e5 f2f4:g g8h6 d2d3:g f8a3 f4e5:g a3d6 e5d6:g h6g8
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8h6 a2a4:g e8e7 c3c4:g f7f6 f3e5:g b7b5 a1a2:g h6f5
+w e2e4:t f7f6 b2b4:g a7a6 f1c4:g b8c6 c4b5:g e7e5 b5c6:g e8f7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b7b6 d1h5:g d7d6 h5f7:g e8f7 c3d4:g
+w e2e4:t d7d6 a2a4:g b8c6 b1a3:g e7e6 f2f4:g c6e7 a1b1:g e7c6
+b d2d4 d7d5:t c2c4 e7e5:g g2g3 d5c4:g d4e5 c4c3:g c1d2 d8h4:g d1b3 b8d7:g b3d1
+w e2e4:t e7e6 d2d4:g g8f6 b1a3:g f6e4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a6 c3d5:g c8d7 d1d3:g g8f6 d3h7:g a6a5 h7h4:g f6g4
+w e2e4:t c7c5 d2d4:t e7e5 a2a4:g b7b5 d1h5:g g8e7 c1g5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8e7 d1a4:g e8d8 f2f4:g f7f6 g2g4:g h7h5 a2a3:g
+w e2e4:t e7e5 b1c3:t f8b4 h2h4:g b4e7 f2f4:g e5f4
+w e2e4:t c7c6 c2c4:g g8f6 a2a4:g d7d5 b2b4:g h7h6 d1h5:g d5e4 h5f5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1a3 f8c5:g c1d2 d8d5:g h2h3 c8d7:g
+b e2e4 c7c5:t e4e5 a7a5:g c2c3 c5c4:g d1h5 g7g5:g h5e2 d7d6:g
+w e2e4:t e7e5 g1f3:t g7g5 f3d4:g f7f5 b2b4:g b8a6 g2g4:g e8e7
+b e2e4 c7c5:t b1c3 c5c4:g g1h3 g7g6:g f1c4 e7e6:g
+w e2e4:t e7e6 d1f3:g g8h6 f3f7:g e8f7
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1d2 g4e5:g d2f4 f8b4:g b1d2
+w e2e4:t e7e5 d2d4:t b8c6 f1d3:g h7h6 d1g4:g d8g5 g4d7:g e8d7 c1g5:g
+w e2e4:t d7d6 c2c3:g c8f5 a2a4:g f5e4 h2h3:g h7h5 d2d4:g d6d5 d1d2:g
+w e2e4:t e7e5 b1c3:t f8e7 f1d3:g e7b4 g1h3:g d8e7 c3b1:g e7f6 h1g1:g c7c5 h3f4:g
+w e2e4:t b7b6 h2h4:g b8c6 b2b4:g c8b7 g2g3:g f7f6 e4e5:g
+w d2d4:t d7d5 c2c4:t b8d7 b2b4:g d5c4 b1d2:g h7h6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 d2d4:g e5d4 d1d2:g e8e7 c4a6:g d5e4 c2c4:g c6e5 c4c5:g
+w e2e4:t e7e5 g1f3:t d8g5 d1e2:g a7a5 f3e5:g f7f5 e2c4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 b8d7:g e2e4 d7e5:g e4f4
+w d2d4:t g8h6 h2h4:g f7f6 h1h3:g h6f7 c2c4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1g4 d8a5:g b2b4 a7a6:g g4h5 e7e6:g c1d2 b7b5:g g1e2
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d7 c8d7:g b1c3 b7b5:g e2e4 d8h4:g b2b4 h4g5:g c1g5
+w e2e4:t e7e5 g1f3:t d8h4 c2c4:g b7b5 c4b5:g h4f2 e1f2:g f8c5
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 f8b4:g d1d2 e5d4:g g1h3 c7c6:g b1a3 g8h6:g e1d1 e8f8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h6 a2a4:g e7e5 c1e3:g g8f6 f1d3:g d7d6 e3h6:g
+w e2e4:t b7b6 f1c4:g g7g5 c4e2:g h7h5 d2d4:g
+w e2e4:t c7c5 d2d4:t b7b6 c1d2:g c8b7 a2a4:g
+b e2e4 c7c5:t a2a3 f7f5:g b1c3 d7d5:g e1e2 f5e4:g g2g4 c8g4:g
+w e2e4:t f7f5 e4f5:g c7c6 b1c3:g e7e6 g1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6b4 a2a4:g d7d5 f1e2:g g8h6 b2b3:g b4c2 d1c2:g
+b d2d4 g8f6:t e1d2 d7d5:g b2b4 a7a5:g c2c3 a5b4:g e2e3 g7g5:g f1b5
+w e2e4:t e7e5 g1f3:t d7d5 h2h4:g b8a6 h1h2:g d8d6
+b e2e4 e7e5:t f1c4 b8c6:g e1e2 b7b6:g g1h3 c6d4:g e2e3 d4c2:g e3f3
+w e2e4:t e7e5 g1f3:t b8c6 b1c3:g a7a5 f1d3:g d8f6 c3d5:g c6b8
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t h7h5 a2a4:g d8g5 g2g3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d8a5 f1c4:g a5b5 b2b4:g b5b4 d1f3:g b4c4 c1f4:g g8f6 f4e5:g
+w e2e4:t d7d5 d1g4:g c8d7 g4h4:g g7g5 a2a4:g f8h6 e1e2:g
+b d2d4 g8f6:t c2c4 e7e5:g e2e3 f8c5:g g1h3 a7a5:g h3g5 h7h5:g g5f3 e5e4:g h2h3 c5e7:g
+w e2e4:t e7e5 g1f3:t g8h6 c2c3:g f8a3 d1c2:g d7d5 h2h3:g a3b4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t c2c3 f8e7:g h1f1 f6d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t c6b8 c4f7:g e8e7 c2c4:g b7b5 f7e6:g
+w e2e4:t b8c6 b1a3:g b7b6 g1h3:g g7g6 a3b1:g c6b8 f2f4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f7f6 e1d2:g h7h6 d2c2:g d5c4 g2g3:g f8d6
+b d2d4 d7d5:t e2e3 h7h5:g f1c4 d8d7:g b1c3 h5h4:g d1f3 g7g5:g
+w e2e4:t e7e5 g1f3:t g8h6 h2h4:g f8a3 b1a3:g d7d6 f3g5:g h6g8 f1e2:g e8d7
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6e4:g f1c4 a7a6:g c4f1 e4c3:g b2c3 c8f5:g g1h3 d8d6:g
+b d2d4 d7d5:t c2c4 e7e5:g c1e3 g7g6:g f2f3 c8h3:g d4e5
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t a7a5 c4d5:g f8d6 f2f3:g c7c6 g1e2:g c6d5 f3f4:g
+b d2d4 d7d5:t b2b3 f7f5:g g1f3 h7h5:g c1a3 g8f6:g f3h4 e7e6:g a3f8
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3e5 e7e6:g g2g4 d8c7:g d1d4 g8h6:g e5g6 h6g8:g f2f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t d8e7 e1e2:g d7d5 c1d2:g e7f7 c4d5:g e8d8 d2g5:g f7f6 d5c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 c4a6:g e8e7 d2d3:g g5d2 e1f1:g e7f6 h2h3:g
+w e2e4:t f7f5 d2d4:g b7b5 g1h3:g e7e5 c2c3:g d8h4 h3f4:g e8e7
+w e2e4:t e7e5 g1f3:t e8e7 f3g1:g h7h6 d2d4:g e7e6 c2c4:g f8c5 d4e5:g c5b4 b1c3:g
+w e2e4:t b8c6 f1c4:g f7f6 g1f3:g g8h6 b2b3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 d1d4:g d8f6 g2g3:g f8e7 d4f6:g e7b4 b1c3:g b4c3 f6c3:g
+b e2e4 c7c5:t d2d3 d8a5:g b1d2 a5a3:g b2a3 g8h6:g g1e2 f7f6:g e2c3 a7a5:g
+w e2e4:t g8f6 d1e2:g b8c6 e2d3:g d7d5 d3d5:g
+b d2d4 d7d5:t c2c4 e7e5:g f2f4 f8d6:g a2a3 d8f6:g c1d2 b8a6:g d2e3 h7h6:g c4d5
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t e2e4 f6e4:g c1h6 f7f5:g h6g7 d8a5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t h1g1 d8c7:g c2c3 c7c3:g b2c3 d4c3:g h2h3 h7h6:g d1b3 g8f6:g f3d2
+b d2d4 e7e5:x f2f3 d8h4:g g2g3 f8b4:g
+w e2e4:t b8a6 e4e5:g e7e6 c2c4:g b7b6 g2g4:g
+b e2e4 d7d5:g e4d5 g8f6:t b1c3 c7c6:g h2h3 f6h5:g f1e2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8b4 c2c3:g b4f8 c4e6:g f8e7 a2a3:g f5e4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c6 d8f6:g b2b4 e8e7:g c6b7 f6f4:g
+w e2e4:t e7e5 g1f3:t g8e7 d2d3:g d7d6 g2g4:g h7h5 g4h5:g f7f6 f3e5:g a7a6 a2a4:g d6e5
+w e2e4:t g8f6 a2a4:g c7c6 e1e2:g e7e6 c2c4:g f6e4 h2h4:g d7d6 d1e1:g f8e7
+w d2d4:t g8f6 c2c3:g e7e5 d4e5:g f8d6 c3c4:g f6d5 e5d6:g d5f4 e2e3:g h7h5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 e1e2:g c5b6 d2d3:g g8h6 h2h4:g c6a5
+w e2e4:t e7e5 f2f4:g g8h6 g2g4:g f8a3 g1f3:g b8a6 h1g1:g
+w d2d4:t d7d5 c2c4:t d5c4 d1c2:g d8d4 c1f4:g e7e6 f4c7:g d4f2
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t e8e7 f3g1:g f4f3 d1e2:g a7a5 b2b4:g d8e8 d2d3:g
+w e2e4:t e7e5 d2d4:t b8a6 f2f4:g g8h6 b2b4:g h6g4
+b e2e4 e7e5:t c2c3 g8f6:g g2g3 d7d5:g h2h3 f8b4:g b1a3 b4a5:g g1f3 b8a6:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g1h3 a7a5:g b1d2 f6g8:g e2e3 g7g6:g d2b1 c8b7:g g2g4 b5b4:g
+w e2e4:t e7e5 d2d3:g g7g5 g2g4:g b7b6 b2b4:g f7f5 f2f4:g
+b d2d4 d7d5:t c2c4 e7e6:t d1d2 b7b5:g g2g3 c8d7:g g1f3
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 c6b4:g f3e5 b4d3:g f1d3 a8b8:g e5g6 f8a3:g e1f1
+w e2e4:t g7g6 g1f3:g b7b6 d1e2:g d7d5 b2b4:g d5d4 e4e5:g e8d7
+b d2d4 g8f6:t b1c3 d7d5:g c1e3 h8g8:g c3a4
+b e2e4 c7c5:t d2d4 c5d4:t c2c4 e7e5:g d1d2 d8f6:g e1e2
+w e2e4:t e7e5 g1f3:t a7a6 f1c4:g g8h6 c4a6:g h8g8 b2b4:g h6f5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8f6 d1d3:g e8d7 b1d2:g a7a6 e5f6:g d7c6 f6g7:g
+w e2e4:t e7e5 g1f3:t f7f6 a2a3:g f8a3 c2c4:g c7c5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 d7d5:g d1d4 b8d7:g e2e3 e8e7:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b2c3:g h7h6 f2f4:g d7d5 e1d2:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 g7g5:g c1d2 f8h6:g b2b4 h8f8:g
+w e2e4:t c7c5 g2g3:g b8c6 d2d4:g d8a5 b2b4:g a5b4
+b e2e4 c7c5:t g2g3 e7e5:g c2c4 f8d6:g a2a3
+w e2e4:t h7h5 d2d3:g d7d5 f2f3:g h8h7
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 b7b5:g f1d3 d7d6:g f3e5 d8d7:g e5c6 d7f5:g c6a7
+w e2e4:t e7e5 d2d4:t d8f6 b2b3:g b8a6 e1e2:g f6d6 c2c4:g f8e7 d4e5:g
+w e2e4:t d7d5 f2f3:g f7f5 d1e2:g d8d6 c2c3:g d6c5 e2a6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t b2b4 c7c5:g c3b5 g7g5:g b5a3
+b d2d4 d7d5:t c2c3 g8f6:g d1a4 f6d7:g
+b d2d4 d7d5:t f2f4 f7f5:g c1d2 b8a6:g d1c1 h7h5:g g1f3 c7c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8f7 h2h4:g f6d5 h1f1:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8a6 a2a4:g c8e6 c4b5:g e6d7 f3g1:g f8e7 b2b4:g d7c6
+b e2e4 d7d5:g e4e5 h7h5:g b2b4 c8f5:g f1c4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8e7 d1a4:g a7a5 c3c4:g g8h6 a4a5:g
+b e2e4 e7e5:t f2f4 d7d5:g d1g4 b7b5:g g4c8 d5d4:g c8h3
+b d2d4 d7d5:t b1a3 c8e6:g a3b5 f7f6:g b2b3 g8h6:g b3b4 e6h3:g c1d2 b8d7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t f3h4 a7a5:g a2a4 a8a7:g h2h3 g7g6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 c4e6:g e8e7 f3g5:g d8e8 e6d5:g g8f6 c2c4:g
+b d2d4 f7f5:g c1f4 b7b5:g g1h3 g7g5:g a2a3 b5b4:g c2c4 f8h6:g
+b e2e4 c7c5:t h2h4 a7a6:g b1a3 e7e5:g a3c4 a8a7:g f2f4 f7f6:g d1h5 g7g6:g
+b e2e4 e7e5:t g1f3 b8c6:t h2h3 g8f6:g c2c3 h8g8:g a2a3 f6d5:g f1b5 d8f6:g b5f1 c6d8:g f3g5
+b e2e4 e7e5:t b1c3 f7f5:g c3a4 c7c5:g h2h3 g8f6:g a4c5 d7d5:g d1h5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g1h3 e7e6:g h3f4 d7d6:g d1g4 g7g5:g h2h3
+b e2e4 e7e5:t g1f3 d7d5:g f1b5 b8c6:g h1g1 c8f5:g b5d3 c6e7:g e4d5
+b e2e4 e7e5:t b1c3 g8f6:t f1b5 h7h6:g h2h4 g7g5:g b5d7 e8d7:g h4g5 f8d6:g g5f6 b7b6:g
+w e2e4:t e7e5 g1f3:t g8f6 c2c4:g b8c6 f1d3:g d7d6 b1c3:g f6d5 f3d4:g c6a5
+b d2d4 e7e5:x c1f4 a7a5:g b1a3 a8a6:g d1d3 f8e7:g f4g5 e7b4:g c2c3 h7h5:g
+w e2e4:t e7e5 f2f4:x f7f5 e4f5:g e5e4 a2a4:g f8a3 a4a5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c7c5 c1f4:g g7g6 c3d5:g f8g7
+w e2e4:t c7c5 g1e2:g g8h6 a2a4:g b7b5 a4b5:g h8g8 e2f4:g a7a5 h2h4:g
+w e2e4:t c7c6 b1a3:g b7b5 f1b5:g b8a6 b5a6:g c8a6 h2h4:g
+w e2e4:t e7e6 f1e2:g g8e7 c2c3:g g7g5 g1f3:g h8g8 c3c4:g e6e5 d2d4:g h7h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 d1d4:g g7g5 c1e3:g b5b4 c3c4:g f8e7 d4f6:g e7d6
+w e2e4:t c7c5 b2b4:g e7e6 c1b2:g b8a6 b4c5:g a6b8 b2c3:g g8e7 e4e5:g a7a6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t c3a4 d8e7:g f1b5 f6e4:g f3g1 h7h5:g g2g4 a7a6:g f2f4 a8a7:g d2d3
+w e2e4:t f7f5 a2a4:g f5e4 f1b5:g e4e3 g1f3:g b8c6 d2d3:g g8f6 c1e3:g f6d5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d6 f2f4:g g8f6 d1c2:g f6e4 c2e4:g b8c6
+w d2d4:t g8f6 b1d2:g a7a6 g2g3:g f6e4 g3g4:g b7b6 d2c4:g d7d5 c4e5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 d1d4:g c3b2 d4c3:g g8f6 c3c2:g b7b5 c2c6:g b2a1q
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1b3 b7b5:g f1b5 d8c7:g b5e2 f7f5:g b1c3 c7d8:g e2g4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8h4 c1g5:g f8e7 d4e5:g c6e5 d1d7:g e5d7 b2b4:g d7b8 f1b5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c4d5:g f6d7 c1g5:g f8a3 c3b5:g b7b6 e2e3:g h8f8 g2g4:g e6d5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t a7a5 f3e5:g g7g6 e5g6:g f8c5 f1b5:g c5b4 b5d7:g
+b e2e4 e7e5:t b1c3 g8f6:t c3e2 c7c6:g d2d3 h7h6:g a2a3 f8a3:g a1a2
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t f2f3 f8b4:g b1c3 b4f8:g a1b1 h7h5:g c1h6 g4f6:g b2b3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c7c5 a2a4:g d8d4 d1d4:g e4e3 h2h3:g c8f5
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f8a3:g f3d4 c6d4:g f1e2 c7c5:g
+w e2e4:t e7e5 g1f3:t c7c6 f1e2:g a7a6 e2c4:g d7d6 h1f1:g g8e7 d1e2:g c8h3
+b d2d4 d7d5:t c2c4 e7e5:g a2a4 a7a5:g b2b4 b7b6:g f2f4 e5d4:g h2h4 f8c5:g b4c5 c8b7:g
+w e2e4:t c7c6 h2h4:g a7a6 c2c4:g f7f6 d2d3:g g8h6 d1g4:g e8f7 h4h5:g h6g4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t a7a6 a2a3:g b7b6 g2g4:g f8e7 g5f6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1f4 b8a6:g f4b8 f7f5:g b8e5 d7d6:g f1c4 d6e5:g d1d5 f5e4:g
+w e2e4:t f7f5 f2f4:g e7e5 g2g4:g e8e7 f1d3:g e7f7 c2c4:g
+w d2d4:t c7c6 e2e3:g g8f6 a2a4:g f6e4 a1a3:g a7a6 d1d3:g d8c7 d3e4:g
+b e2e4 c7c5:t h2h4 h7h5:g c2c4 h8h6:g d1a4 b7b5:g f1d3 h6f6:g g1h3 g7g6:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d7 d8d7:g c2c4 d7e6:g e2e3 e6e5:g h2h3 h7h5:g
+w e2e4:t e7e5 d2d4:t f7f5 a2a3:g d7d5 f1a6:g f8a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5d6 c2c3:g c6d4 g2g4:g d4c6 c4e6:g
+w e2e4:t c7c5 a2a4:g h7h5 b1c3:g h8h6 f1b5:g b7b6 b2b3:g
+w e2e4:t h7h5 c2c4:g a7a6 f2f4:g g7g5 f4g5:g b7b6 c4c5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g e8e7 b5e2:g c8h3 f3g5:g h3f5 f2f4:g g8f6 g5h3:g c7c5
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 g8f6:g f1e2 f6h5:g
+b d2d4 d7d5:t b2b4 e7e5:g e1d2 c7c5:g d4e5 d8d6:g
+w e2e4:t c7c5 a2a4:g f7f5 g1h3:g g7g5 e4f5:g d8a5 d1h5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1a6 f8c5:g d2d3 c5d6:g h2h3 b7a6:g e1g1 f7f5:g b1a3 d6a3:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6d4 g2g4:g f8a3 e1f1:g d4b5 c3b1:g a3b4 c1g5:g f6g8 a2a4:g
+w e2e4:t f7f6 e4e5:g g7g6 b1c3:g f8g7 f1c4:g a7a5 c3e4:g g6g5
+w e2e4:t b8a6 h2h4:g f7f6 g1h3:g d7d5 g2g3:g e8f7
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7 h2h4:g d7d6 b1c3:g b8a6 b2b4:g a8b8 f3e5:g c7c6
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 h7h5:g f1b5 c6d4:g b5a6 d4e2:g a6c4
+b e2e4 e7e5:t d1f3 c7c5:g b2b3 h7h5:g g2g3 d7d5:g
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 h7h6:g d2d4 f8c5:g c1e3 c5a3:g e3h6 b7a6:g
+w d2d4:t f7f6 c2c4:g a7a5 b2b3:g b7b5 g2g4:g b5c4 c1f4:g e8f7 f4e5:g c7c5
+w d2d4:t d7d5 c2c4:t c8f5 c1e3:g c7c5 b1c3:g d8b6 g2g4:g f5d3 e3f4:g d3f5
+b d2d4 d7d5:t c2c4 e7e5:g b1d2 g8h6:g d4e5 b8d7:g a2a4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8b6 f2f4:g b4a3 h2h4:g b6b1
+w e2e4:t f7f6 d1h5:g g7g6 h5g6:g h7g6 f2f4:g g8h6 g1f3:g
+b e2e4 d7d5:g g1f3 e8d7:g f1e2 f7f6:g g2g4 d5d4:g b1a3 c7c6:g f3g5 e7e5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 f1c4:g h7h5 g1h3:g c8h3 b1a3:g d8d4 d1c2:g d4d2 e1d2:g
+b d2d4 g8f6:t g1f3 c7c5:g g2g4 f6h5:g c2c4 b7b5:g d4c5
+w e2e4:t e7e5 g1f3:t b7b5 f3g1:g f8d6 h2h3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t h2h4 c8g4:g g1f3 g4f3:g h1h2 f3e2:g f1e2 h8g8:g a2a3 f7f5:g g2g3
+b e2e4 e7e5:t b1c3 f7f6:g d1h5 e8e7:g h5g6 d7d5:g e4d5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b7b6 c2c3:g b4a3 f2f4:g h7h5 d1f3:g h8h7 f3h5:g g7g6 h5f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3d4 e5d4:g c4a6 h7h6:g d1e2 d4d3:g e2d3 f6g8:g
+w e2e4:t f7f6 g2g4:g b8a6 f1c4:g e7e6
+b e2e4 e7e5:t d1g4 h7h5:g g4g7 f7f5:g g2g4 f5g4:g g7e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b6 h1g1:g g7g5 c4f7:g e8f7 f3g5:g d8g5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f6 c3d4:g f6f5 h2h4:g f5f4 d1a4:g
+b e2e4 c7c5:t d2d3 c5c4:g c2c3 b7b6:g d3d4
+b e2e4 e7e5:t f1d3 c7c6:g h2h3 d8a5:g d3e2 f7f6:g
+b e2e4 e7e5:t g2g3 f8c5:g c2c3 d7d6:g d1a4 b7b5:g f1d3 f7f6:g
+b d2d4 e7e5:x d4e5 b8c6:t h2h4 g8f6:g b1c3 c6d4:g d1d4 f6h5:g g2g4 f8d6:g d4d6 c7d6:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f3e5 b7b6:g g2g4 a8b8:g e5c4 f6h5:g g4h5 d8e7:g e4e5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x d7d5 c4b3:g b8d7 b3d5:g f8c5 c2c3:g d7e5 d1a4:g c7c6 a4c2:g
+b d2d4 d7d5:t a2a3 g7g5:g h2h3 c8h3:g b1c3 f8h6:g g2h3 e7e5:g e1d2 e5d4:g b2b3
+b e2e4 e7e5:t d1h5 a7a5:g h5f3 d8g5:g d2d3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8f6 e4e5:g g7g6 g2g3:g f6f2 e1f2:g d4d3 g1f3:g
+w e2e4:t d7d6 b2b4:g c8e6 e1e2:g h7h5 f2f4:g e6a2 a1a2:g c7c5
+w e2e4:t g8f6 f2f4:g d7d6 d2d3:g e7e5 b1d2:g d6d5 f4e5:g a7a6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8g7 h4h5:g d7d6 f1c4:g f7f5 c4e6:g d8f6 f3g5:g b8c6
+b d2d4 d7d5:t c1e3 c8d7:g f2f4 h7h6:g e3d2 d7c8:g b2b4 g7g5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b8a6 f1a6:g g8e7 f3g1:g f7f5
+w e2e4:t e7e5 d2d4:t e5d4 g2g4:g h7h5 c1d2:g h5g4 a2a4:g h8h3 g1h3:g g8f6 h3f4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b8a6 b1a3:g g8h6 g2g3:g
+b e2e4 d7d5:g e4d5 g8f6:t d1e2 e7e5:g e2c4 b7b6:g g1f3 g7g6:g b1c3 g6g5:g h2h3 c8g4:g
+w e2e4:t e7e5 g1f3:t f7f6 b2b3:g g8e7 c2c3:g d7d5 g2g3:g b8d7 e1e2:g g7g6 e2e3:g a8b8
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g f7f6 d2d3:g c6e7 c1g5:g
+w e2e4:t e7e5 g1f3:t f8d6 b2b4:g h7h5 f3e5:g b7b5 a2a4:g f7f6 c1b2:g c7c6 f1d3:g
+b e2e4 e7e5:t g1f3 d7d5:g f1a6 h7h5:g d2d3 d8d6:g b1a3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f2f3:g c3b2 a2a3:g g7g6 b1c3:g e8e7
+w e2e4:t c7c5 b2b4:g a7a6 c2c4:g h7h6 c1b2:g f7f5 e4f5:g
+b e2e4 e7e5:t g1f3 h7h5:g d1e2 f7f6:g e2d3 e8e7:g a2a4 d7d6:g d3d6 e7d6:g
+b d2d4 d7d5:t c1g5 h7h6:g g2g3 c8d7:g g5f4 b7b5:g b1d2 g7g6:g
+w d2d4:t d7d6 b2b4:g b8a6 e2e4:g e7e5 a2a3:g c8e6 c1f4:g d8h4
+b d2d4 f7f5:g f2f4 g7g6:g g2g4 b8c6:g d1d3 e7e5:g d4e5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:g b8a6 c4b5:g c8d7
+b d2d4 f7f5:g e2e4 f5e4:t c1g5 h7h5:g d1h5 g7g6:g g5f4 h8h7:g h5h7 e4e3:g f1d3 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b6 c4f7:g e8f7 f3g5:g f7e7 c2c4:g a7a6
+w d2d4:t d7d5 c2c4:t b8d7 g1f3:g e7e6 c4d5:g g8e7 a2a4:g e6d5 d1d3:g e7g6 d3f5:g
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g b8c6 b2b4:g g8f6 b4b5:g c8h3
+b e2e4 e7e5:t d1f3 b8a6:g f3b3 d7d5:g b3f3 d5e4:g a2a3 g7g6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 f7f6:g a2a4 f6f5:g e4f5 h7h5:g g1h3 d8c7:g c1h6 c7c4:g
+w e2e4:t e7e5 g1h3:g h7h6 d2d4:g g8f6 c1h6:g a7a6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 e4e5:g g7g5 f2f4:g d4c3 f4g5:g c3b2 h2h4:g f8c5
+w e2e4:t e7e5 g1f3:t d8h4 d2d3:g h4f2 e1f2:g g8f6 b1c3:g f6e4 c3e4:g f8c5
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6e4 d1h5:t e4f6 h2h4:g f6g8 g1h3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t g7g5 c3b1:g a7a5 d1d7:g b8d7
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3g1 c8h3:g g1e2 d8f6:g e2c3 f6d6:g f1e2 h3e6:g e2b5 b8c6:g
+w e2e4:t e7e5 b1c3:t g8e7 g1f3:g b8a6 g2g3:g a6c5 f1e2:g e7c6
+w e2e4:t a7a6 g2g4:g a6a5 f2f3:g d7d5 c2c4:g c8f5 b2b3:g d5d4 g4f5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1d2 b7b5:g d2b1 c8f5:g
+b e2e4 e7e5:t d1f3 d8h4:g f1d3 c7c5:g f3h3 h7h5:g h3e6 f7e6:g b1c3
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g f7f6 f1e2:g h7h6
+w e2e4:t e7e5 g1f3:t g8h6 f3e5:g g7g5 e5f3:g
+b d2d4 d7d5:t a2a4 d8d7:g c2c4 d7d8:g c1d2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f6e4 h2h3:g f8a3 d1b3:g c8d7 e1c1:g d8g5 c1b1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 f3e5:g c6e5 a2a4:g d7d5
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 g7g5:g h2h3 g8e7:g f3h4 f8g7:g f1e2 f7f5:g h4f3 e7d5:g
+b e2e4 e7e5:t e1e2 h7h5:g g2g3 g7g5:g a2a3 f7f6:g g1f3 g8h6:g f3d4
+w e2e4:t e7e5 g1f3:t a7a6 f1a6:g f8d6 f3d4:g a8a6 b2b3:g
+w d2d4:t f7f5 g2g4:g g8f6 g4f5:g d7d5 b1c3:g b8c6 f2f4:g
+w e2e4:t e7e5 b1c3:t a7a6 g1f3:g e8e7 h2h4:g d7d5 g2g4:g g8h6 f1a6:g e7f6 c3d5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e3 f8b4:g e1e2 h7h5:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d2d4 f8b4:g b1c3 b4c3:g d1d2 c8f5:g f1d3 f5g6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 a7a5:g c2c4 g8f6:g e2h5 f6g8:g c1g5 b7b5:g h5f3 a8a7:g d1c2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t e7e5 a2a4:g d8e7 d1h5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g c7c6 g2g4:g d6d5 b5c6:g b8c6
+b e2e4 e7e5:t f1d3 g8h6:g c2c3 c7c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3g5 d4f5:g h1g1 d8e7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c8e6 c3b5:g d8d4 b2b4:g f6d5 b5c7:g d5c7 d1d3:g
+w e2e4:t e7e5 g1f3:t f7f5 f3g5:g b8c6 c2c4:g g8h6 f1d3:g c6e7
+w e2e4:t e7e5 f1d3:g d7d5 c2c4:g e8e7
+w e2e4:t c7c5 d2d4:t c5c4 g1f3:g g8h6 h2h3:g h6f5 f1d3:g f5e3
+b e2e4 d7d5:g d1h5 c8g4:g h5h7 g4e2:g a2a3 g7g5:g h7h8 b8a6:g
+b d2d4 e7e5:x a2a3 g8f6:g f2f3 b8c6:g c1d2
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 c6e7:g b2b4 b7b5:g f1d3 g7g6:g c2c3 f8h6:g
+w e2e4:t e7e5 g1f3:t f7f6 f3e5:g c7c6 d1g4:g d8c7 a2a3:g
+b e2e4 e7e5:t d1e2 a7a5:g e2f3 h7h5:g f3a3 d8f6:g f2f3 f6h4:g e1e2
+b d2d4 d7d5:t e2e3 b7b5:g c2c4 g7g6:g h2h3 c8h3:g g1f3 c7c6:g g2g3 f7f5:g b1c3
+b e2e4 e7e5:t g2g3 h7h5:g f1a6 b8c6:g c2c4 c6d4:g a2a4 d7d5:g d1f3 f8e7:g
+b d2d4 g8f6:t c2c4 c7c5:g c1e3 h7h6:g d4c5 e7e5:g e3h6 f6g8:g d1a4 b7b6:g c5c6 g7g5:g f2f3
+b d2d4 g8f6:t c2c4 e7e5:g g2g3 b7b6:g a2a4 f6g4:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8g5 d2d3:g g7g6 f3d4:g g5h6 b1c3:g
+w e2e4:t e7e5 g1f3:t f8c5 d2d3:g g8f6 b1a3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d5c4 d1d3:g b8c6 g2g4:g e6e5 d3h7:g
+b d2d4 e7e5:x d4e5 d7d6:t c1h6 a7a5:g h6d2 b8c6:g d1c1 g8f6:g c2c3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1b5 g8f6:g b1a3 h7h5:g b5a6 f6h7:g b2c3 f7f6:g e1f1
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 d1g4:g f6g8 c3c4:g e7e6 c1e3:g f8e7
+b d2d4 d7d5:t b1c3 g7g5:g d1d3 f7f5:g e2e4 g8f6:g a2a3 a7a5:g e4f5 b8a6:g
+w e2e4:t e7e5 g1f3:t d8h4 f3h4:g c7c5 f1a6:g f7f6 a6b7:g f8e7
+b e2e4 d7d5:g d1f3 d8d7:g c2c4 g8h6:g f3f4 d7d8:g c4c5 e7e5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d4 b7b6:g h2h4 a7a5:g d4e3 b6b5:g e3b3 g8f6:g b3e3 e8d7:g f3d2
+w d2d4:t d7d5 c2c4:t g7g6 h2h4:g a7a6 g1h3:g f7f6 h3g5:g c7c5 b1a3:g a8a7
+w e2e4:t a7a6 h2h4:g g8h6 h4h5:g h6g8 f2f4:g c7c6 c2c3:g
+w d2d4:t h7h6 a2a4:g c7c5 e2e3:g d8c7 a1a3:g h8h7
+b d2d4 f7f5:g e2e4 f5e4:t g1e2 e7e5:g e2f4 e8f7:g f4h3 e5d4:g e1e2
+b d2d4 d7d5:t d1d3 b8d7:g d3e3 d7f6:g e3a3 b7b6:g e1d2 e7e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 c4f7:g e8f7 b2b3:g f8a3 f3g5:g d8g5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8d6 c3b1:g d5c4 c1e3:g d6b6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8a6 f1a6:g f8a3 a6b7:g a3e7 d2d3:g e7g5 d1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c6 d8g5:g f3e5 g5g3:g e5f3 g3f2:g e1f2 b7b5:g b2b3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t a7a6 d1e2:g c7c5 c3d5:g g7g6 h2h4:g g6g5 d2d4:g f6e4 d5f6:g e4f6
+b e2e4 e7e5:t g1f3 e8e7:g b1a3 b7b5:g f3h4 b5b4:g h4g6 h7g6:g g2g3 g8f6:g f2f4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f5 h2h4:g g8f6 d2d3:g a7a5 d1f3:g f6e4
+b e2e4 c7c5:t g1f3 d7d6:t f1e2 e7e5:g e1g1 a7a5:g e2d3 h7h5:g h2h4 g8f6:g
+w e2e4:t e7e5 g1f3:t d8e7 b2b4:g e7h4 g2g4:g b7b5 f3g5:g h4h5 b1a3:g c8b7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t a7a5 f1c4:g c7c5 b1a3:g d8g5 f3g5:g
+b d2d4 d7d5:t f2f4 a7a6:g g1f3 g8f6:g c2c3
+b d2d4 f7f5:g b2b4 c7c5:g b1a3 g7g5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t b8a6 f1a6:g c8f5 a1b1:g f5g6 c3d5:g f6h5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f3h4:g b8c6 c2c3:g f8g7 d1f3:g g8f6 d2d3:g c6a5 a2a4:g h7h5
+b d2d4 d7d5:t c1h6 c7c5:g h6c1 a7a5:g e1d2 d8d6:g d4c5
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 f6e4:g b1a3 e4d2:g f1b5 b8c6:g c1d2 h7h6:g a1c1
+b d2d4 e7e5:x d4e5 b8c6:t c1h6 g7h6:g g2g3 g8e7:g d1d4 b7b5:g b2b3 d7d5:g e2e4
+w e2e4:t e7e5 g1f3:t d7d6 g2g4:g b7b6 b1a3:g c8g4
+b e2e4 e7e5:t f1e2 f8b4:g e2f3 b4f8:g f3e2 d8h4:g g1f3 h4g3:g
+b d2d4 d7d5:t b1a3 d8d7:g a1b1 f7f5:g e2e3
+w e2e4:t d7d6 f2f4:g g8f6 g2g3:g b7b5 f1d3:g e7e6 g1f3:g
+w e2e4:t e7e5 g1f3:t f7f6 f3e5:g a7a6 f1a6:g f8e7 d2d3:g a8a6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t b8d7 c3d5:g d7e5 f2f3:g f8e7 g2g3:g e5f3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t h7h5 c1e3:g g7g5 d1b3:g d7d5 f2f4:g
+w e2e4:t c7c5 b2b4:g c5b4 g2g4:g d7d6 f2f4:g g7g5
+w e2e4:t e7e5 g1f3:t b7b6 f1c4:g b6b5 c4b5:g g7g5
+w e2e4:t d7d6 a2a4:g h7h5 d1f3:g h8h6
+b e2e4 e7e5:t c2c3 d7d5:g d2d3 d8e7:g g1e2 h7h5:g
+w e2e4:t b7b5 f2f4:g f7f6 f1c4:g e7e5 c2c3:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1e3 e7e5:g a2a4 c7c5:g d1b1 b8a6:g d4e5 f6g8:g h2h4
+w e2e4:t g8h6 d2d4:g c7c5 e4e5:g h6g4 e1e2:g g4f6 d1d3:g d8c7 c2c4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 e8e7:g c1d2 d8d6:g d1c2 c8f5:g h2h3 d6f6:g h1g1 b8a6:g e5f6
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 e8e7:g e2f1 f7f5:g f1b5 c6a5:g e4f5 a8b8:g e1e2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t g2g4 e8e7:g f3e5 c6d4:g b5c4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d8h4 d1e2:g f8c5 e2b5:g c5f2 e1e2:g f2b6 f3h4:g
+w e2e4:t e7e5 f2f4:g f7f5 d1h5:g e8e7 a2a4:g h7h6 b2b4:g f5e4 h2h3:g
+b e2e4 e7e5:t c2c4 d7d5:g g1f3 d8d6:g f3d4 h7h6:g d4b5
+b e2e4 e7e5:t g1f3 g8f6:t a2a3 c7c5:g f3e5 f6e4:g e5c6 d8g5:g
+b e2e4 e7e5:t d1f3 g8f6:g f1d3 f6d5:g a2a3 h7h6:g e4d5 b7b6:g f3h5 h8h7:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 b7b6:g a2a4 c7c6:g c4f1 g7g5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d6 e4e5:g f7f6 d1d5:g c7c6 e5d6:g c8f5 d5c5:g c3c2
+w d2d4:t g8h6 b2b4:g b8a6 h2h3:g h6g8
+w e2e4:t b7b6 c2c4:g h7h5 d1f3:g b8c6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f7f6 f2f3:g f8c5 b2b4:g c5d4 c1a3:g b7b6 b1c3:g d4c5
+w e2e4:t e7e5 g1f3:t c7c5 h2h4:g d8g5 f3g5:g e8d8 g5f7:g d8e8 f2f4:g g8f6
+b e2e4 c7c5:t f2f3 a7a5:g f1b5 f7f5:g b1a3 h7h5:g
+w e2e4:t c7c6 a2a3:g f7f5 g2g4:g h7h5 a3a4:g d8a5 g4h5:g e7e6 f1e2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8e7 e3e4:g b8c6 b2b4:g e7c5 b1a3:g
+b d2d4 f7f5:g e2e4 f5e4:t f1e2 h7h5:g d1d2 b8a6:g
+w e2e4:t e7e5 d2d4:t g8f6 g1e2:g c7c6 e2c3:g d7d5 e1d2:g d5e4
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 e7e5:g d4d1 d7d6:g
+b e2e4 d7d5:g f1a6 h7h5:g e4e5 d5d4:g a6b5 b8c6:g b5c6 b7c6:g d1g4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d6 d1a4:g b8c6 a4c6:g e8e7
+w e2e4:t e7e5 d2d4:t c7c5 d4c5:g g7g5 d1d3:g g8f6 b2b3:g d8a5 d3c3:g e8d8
+w e2e4:t e7e5 d2d4:t d8h4 f1a6:g h4f4 a6f1:g e5d4 d1e2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 a2a4:g b8a6 c3c4:g a6b8 d1d4:g g8h6
+w e2e4:t g8f6 f2f3:g b8c6 b1c3:g e7e5 b2b4:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 h7h5:g e5f3 c6e5:g
+w e2e4:t g7g6 g2g4:g d7d5 e4d5:g b8c6 g4g5:g b7b6 c2c4:g c6a5 d2d4:g c7c5
+w e2e4:t b8c6 d1g4:g c6a5 d2d3:g d7d6 g4h3:g h7h5 h3h5:g g8f6 h5h8:g a5c4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3h4 c6a5:g b1c3 c7c5:g b5f1 c5c4:g b2b3 f8b4:g e1e2
+w d2d4:t d7d5 e2e3:g c7c5 e1d2:g c8f5 d4c5:g f5g6 f1b5:g b8d7
+w e2e4:t e7e5 f2f4:x g8h6 e1f2:g d8g5 f4g5:g e8d8 a2a4:g b7b5 b2b4:g h6f5 g1f3:g
+b d2d4 d7d5:t c2c4 b7b5:g c1g5 c8e6:g f2f3
+w e2e4:t d7d5 e4d5:g c8d7 d2d4:g c7c5 a2a4:g d7c8 b1a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t f7f6 f3h4:g e7b4 c2c3:g
+w d2d4:t d7d5 e2e4:x g8f6 d1d3:g e7e6 c1e3:g b8d7 c2c3:g d5e4
+w e2e4:t g8h6 c2c4:g b7b6 g2g3:g b8a6 f1g2:g c7c6 g3g4:g
+b d2d4 g8f6:t c2c4 c7c5:g a2a3 b8a6:g a1a2 b7b5:g g1f3 d7d5:g h1g1
+b e2e4 e7e5:t g1h3 d7d6:g b2b3 f8e7:g f1d3 c8h3:g
+w e2e4:t b8a6 d2d4:g a6c5 b2b3:g g8h6 d1h5:g c5e6 f1d3:g h8g8 c1h6:g e6g5
+b e2e4 e7e5:t g1f3 b8c6:t h2h3 f7f5:g h1h2 h7h6:g f1c4 c6b4:g c4f7 e8f7:g
+b d2d4 d7d5:t c2c4 e7e5:g g2g4 e8e7:g d1d2 f7f6:g g4g5 d8e8:g e1d1 c8f5:g d4e5
+b e2e4 e7e5:t d1e2 c7c6:g e1d1 e8e7:g e2c4 d7d5:g d2d4 e7e6:g c4d5 d8d5:g
+w e2e4:t e7e5 g1f3:g d8g5 d2d4:g g5e3 c1e3:g e5d4 f3d2:g
+w e2e4:t f7f5 f2f4:g c7c5 d1f3:g a7a5 f1d3:g d7d5 e1e2:g h7h5 f3g4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 h7h5:g d5d6 c7d6:g f1a6 h8h6:g
+w e2e4:t d7d6 g1h3:g c8d7 a2a4:g f7f6 c2c4:g
+b d2d4 e7e5:x f2f4 f8c5:g d4c5 d8h4:g e1d2 h4e7:g f4e5 e7d6:g c5d6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d5 d1d3:g c8f5 d3e2:g f5g4 e2g4:g e7e5 h2h4:g
+w e2e4:t e7e5 d2d4:t g8f6 h2h4:g e5d4 d1d4:g d7d5 g2g4:g c8d7 e4d5:g b7b5 d4e5:g f8e7
+b e2e4 e7e5:t g1f3 g8f6:t e1e2 e8e7:g f3d4 c7c5:g d4f3 b8c6:g b1c3 c6b4:g c3d5
+b d2d4 d7d5:t g2g4 c8g4:g g1f3 d8c8:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d6 g1f3:g b8a6 f1b5:g
+w e2e4:t e7e5 g1f3:t c7c5 f1a6:g b7a6 g2g4:g f7f6 f3g1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 c4d5:g c8g4 d2d4:g c6b4 e1e2:g f8c5 h1f1:g g8e7
+b d2d4 g8f6:t e2e3 a7a5:g g2g4 c7c5:g a2a4 f6h5:g
+b d2d4 f7f5:g d4d5 g7g5:g a2a4 e7e6:g b1d2 h7h6:g g2g3 g8f6:g a1a2 c7c5:g
+b d2d4 e7e5:x c1g5 f8c5:g a2a3 h7h6:g d4e5 c5f2:g e1f2 b7b5:g d1d3 h8h7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c4d5 b8a6:g e2e3 f6e4:g d1d3
+b e2e4 c7c5:t d2d4 c5d4:t b2b4 f7f5:g f2f3 d7d5:g f1b5 e8f7:g c1d2
+w e2e4:t h7h6 c2c3:g c7c5 f1d3:g a7a5
+b d2d4 d7d5:t b2b3 f7f5:g e2e3 h7h6:g c2c3 c7c6:g f2f4 g7g5:g
+b e2e4 c7c5:t f1a6 e7e5:g g1e2 c5c4:g e1f1 f8e7:g f1g1 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 g7g6:g f1d3 c6b4:g d3f1 d8e7:g a3b4 b7b5:g f1b5
+b d2d4 e7e5:x d4e5 d7d6:t f2f4 c8g4:g h2h4 g4d7:g b2b3 d8c8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t e7e5 b1d2:g f7f6 h2h4:g d4c3 d2b3:g f8e7 a2a4:g h7h6 d1h5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e4 f8e7:g f1d3 f7f5:g g1f3 g4h2:g b1c3 a7a5:g f3h2 d7d5:g c1e3
+b e2e4 e7e5:t b2b4 f8b4:g f2f4 h7h5:g c2c3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1c2 e7e6:g b2b3 f8b4:g e1e2 d8g5:g c1b2 g8h6:g
+b e2e4 e7e5:t b2b3 d8g5:g d1g4 g8h6:g g4e6 d7e6:g a2a4 f8d6:g b3b4 d6b4:g
+b d2d4 g8f6:t e2e3 f6d5:g f1d3 h7h5:g d3h7
+b d2d4 d7d5:t d1d3 f7f5:g d3f5 c8d7:g c1f4 c7c5:g f5e5 d7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 h2h3:g c6e7 b2b3:g c7c6 g2g3:g
+w d2d4:t d7d5 c2c4:t b8c6 f2f4:g c8f5 c1e3:g f5b1 e3d2:g d8d6
+w e2e4:t e7e5 b1c3:t g8h6 g1h3:g e8e7 c3b5:g f7f6 b2b4:g e7f7 b5c7:g f7g6 h3f4:g g6f7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 d2d4:g f8d6 c2c3:g d6e7 f3g5:g d7d5 c1f4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t c6d4 f3e5:g d4b5 h2h3:g b5a3 d1f3:g b7b6 f3d1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 e1e2:g d7d5 h1f1:g g8h6
+w e2e4:t b7b5 d1h5:g a7a6 h5h7:g g7g5 h7f5:g a6a5 f2f4:g
+b d2d4 e7e5:x d4e5 b8c6:t a2a4 e8e7:g e2e3 b7b6:g g1f3 c8a6:g d1d7 e7d7:g c1d2 d8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 a2a3:g h8h7 d2d4:g g8f6 c4f7:g e8f7
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 e5f4:g f1b5 d8d7:g b5d7 e8d7:g g2g4
+b e2e4 e7e5:t f1d3 b7b6:g c2c3 b8a6:g d1c2 f8d6:g
+b e2e4 e7e5:t f1a6 d8f6:g g1e2 b7b6:g a2a4
+b d2d4 e7e5:x d1d2 a7a6:g d4e5 f8c5:g b1c3 c5a3:g c3b1
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c6 c4d5:g d8b6 d1c1:g f6d5 c1c2:g d5f6 f2f4:g h8g8 g5f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a6 c4b5:g f8b4 f3h4:g d7d5 b5c6:g d8d7 e1e2:g
+w e2e4:t e7e5 b1c3:t d7d6 d1h5:g g8f6 f1d3:g e8d7 a2a4:g
+b d2d4 d7d5:t d1d3 e7e6:g h2h4 b8c6:g c1g5 c6d4:g e2e4 f8b4:g c2c3 f7f5:g
+b e2e4 e7e5:t f1d3 f7f5:g h2h3 f8b4:g c2c3 a7a6:g
+b e2e4 c7c5:t g1e2 b8c6:g h1g1 h7h6:g b2b3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1b5 b8d7:g c2c3 f7f6:g b5d7 e8d7:g b1a3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t a2a4 d7d5:g b5c4 b7b5:g c4a2 f8c5:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1h3 e6d5:g f1e2 e8e7:g h3g5 f6d7:g a2a3
+w e2e4:t d7d6 a2a4:g c7c5 g2g3:g b8d7 d1f3:g f7f5 a4a5:g d8b6 f1c4:g f5e4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4e2:g d8g5 f3e5:g
+b d2d4 d7d5:t f2f3 f7f6:g b1c3 b7b5:g e1f2 h7h6:g
+b e2e4 d7d5:g e4d5 g8f6:t d1f3 f6d5:g f3h5 g7g5:g c2c3 h8g8:g g2g4 f8g7:g
+b d2d4 g8f6:t g1f3 a7a6:g h2h4 a8a7:g e2e4 b7b5:g d1d3 d7d6:g
+w e2e4:t e7e5 g1f3:t f8d6 g2g4:g g8e7 b2b4:g
+b d2d4 f7f5:g g1f3 c7c5:g b1a3 b7b5:g c1f4 b8a6:g f4d2 d7d6:g d2a5
+b d2d4 f7f5:g e2e4 f5e4:t c1g5 g8f6:g d4d5 d7d6:g g1e2 c8d7:g g5e3 b8a6:g d1d3 f6h5:g e3g5
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 e7e5:g b1c3 d4d3:g h5f7 e8f7:g c3b1 b8a6:g c1f4 e5f4:g b1a3
+w d2d4:t d7d5 c2c4:t g8f6 c1g5:g e7e6 d1a4:g c7c6 e2e4:g f8b4 b1d2:g
+b d2d4 g8f6:t g1f3 c7c5:g c2c4 d8a5:g c1d2 a5d2:g b1d2 c5d4:g e2e3 d7d5:g
+w e2e4:t f7f5 f2f4:g g8f6 b2b4:g f6g8 d2d4:g c7c6 f1c4:g d7d6
+b d2d4 g8f6:t d1d2 e7e6:g d4d5 f8a3:g d2f4 e6d5:g e1d2 e8f8:g f4g3 a7a5:g f2f4
+b d2d4 e7e5:x g1f3 f8b4:g d1d2 e5d4:g d2b4 b7b6:g b4c5 g8h6:g
+w e2e4:t c7c5 d2d4:t g8f6 g2g3:g f6g4 h2h4:g h7h6 f2f3:g b7b6 b1a3:g
+w e2e4:t e7e5 g1f3:t f8d6 h2h3:g d6a3 f1b5:g b7b6 c2c4:g c8a6 d1b3:g
+w d2d4:t e7e6 c2c4:g g8f6 f2f4:g b7b6 d1d2:g
+b d2d4 e7e5:x d4e5 f8d6:g c1e3 b7b5:g f2f4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e3 g4e5:g f1e2 f7f6:g e1f1 f8c5:g d1c2 e8f7:g c2f5
+w e2e4:t e7e5 g1f3:t f7f6 a2a3:g d7d5 d1e2:g b8a6
+b d2d4 e7e5:x b1a3 d8g5:g c1g5 g7g6:g d4e5
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f8c5:g d2d3 a8b8:g d1d2 c5d6:g h1g1 c6e7:g d2f4 a7a6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 g1e2:g d8b6 e4d5:g c8e6
+b e2e4 c7c5:t g1f3 e7e5:g f3d4 d7d5:g f2f4 c8f5:g b2b3 c5d4:g h1g1
+b e2e4 d7d5:g d2d3 h7h5:g d1h5 b7b5:g g1f3 e7e5:g h5f5 g8e7:g f5e5
+w e2e4:t e7e5 h2h4:g g7g5 g1f3:g g8e7 f3g5:g d7d5 b2b4:g e7g6
+w e2e4:t c7c5 d2d4:t a7a5 d4c5:g g7g6 d1d7:g b8d7 b2b3:g d8c7 g2g4:g c7d6 f1g2:g d6c5
+w e2e4:t c7c5 d2d4:t b7b6 a2a4:g e7e5 h2h4:g a7a5 b2b4:g
+w e2e4:t e7e5 d2d4:t f8e7 c1g5:g b7b6 b1c3:g f7f5 f2f3:g g7g6 g1e2:g
+b e2e4 e7e5:t g1f3 g8h6:g e1e2 g7g5:g h2h3 f7f5:g a2a3 f8d6:g e2e3
+b e2e4 c7c5:t g1f3 d7d6:t f3e5 h7h6:g e5c4 b7b6:g c2c3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 c4b5:g e8e7 a2a4:g g4f3 g2f3:g h7h5
+b e2e4 e7e5:t f1c4 b8c6:g c4f1 d8h4:g e1e2 b7b5:g b2b3 b5b4:g g2g3 h4h2:g
+w e2e4:t e7e5 g1f3:t d8g5 g2g3:g g5h6 f1a6:g h6h2 a6e2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f3d4:g h7h5 c2c4:g c7c6 a2a4:g f4f3 d4f3:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 a7a5:g f3d4 h7h5:g d2d3
+w e2e4:t d7d6 f2f4:g c8g4 h2h4:g g7g6 f4f5:g g4d1 c2c3:g b7b5 c3c4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 b7b5:g f1b5 c7c6:g a2a4
+w e2e4:t d7d5 f1d3:g f7f6 d1h5:g g7g6 h5d5:g c7c5 d3b5:g c8d7 b5e2:g d7c8
+b d2d4 g8f6:t c2c4 e7e5:g d1d2 f8e7:g e2e3 e8f8:g d2a5 f6h5:g e3e4
+w e2e4:t b7b6 d1h5:g a7a6 h5g4:g c8b7 g4g5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1f4 d8a5:g b1c3 a5b4:g d1d4 b4b2:g c3b1 b2b4:g b1d2 b4d4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d3 d8a5:g d3c3 b7b6:g c1f4 a5a4:g f4b8 d4d3:g
+b d2d4 e7e5:x d4e5 d7d6:t d1d3 g7g5:g d3b3 c7c6:g c2c3 d6e5:g
+w e2e4:t e7e5 g1f3:t b7b5 h2h3:g c8b7 f3d4:g d8g5 f1b5:g g5g2
+b d2d4 f7f5:g g2g3 b8a6:g c1g5 a6c5:g g5e3 h7h6:g e3f4
+b d2d4 g8f6:t c2c4 e7e5:g d1d3 c7c6:g f2f4 d8c7:g
+b e2e4 c7c5:t e4e5 f7f5:g b1a3 g8f6:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t a7a6 c1d2:g c8h3 f2f4:g f7f6
+w e2e4:t c7c6 g1e2:g f7f5 e2d4:g g8h6 d4b5:g h6g4 f1e2:g g4h2
+w e2e4:t e7e5 g1e2:g d8f6 e2c3:g f8b4 h1g1:g b4c3 f2f3:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g e2e3 d7d6:g f3d2 d6e5:g d2c4 g7g5:g b2b4 e7b4:g
+b d2d4 g8f6:t e2e3 b8c6:g g1f3 h8g8:g f3d2 b7b5:g d1f3 f6g4:g
+b d2d4 g8f6:t c2c4 c7c5:g f2f4 d8b6:g f4f5 h7h6:g b1c3 b6b2:g c3e4
+w e2e4:t e7e5 g1f3:t d8g5 c2c3:g g5d8 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 d1e2:g g8e7 d2d3:g e7d5 f3e5:g c6d4 c2c4:g f7f5
+b e2e4 c7c5:t b1c3 b7b5:g c3e2 f7f6:g b2b4 d7d5:g b4c5 c8d7:g e2g3 b5b4:g e1e2
+w d2d4:t b8a6 h2h4:g d7d6 d1d3:g c8g4 d3h7:g h8h7 c2c3:g h7h5 a2a3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a4:g b8c6 c2c4:g c6a5 c4c5:g f7f5
+w e2e4:t c7c6 e4e5:g d8b6 b1c3:g b6c5 e5e6:g b7b6
+b e2e4 e7e5:t g1e2 f8a3:g c2c3 a3e7:g e2g1 e7d6:g d1g4
+b d2d4 g8f6:t c1d2 c7c6:g b2b4 d7d5:g b1c3 e8d7:g d2h6 g7h6:g
+b e2e4 e7e5:t g1f3 g7g5:g g2g3 f8d6:g b2b3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t g2g3 f8c5:g c2c3 d4d3:g d1d3 b8a6:g d3d4 c5d6:g g3g4
+b e2e4 e7e5:t g1f3 d7d5:g d2d3 d8f6:g b2b4 f6f3:g h2h3 b8c6:g e4d5 f3e4:g d3e4 f8c5:g
+b e2e4 e7e5:t b1c3 g8f6:t c3d5 g7g5:g f2f3 f6d5:g g1h3 f8b4:g a2a4 e8f8:g d1e2 b7b5:g
+b e2e4 c7c5:t d1f3 e7e6:g g1h3 g7g6:g b1a3 f7f5:g a3b1
+w e2e4:t a7a5 f1c4:g b7b5 d1e2:g h7h6 d2d3:g a8a7
+w e2e4:t c7c5 d2d4:t c5d4 h2h4:g f7f6 c1e3:g
+b e2e4 e7e5:t c2c4 d7d5:g c4d5 f7f5:g h2h3 f8c5:g e4f5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t g1f3 g4h2:g c1f4 a7a5:g g2g3
+w e2e4:t c7c6 f2f4:g a7a5 g1h3:g d7d5 g2g4:g
+w d2d4:t d7d5 e2e4:x e7e5 a2a3:g d5e4 b1c3:g f8a3 d4e5:g g8e7 f2f4:g
+b e2e4 e7e5:t g1f3 g7g5:g f1d3 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 e1g1:g d8e7 b2b4:g g7g5 c4d3:g e7d8
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 g7g5:g f1b5 e7e5:g g1h3 h7h5:g d4a7 e8e7:g a7a8 e7d6:g
+b e2e4 e7e5:t g1h3 d8h4:g d1g4 b7b5:g g4g3 h7h5:g
+b e2e4 e7e5:t f2f4 d7d5:g d2d3 f8b4:g d1d2 d8h4:g e1e2 h4f4:g d2e3 f7f5:g
+b e2e4 d7d5:g f2f3 a7a5:g c2c3 d8d7:g d2d3 d7a4:g c1h6 a4a3:g e4d5
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f7f6 b2b3:g e8e7 e4d5:g d8e8 f3e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f3d4:g d8h4 b2b4:g g8e7 d1f3:g h4f2 e1f2:g h8g8 h2h4:g
+w e2e4:t e7e5 b1c3:t b8c6 b2b4:g f7f5 f1c4:g c6e7 d1f3:g e7d5 a2a4:g d5e3
+w e2e4:t e7e5 d1g4:g f8a3 g4e6:g e8f8 e6e8:g f8e8 f1c4:g
+w d2d4:t b8c6 g2g4:g c6d4 e2e3:g c7c5 d1d3:g d7d6 c2c4:g g8f6 f2f4:g c8g4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8h3 d4d5:g h3e6 f1b5:g b8c6 a2a4:g b7b6
+w d2d4:t d7d5 c2c4:t b7b5 c4d5:g c8b7 c1e3:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 e8e7:g c3d5 f6d5:g b5a6 f7f6:g e4d5 c6d4:g
+w e2e4:t c7c5 d2d3:g h7h5 c2c4:g b8a6 d1h5:g a6c7 e1e2:g a8b8 h5f7:g e8f7
+b e2e4 c7c5:t b1c3 h7h5:g d2d4 f7f5:g d1e2 g8h6:g
+w e2e4:t e7e5 f2f4:x d7d5 f4e5:g d5e4 c2c3:g f8d6 e1f2:g d6e5 d2d3:g e4e3 f2f3:g
+b e2e4 e7e5:t d1g4 b7b5:g g4f3 g8f6:g f1b5 c7c6:g f3c3 f8c5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3a4 b8c6:g c1f4 d7d5:g f1d3 c6d4:g e1d2 c8e6:g d1f3 b7b5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t a7a5 b1c3:g g7g5 c3b1:g d8f6 g2g4:g f6d6 c1g5:g c6a7 a2a3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1c3 e8f8:g g2g4 d6h2:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b8c6 a2a4:g g7g5 f3g5:g b7b6
+b e2e4 c7c5:t g1f3 c5c4:g b2b3 a7a5:g d2d3 g7g5:g h2h4
+b e2e4 c7c5:t d1e2 g8h6:g a2a4 b7b6:g a1a2 e7e5:g e2g4 g7g5:g g4g5 h6f5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8c5 f3e5:g d8h4 e5d7:g c5b4 c1d2:g c6a5
+w e2e4:t e7e5 g1f3:t b8c6 h1g1:g g8f6 c2c4:g f8e7 c4c5:g e7c5 a2a4:g e8e7 d1e2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6 c3d4:g h7h6 h2h4:g f8d6 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8a3 f3d4:g d8h4 b2b4:g f7f6 f1c4:g g8h6 d4b3:g
+w e2e4:t b7b5 g1f3:g d7d5 d2d3:g e7e5 d1d2:g f8c5 e4d5:g c5d6 c2c4:g d6e7
+b d2d4 g8f6:t c2c4 c7c5:g e2e4 d8a5:g e1e2 f6d5:g e2d3 a5e1:g g1f3 e1f1:g
+w e2e4:t c7c5 b2b4:g g7g6 f1a6:g d8a5 b4c5:g
+b d2d4 g8f6:t c1e3 c7c5:g h2h3 c5d4:g b1c3 d7d6:g
+w e2e4:t e7e5 g1f3:t b7b5 h1g1:g d7d5 f3d4:g b8c6 f1d3:g f8b4 d3b5:g b4f8 b5e2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 c3d4:g g8h6 f1b5:g b8c6 b1c3:g a8b8 e4d5:g d8g5 f2f3:g
+b e2e4 e7e5:t a2a3 a7a5:g b1c3 d8g5:g h2h3 f8c5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g b7b6 c4f7:g e8f7 e1f1:g
+b d2d4 g8f6:t c2c4 c7c5:g g2g4 d7d6:g c1d2 c8d7:g e2e4 e7e6:g
+b e2e4 e7e5:t c2c3 b8a6:g d2d3 a6c5:g c1f4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t d5d4 f3d4:g e5d4 e1e2:g d8d5
+w e2e4:t e7e6 d1e2:g c7c6 c2c4:g g8e7
+b e2e4 e7e5:t b2b3 b7b5:g d1e2 g8e7:g e2c4 c7c6:g c4b5
+w d2d4:t f7f5 c2c4:g g7g5 g1h3:g e8f7 h3g5:g f7f6 g5h7:g h8h7 f2f3:g
+b e2e4 e7e5:t g2g3 h7h6:g b1a3 d8g5:g g1f3 b8c6:g e1e2 f8a3:g f3g5 f7f6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1a3 f8d6:g c1h6 c8e6:g d1d4 e6g4:g a1b1 d8e7:g f2f3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t c2c3 a7a5:g f3h4 d8f6:g e1f1
+b e2e4 c7c5:t f1d3 f7f5:g b2b4 f5f4:g e4e5 g8h6:g c1a3 b8c6:g d3h7 d8c7:g
+w e2e4:t c7c5 f1a6:g f7f5 c2c4:g b8a6 a2a4:g a6c7 b1c3:g
+b e2e4 d7d5:g e4d5 g8f6:t g1h3 c8f5:g f1b5 f5d7:g d2d4 h7h6:g f2f3
+b e2e4 e7e5:t f1d3 b8c6:g g1f3 c6d4:g f3d4 d7d5:g d4f5 f8b4:g f5d6 c7d6:g d3f1
+w e2e4:t c7c5 d2d4:t g7g6 f1a6:g b7b6 a6c8:g f8g7 g2g4:g g7d4 b2b3:g d8c8 h2h4:g
+w e2e4:t e7e5 g1f3:t g8e7 f3g1:g a7a6 a2a4:g e7d5 f1a6:g a8a7 d2d4:g b7a6
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g7g5:g c3e4 d7d6:g c1g5 h7h5:g g5c1 c7c5:g f1e2 h5h4:g e4d6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g h2h4 e8d7:g b2b3 f8a3:g f1b5 d7d6:g d1h5 a3c1:g
+w e2e4:t e7e5 b1c3:t f8c5 g1e2:g h7h6 b2b4:g c7c6
+w e2e4:t d7d5 c2c3:g d5e4 f1a6:g e4e3 a6d3:g f7f5
+w d2d4:t b8a6 d1d3:g d7d6 d3b5:g d8d7 b5d7:g e8d7
+b e2e4 e7e5:t d2d4 h7h5:g g1h3 d8h4:g d1d2 h4g3:g h3f4 g3e3:g e1d1 f8a3:g d2b4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1h5 c3c2:g h5c5 d8a5:g c5c3
+b e2e4 c7c5:t f1b5 a7a6:g g2g4 d8a5:g g1f3 f7f6:g
+w e2e4:t e7e5 c2c4:g d8e7 e1e2:g h7h6 b2b4:g e7d6
+b d2d4 d7d5:t c2c4 e7e6:t c4d5 e8d7:g d5e6 d7d6:g
+b e2e4 e7e5:t g1f3 g8f6:t h1g1 h7h5:g f3d4 c7c5:g b1a3
+w d2d4:t d7d5 c2c4:t f7f5 c4d5:g d8d5 a2a4:g d5a5 b1c3:g h7h6 g2g4:g g8f6 g4f5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3d5 e7e5:g g1h3 h7h6:g f1b5 g7g5:g e1g1
+w e2e4:t e7e5 c2c4:g b8c6 g2g3:g f8e7 d1e2:g d7d5 f1h3:g c8f5 c4d5:g
+b e2e4 e7e5:t f2f4 b7b5:g a2a4 g7g5:g d2d4 c8a6:g f4g5 d8g5:g d1d3 g5d2:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8d6 f2f4:g d6a3 f4e5:g f6e4 c4f7:g e8f7 h2h4:g a3b4 d2d4:g
+w e2e4:t d7d6 d2d4:g e8d7 g1f3:g e7e6 c2c4:g h7h6 g2g4:g h8h7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 e8d7:g g1h3 d7c6:g h3g5 g8f6:g g5e6 h7h5:g g2g4
+w e2e4:t e7e5 b1c3:t a7a6 f1e2:g c7c5 h2h3:g
+w e2e4:t e7e5 g1f3:t d7d5 f3g5:g g8e7 f2f4:g e7c6 a2a4:g f8b4 h2h4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8d7 c4f7:g e8f7 h1g1:g d7c5 e1e2:g a7a5 g1f1:g c5a4 d2d3:g
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 d8a5:g e1f1 f7f5:g c1e3 f5e4:g d1c1 a5e1:g c1e1
+w e2e4:t h7h5 d1h5:g d7d6 c2c4:g a7a6 b2b4:g
+w e2e4:t d7d5 f2f4:g b8a6 a2a4:g g8f6 e1f2:g d8d7 b2b4:g d7d8
+w d2d4:t d7d5 c2c4:t e8d7 b1d2:g b8c6 e2e3:g c6b4 d1g4:g d7d6
+w e2e4:t e7e5 g1f3:t a7a6 f1c4:g g7g5 e1e2:g f8g7 f3g5:g g7h6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t h2h3 c7c5:g d1d7 d8d7:g a2a4 d7a4:g c1e3 a4a5:g b1c3 b7b6:g
+w d2d4:t d7d5 c2c4:t c7c6 g2g3:g g8h6 d1d3:g c8g4 d3d2:g g4e6 c4d5:g b8d7 d2d1:g
+w e2e4:t c7c5 g1f3:g d8c7 e1e2:g c7c6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t d1d3 b8c6:g c2c4 a8b8:g d3f5 e7e5:g
+b e2e4 c7c5:t d1f3 d8c7:g b2b3 g7g6:g f1e2
+w d2d4:t d7d5 c2c4:t f7f5 c4c5:g c7c6 f2f4:g g7g6 g1h3:g b8d7 h3g1:g g8h6
+w e2e4:t c7c5 g1h3:g g7g5 b1c3:g b8c6 h3g5:g
+b e2e4 d7d5:g f1d3 d5d4:g a2a4 c7c5:g g1f3 c8g4:g f3d4 d8c8:g d1f3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g8e7 c4f1:g b8c6 d1d7:g e8d7 c1h6:g c3b2
+w e2e4:t c7c5 d2d4:t c5c4 d4d5:g h7h5 d1h5:g g8f6 b1d2:g f6d5 h5h3:g h8h5 e4d5:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d2 h7h5:g f1c4 g7g5:g h2h4 f7f5:g g1f3 d4d3:g
+b d2d4 f7f5:g b2b4 a7a6:g c2c3 f5f4:g a2a3 f4f3:g c1e3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 a7a6:g b1d2 c8f5:g d2b1 f5d3:g
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 d4d3:g c2c4 d3d2:g
+w e2e4:t e7e5 f2f4:g c7c5 b2b4:g e5f4 b4c5:g d7d5 g1e2:g d8g5
+w e2e4:t c7c5 d2d4:t g8f6 f1e2:g b7b6 d4d5:g h7h5 c1g5:g g7g6 h2h4:g
+w e2e4:t e7e5 d2d4:g f8c5 d4c5:g d7d5 d1d3:g f7f5 d3b3:g b7b6
+b e2e4 e7e5:t g1f3 d7d5:g a2a4 d5e4:g d2d4 b7b6:g f1d3 e5d4:g c1d2 f8e7:g b1a3
+w e2e4:t e7e6 b1c3:g g8h6 g1h3:g f8c5 f2f4:g d7d5 f1b5:g c8d7 b5a6:g
+w e2e4:t a7a5 d2d4:g c7c5 f1e2:g d7d5 e2f3:g c8d7 d4c5:g d7b5
+b e2e4 e7e5:t d2d3 f8e7:g b1a3 b8a6:g c1h6 g7h6:g
+b e2e4 c7c5:t d2d4 c5d4:t h2h4 f7f5:g d1d4 h7h6:g d4d7 c8d7:g b1a3 g8f6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 e4f5:g b7b6 d2d4:g g8f6 h2h4:g a7a6
+b d2d4 g8f6:t c2c4 c7c5:g c1g5 b8a6:g a2a4 b7b5:g g5f4 c5d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f3g1:g g8f6 b1c3:g f6g4 a2a3:g a7a5 d1g4:g
+w e2e4:t e7e5 b2b4:g f8b4 f2f3:g b4e7
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 c8f5:g f2f3 c7c5:g b2b3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x g8e7 f3d4:g e7f5 e4f5:g b8c6
+b e2e4 e7e5:t g2g3 d7d5:g a2a4 c8f5:g f1a6 f5e4:g g1e2 e4f5:g
+b e2e4 e7e5:t d1g4 c7c6:g f1a6 g7g5:g d2d4 c6c5:g e1f1 g8f6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x f8e7 f3g5:g d7d6 c4d5:g e7f8 d5b7:g f8h6 d2d4:g h6g7
+w e2e4:t g8f6 a2a4:g d7d5 e4d5:g e8d7
+w e2e4:t e7e5 g1f3:t d7d6 f1d3:g a7a5 a2a4:g b8c6
+w e2e4:t e7e5 c2c4:g f8c5 f1d3:g c5f2 e1f2:g c7c5 d1b3:g d8f6 f2e3:g g7g6
+b d2d4 f7f5:g e2e4 f5e4:t f1e2 e4e3:g e2f3 c7c6:g c1d2 b8a6:g d2b4
+w e2e4:t c7c6 d1e2:g d8c7 a2a4:g c7f4 e2h5:g f4d2 b1d2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t f2f3 b7b5:g e2e4 c8d7:g c4b5 d7e6:g g1e2 c7c6:g d1d3 d8c7:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8a6 c4f1:g c8e6 f1a6:g g8e7 g2g4:g c7c6
+w e2e4:t c7c5 c2c4:g g8f6 b1c3:g h8g8 c3d5:g d7d6
+w e2e4:t e7e6 f1e2:g c7c5 c2c4:g d7d5 h2h4:g g7g5 b2b4:g c8d7 e2h5:g b8a6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g5 c4d5:g g8h6 a2a4:g
+b d2d4 d7d5:t a2a3 f7f6:g d1d3 b7b5:g c1d2 c8d7:g
+w e2e4:t e7e5 f2f3:g f8b4 c2c4:g b7b5 g1h3:g b4d2 d1d2:g a7a5 d2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 e1g1:g c5f2 f1f2:g g8f6
+w e2e4:t e7e5 g1f3:t d8h4 b2b4:g e8e7 f1b5:g a7a5
+b d2d4 d7d5:t c1f4 e7e5:g g2g3 f8b4:g b1c3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 d1g4:g b8a6 g4g3:g
+b e2e4 c7c5:t d2d4 c5d4:t e1d2 e7e5:g d1f3 d8g5:g d2d3 d7d5:g c2c4 g5c1:g b1d2 h7h6:g
+w e2e4:t e7e5 g1f3:t d8f6 f1d3:g f6e7 f3e5:g e7d6 e5f7:g d6d5 f7h8:g f8c5
+w e2e4:t e7e5 d1g4:g c7c5 g4e6:g f8e7 e6d6:g g7g6 b1a3:g d8b6
+b e2e4 e7e5:t g1h3 d8f6:g f1a6 e8e7:g a6b7 a7a5:g b2b3 f6d6:g h3g5 f7f5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1a3 g4f6:g e5e6 f6g4:g d1d5 b8c6:g c1e3 a8b8:g
+w e2e4:t e7e5 f2f4:x d8f6 f4e5:g f6e7 f1a6:g e7h4 g2g3:g h4h2 h1h2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 c4f7:g e8f7 h1g1:g f6f5 e1e2:g f8a3 f3e5:g f7f6
+w d2d4:t d7d5 c2c4:t c8g4 c1e3:g g4f3 g2g3:g b8d7 d1c1:g f3e4 e1d1:g e4h1
+b e2e4 e7e5:t g2g4 f8e7:g f1a6 c7c5:g e1f1 b7a6:g c2c4 e7d6:g g1e2
+b e2e4 e7e5:t c2c3 d8e7:g c3c4 f7f6:g a2a3 e7e6:g
+w e2e4:t c7c5 d2d4:t b7b6 d4c5:g d7d6 c1e3:g g8h6 c5b6:g e7e6 f1e2:g
+w e2e4:t e7e5 f2f4:x f7f5 d1h5:g e8e7 h5e8:g e7d6 e8f8:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t c7c5 d1f3:g f6d5 f3f6:g g7f6 c4d3:g c5c4 a1b1:g f8g7 b2b4:g
+b e2e4 c7c5:t f1a6 c5c4:g d1g4 b7b5:g f2f4 e7e6:g g4h5 f8c5:g h5f7 e8f7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t d8d4 d1d4:g g7g6 f1b5:g c7c6 d4c5:g g8f6 c5d5:g c8d7
+w e2e4:t e7e5 g1f3:t c7c5 f1b5:g e8e7 c2c4:g b8c6 d1c2:g e7f6 e1e2:g f6e6 b1c3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8e6 c1e3:g d8d4 e3g5:g e8d7 c3d5:g d4c5 d5c3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8e7 f1b5:g h7h6 g2g3:g f7f5 d2d4:g e7c5 c3c4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b7b5 f1b5:g h7h6 h4g5:g h6h5
+w e2e4:t e7e5 g1f3:t f8d6 c2c3:g d8h4 f3e5:g g7g6 d2d4:g d6a3 e5g6:g h7g6 c1g5:g
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 g7g5:g c4f7 e8f7:g d1f3 g8f6:g f3b3 d7d5:g
+b e2e4 e7e5:t d1f3 b7b5:g f3g4 f8c5:g g4d7 c8d7:g g1h3
+w e2e4:t e7e5 f2f4:x f8c5 f4e5:g g8h6 c2c4:g c5a3 b2a3:g e8e7 d2d4:g
+w e2e4:t c7c5 d2d4:t b8c6 b2b4:g a7a5 h2h4:g b7b6 b4c5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 g1e2:g h7h6 d1d6:g f8e7
+w e2e4:t e7e5 d2d4:t g8h6 d4e5:g h8g8 d1d2:g d8h4 d2d7:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8h6 a2a4:g d4d3 d1c2:g h6f5 c1g5:g f7f6 f2f4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1f4 b8a6:g f4e5 g7g5:g d1b1
+b e2e4 e7e5:t g1f3 g7g5:g f3h4 f7f5:g f1b5
+w e2e4:t e7e6 d1f3:g c7c6 f1a6:g g7g5 c2c4:g d7d5 f3f7:g e8f7
+w e2e4:t e7e6 e4e5:g f8c5 a2a3:g e8e7 g2g4:g d7d5 f2f3:g c5f2 e1e2:g
+b e2e4 e7e5:t f1c4 g7g5:g c4f1 a7a5:g d2d4 b8a6:g b1a3 f8d6:g
+w e2e4:t e7e5 g1f3:t f8d6 h2h4:g b8a6 d2d4:g d6e7 h1h3:g
+w e2e4:t h7h5 d2d4:g g8h6 f2f3:g h6g4 c2c4:g e7e5 c1f4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d5 d6b4:g c1d2 h7h5:g d5f5 g7g5:g
+b d2d4 g8f6:t h2h4 d7d6:g g1h3 e7e6:g h3f4
+w e2e4:t b8c6 f1c4:g c6d4 a2a3:g g7g6 c4f1:g
+b e2e4 e7e5:t f2f4 d7d5:g g1h3 b7b5:g d1f3 c7c5:g d2d3 e5f4:g
+w e2e4:t e7e5 d2d4:t f8b4 d1d2:g f7f6 c2c4:g g7g5
+b e2e4 c7c5:t f1c4 d7d5:g c4b5 b8d7:g g2g3 g7g5:g b5d7 d8d7:g f2f4
+b e2e4 e7e5:t g2g4 d7d6:g e1e2 a7a5:g f2f3 c8e6:g
+w d2d4:t d7d5 c2c4:t e7e5 f2f4:g f7f5 g2g4:g f8e7 b2b4:g b8d7 h2h3:g
+b e2e4 e7e5:t f1d3 c7c5:g g1h3 d7d5:g d1f3 c5c4:g h3f4 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 e8d7:g c1f4 a7a5:g f4g5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t e1e2 f7f6:g h2h3 a7a5:g e2d3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x b1c3 a7a5:g c4b5 d4b5:g d2d3 d7d5:g e1e2 f8b4:g a2a3 b4a3:g
+b e2e4 e7e5:t g1f3 f8d6:g f1c4 b8c6:g h1g1 c6d4:g c4d3 d4f3:g d1f3 d6f8:g
+w e2e4:t e7e5 d2d3:g b8a6 c1h6:g a6b4 h6d2:g
+b e2e4 d7d5:g h2h4 e7e6:g d2d3 b8c6:g e1e2 d8e7:g b1d2
+w e2e4:t e7e5 g1f3:t c7c5 d1e2:g f7f6 f3g5:g f8e7 b2b4:g e7d6 e2d1:g b8c6 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 a2a3:g d7d6 c2c4:g c8h3 d2d4:g h3g2
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 b8c6:g g2g3 g7g5:g e6f7 e8f7:g f1d3 f6d5:g b2b4 d5b6:g
+w e2e4:t c7c6 b2b4:g g8f6 f1b5:g f6e4 d1g4:g c6b5 g4d7:g e8d7
+w e2e4:t c7c5 d2d4:t g8f6 c1g5:g g7g6 a2a3:g f6e4 b2b3:g f8h6 d1c1:g e4f2 g5h6:g
+b d2d4 f7f5:g e2e4 f5e4:t g1h3 b7b5:g c1h6 g8h6:g f1b5 c7c5:g b1d2 b8c6:g d1h5
+b d2d4 f7f5:g e2e3 g7g6:g b1d2 g8h6:g c2c4 e8f7:g
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 f7f5:g d2d3 g8h6:g e4f5 f8e7:g a2a3
+w e2e4:t g7g6 b1c3:g f7f5 g2g4:g g6g5 g1e2:g g8f6 d2d3:g f6g4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 c8d7:g c1d2 c3d2:g e1d2 e7e5:g f1d3 a7a5:g d3a6
+b e2e4 e7e5:t f2f3 b7b5:g g1e2 g8f6:g h2h4 f6g4:g e2g3
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 b7b5:g c1h6 d7d6:g f1d3 d8a5:g c2c3 g7h6:g h5b5 c8d7:g
+w e2e4:t e7e5 f2f4:g d7d5 e1f2:g h7h5 c2c3:g f8d6 d1f3:g c8h3 f3e2:g
+w e2e4:t e7e5 b1c3:t b8a6 f1c4:g c7c6 c4a6:g f8a3 g1h3:g c6c5 b2a3:g
+b e2e4 c7c5:t f2f3 d7d5:g h2h3 d8d6:g e1f2 d5e4:g f1d3 d6d4:g
+b d2d4 d7d5:t c2c4 e7e6:t b2b3 d5c4:g f2f3 f8c5:g c1f4 c4b3:g e2e4 g8e7:g a2a4
+w e2e4:t e7e5 b1c3:t f8d6 g2g4:g d8h4 c3d5:g d6f8 d5f6:g h4f6
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 e7e5:g b1c3 d7d6:g d1f3 d8b6:g g1e2 c8f5:g f3d5 c5d4:g d5b5
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g2g4 c7c5:g d1d3 d5b6:g d3b3 c8g4:g e1d2 b8c6:g b1a3
+w d2d4:t d7d5 c2c4:t e7e5 b1d2:g g8f6 c4d5:g d8d5 h2h4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e8e7 f3g5:g c6a5 f2f3:g h7h5 c2c4:g a5c4 g5f7:g h8h7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 f7f5:g g2g4 d8a5:g c1d2 f5g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 e4d5:g f7f6 a2a4:g d8d5 h1g1:g d5f7 h2h3:g c8g4
+b d2d4 e7e5:x d4e5 g8f6:g g1f3 a7a5:g e5f6 d8f6:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f2f4 a7a5:g f1c4 c8h3:g d1f3 c7c5:g
+b d2d4 g8f6:t b1c3 f6g4:g e2e4 g4e3:g g2g3 e3d1:g c1g5
+w e2e4:t c7c5 d2d4:t e7e5 c1h6:g g7g5 h2h4:g d7d5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t h2h3 d7d5:g g1f3 a7a5:g c3a4 b7b5:g f1d3 b5a4:g d3e2 a8a6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f6 f1d3:g g7g5 g2g4:g f6f5 f2f4:g b4a3 c2c4:g d7d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a3 c3b2:g f1c4 d8a5:g c1d2 b7b5:g d1h5 a5d2:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x f8g7 f3e5:g f7f5 d1h5:g e8e7 b1a3:g b8a6 h5e8:g
+b d2d4 e7e5:x d4e5 b8c6:t c1h6 f7f5:g b1c3 c6a5:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t b1c3 d8f6:g f1a6 f6f3:g h2h3 e8d8:g a1b1 g8h6:g a6c4
+w e2e4:t f7f5 f1c4:g g7g5 d2d4:g b8a6 a2a4:g b7b6 c4f1:g d7d6 d1h5:g e8d7
+w e2e4:t e7e5 g1f3:t f7f6 f3g5:g h7h6 d2d4:g f6g5 f2f4:g f8b4 b1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c2c3 g7g5:g b1a3 c6e7:g e1e2 e7f5:g c4d3 f8b4:g a3b1
+w e2e4:t e7e5 a2a3:g c7c6 d1e2:g d7d5 e4d5:g d8d6 e2e4:g g8h6
+b d2d4 d7d5:t e2e3 d8d6:g f1e2 h7h5:g b1c3 a7a5:g e2h5
+w e2e4:t b8a6 b1c3:g f7f5 f2f4:g g8h6 d2d4:g d7d6 h2h3:g b7b5
+w e2e4:t e7e5 d2d4:t f8e7 f1d3:g e5d4 e1f1:g h7h5 b2b4:g c7c6 g2g4:g g8f6 g4h5:g
+w d2d4:t f7f6 b2b4:g e8f7 e2e4:g b7b6 d4d5:g h7h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8c5 d1c2:g h7h5 c3d4:g c5e7 c2d3:g b7b6 d3b5:g g8f6 f2f3:g
+w e2e4:t d7d5 f1b5:g b8c6 b2b4:g d5d4 g1f3:g
+b d2d4 d7d5:t g1h3 b8c6:g e2e4 g8f6:g g2g4 f6h5:g e4e5 c6d4:g d1f3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1g5 d8g5:g d1c2 g8f6:g e2e3 c8f5:g e3e4
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 b8a6:g d1c2 d8a5:g b1c3 c5d4:g a1b1 f6g8:g
+b e2e4 e7e5:t d2d4 f8b4:g b1d2 d8f6:g f1a6 f6d8:g d1e2 b4a3:g h2h3 e5d4:g e2d3
+w e2e4:t e7e6 h2h4:g a7a6 d2d4:g c7c5 b1c3:g f8d6
+w e2e4:t e7e5 c2c4:g f8e7 d1a4:g e7f8 a4d7:g c8d7 b1c3:g b8c6
+b e2e4 c7c5:t d1e2 b7b5:g h2h4 g8f6:g h1h3 d7d6:g g2g3 f6e4:g e2d3 g7g5:g c2c3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 f2f4:g d8b6 d2d4:g e7e6
+w d2d4:t d7d5 c2c4:t c7c6 b1d2:g c8e6 d2b3:g e6h3 b3c5:g f7f5 c5b7:g
+b d2d4 g8f6:t b1a3 f6e4:g a3c4 g7g6:g c1e3 h7h6:g
+w e2e4:t e7e5 f2f4:x d8h4 e1e2:g f8e7 b2b4:g h7h6 f4e5:g d7d5 b4b5:g
+b e2e4 e7e5:t f1e2 a7a6:g c2c3 b7b5:g e2d3 f8e7:g d3c2
+w e2e4:t b8a6 g1h3:g e7e5 d1g4:g g7g5 c2c4:g f8e7 g4e6:g d7e6 c4c5:g e7c5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b8a6 f1a6:g h7h5 c1h6:g e7e5 g2g4:g d8h4 d1f3:g h4g4 f3f7:g e8d8
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e4 c7c6:g c1g5 f7f6:g d1a4 c8e6:g g5e3 d8d6:g a4c6
+b e2e4 e7e5:t f2f4 d7d5:g d1f3 d8f6:g f4e5 d5e4:g f1b5 b8d7:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e2e4 c7c6:g b1a3 g7g5:g e4e5 g8h6:g g2g4 f7f5:g d1d3
+w e2e4:t e7e5 f2f4:g g7g5 g1h3:g f8d6 h1g1:g d6c5 f4e5:g c5b6 h3g5:g g8h6 c2c4:g b8c6
+b d2d4 g8f6:t c1d2 b7b5:g h2h3 e7e5:g
+b d2d4 e7e5:x b1a3 a7a5:g g1f3 e5d4:g b2b4 e8e7:g
+b d2d4 d7d5:t c2c4 c8g4:g g2g3 g8f6:g c1g5 g4f3:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 d8f6:g f3e5 h7h5:g
+w d2d4:t d7d5 c1h6:g c8e6 e2e3:g c7c5 h6g7:g b7b6 b2b3:g e6d7
+b d2d4 e7e5:x c2c4 h7h6:g d1d3 d7d5:g
+w e2e4:t e7e5 c2c3:g f8c5 d1a4:g b7b6 f1b5:g d8g5 f2f3:g g8h6
+w e2e4:t b8c6 f2f4:g g7g6 f1a6:g g8h6 a6c4:g e7e6 c4d5:g c6a5
+w e2e4:t e7e5 d2d4:t a7a6 c2c3:g f8d6 f1d3:g c7c6 f2f4:g d6a3 d4e5:g g8f6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h5 d4d5:g e7e6 d1c2:g c7c6 b1a3:g g8h6
+b d2d4 e7e5:x d4e5 d7d6:t d1d2 d6e5:g g2g4 c8g4:g f1g2 d8d4:g e1d1
+b e2e4 e7e5:t d2d3 g7g5:g b1a3 c7c5:g g2g3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 c8g4:g e2e3 h7h5:g d6d8 e8d8:g f2f3 g7g5:g
+w e2e4:t e7e5 f2f4:g f7f5 f1a6:g f5e4 g1f3:g d8h4 f3h4:g f8d6 h4f5:g g8f6 a6e2:g
+w d2d4:t d7d5 c2c4:t a7a6 g2g4:g c7c6 f1h3:g a6a5 c4c5:g e7e6
+w e2e4:t g8f6 d1g4:g e7e6 c2c4:g c7c6 g4h3:g f8b4
+b e2e4 e7e5:t f1c4 g8e7:g c4d5 b7b5:g d1f3 c7c5:g a2a4 e7f5:g
+w e2e4:t b8c6 f1c4:g d7d6 d1h5:g c8f5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 a7a6:g e4e5 d6e5:g b1d2 b7b6:g f1a6 b8a6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1d3 d8h4:g d1e2 h7h6:g g2g4
+b e2e4 e7e5:t c2c4 g7g5:g f1d3 f7f6:g
+w e2e4:t c7c5 d2d4:t b8c6 f1e2:g c6d4 c1f4:g d8c7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d5 c1h6:g b8a6 a2a4:g c8g4 e4e5:g a6b8 f1d3:g b7b5
+w e2e4:t e7e5 g1f3:t d8h4 a2a3:g h7h5 f1b5:g h4f4 c2c4:g f4e3
+w e2e4:t b8a6 d2d4:g f7f5 e4e5:g f5f4 h2h4:g e7e6 b1d2:g g8e7 f1d3:g
+w e2e4:t e7e5 g1f3:g d8h4 a2a4:g g8f6 a1a3:g
+b d2d4 g8f6:t c2c4 c7c5:g c1d2 a7a5:g h2h4 g7g6:g a2a3 g6g5:g g1f3 g5h4:g d4d5 f6e4:g d2g5
+w e2e4:t f7f5 d1h5:g g7g6 h5g5:g b8a6 d2d4:g e7e5 g5g6:g
+b e2e4 c7c5:t g1f3 e7e6:g d2d3 d8a5:g b2b4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5a4 f8d6:g c2c3 g7g5:g f3g5 a7a6:g d2d3 e8g8:g e1f1 f6e4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1f4 b8a6:g b1d2 h7h5:g h2h3 g7g5:g d2f3 f7f6:g
+b d2d4 g8f6:t c2c4 c7c5:g d4c5 d8a5:g b1c3 a5d8:g c3b5 d8c7:g b5d4 b7b5:g d1b3 c7d8:g
+b d2d4 g8f6:t g1f3 g7g6:g b2b3 d7d5:g c1h6
+w e2e4:t e7e5 b1c3:t b8c6 f2f3:g c6b8 f1e2:g f7f6 h2h3:g f6f5 e1f2:g f5f4 c3a4:g
+w d2d4:t d7d5 e2e4:x d5e4 f2f4:g c8e6 d4d5:g c7c5 g1f3:g e6g4 a2a3:g e7e6 h1g1:g
+b e2e4 c7c5:t d2d4 c5d4:t c1d2 d7d5:g f1e2 a7a5:g
+b e2e4 e7e5:t f1b5 g8h6:g g1f3 g7g5:g b1a3 h6g8:g e1g1 b7b6:g
+b e2e4 c7c5:t g1f3 d7d6:t a2a4 f7f5:g f1d3 g7g5:g e4e5 e8f7:g a1a3 f8h6:g d3e4
+w e2e4:t e7e5 g1f3:t b7b6 b2b4:g g8f6 f1c4:g
+w e2e4:t a7a5 d1g4:g b7b5 g4d7:g c8d7 a2a4:g f7f5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b2b4 f6d5:g c2c4 d5b4:g f3h4 d4d3:g
+w e2e4:t e7e5 f1d3:g b8c6 f2f3:g f7f5 e4f5:g
+w e2e4:t h7h6 d1h5:g b8c6 h2h4:g g8f6 h5f7:g e8f7 g1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d5 b1c3:g d8d7 e1d2:g h7h6 e4d5:g g7g6 c3a4:g
+b d2d4 d7d5:t c2c4 d8d6:g b1c3 d6h2:g c3d5 h2d6:g d1a4 d6c6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8f6 c1f4:g d5d4 b1a3:g g7g6 f4g3:g b7b5 e5e6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8a3 d1a4:g b8d7 a4a6:g d7b8 g2g4:g
+w e2e4:t e7e5 g1f3:t f8c5 f1d3:g g7g5 e1e2:g
+b d2d4 d7d5:t c2c3 g8h6:g c1h6 g7h6:g b1d2 b7b5:g d2c4 h8g8:g c4d6 e7d6:g
+w e2e4:t e7e5 g1f3:t f8c5 h2h4:g c5f8 a2a3:g
+w e2e4:t f7f6 f1a6:g b8a6 g1e2:g a6c5 e2g1:g h7h5 d1h5:g h8h5 c2c4:g
+w e2e4:t e7e5 g1f3:t f8a3 b1a3:g g7g5 b2b3:g g8f6 f3d4:g f6g4 d4c6:g h8f8
+w e2e4:t e7e5 g1f3:t c7c6 f1b5:g d8a5 b5f1:g c6c5 h2h4:g a5d2
+b e2e4 e7e5:t b1c3 g8f6:t f2f4 f8d6:g h2h4 c7c6:g
+w e2e4:t d7d5 h2h4:g a7a6 h1h3:g h7h6 g2g4:g g7g5 c2c4:g f7f6
+w e2e4:t e7e5 g1f3:t d8h4 f3h4:g f7f6 d1h5:g g7g6 a2a3:g g6h5 h4g6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d6 f1e2:g a7a6 c1d2:g g7g6 h2h3:g c8h3 d1a4:g b8c6 e2f1:g
+b d2d4 e7e5:x d4e5 d7d6:t g1f3 d8f6:g f3g5 f6f2:g e1f2 e8e7:g g2g3 c7c6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8d7 d1d3:g d7f5 f1e2:g f5h3 e2h5:g d8d7 c3d1:g d7d4 f2f4:g
+w e2e4:t b8a6 d2d4:g e7e6 g1f3:g g8f6 f3e5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8h6 c1e3:g d8d7 d1h5:g g7g6
+b e2e4 c7c5:t c2c4 f7f6:g f2f3 f6f5:g e4e5 b8c6:g a2a4 f5f4:g g1e2 e8f7:g
+b e2e4 c7c5:t d2d4 c5d4:t e4e5 h7h5:g c1f4 d7d6:g b1a3 h8h6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8f6 c4d5:g e8d8 c2c4:g c8e6 f3e5:g d8e8 d2d4:g e6d5
+b e2e4 c7c5:t b1c3 f7f6:g c3d5 a7a5:g a2a4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t e7g5 h2h4:g b7b5 c1e3:g e5d4 a2a4:g c6e7 e1f1:g e7f5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8e7 c4c5:g g7g5 h2h3:g c8h3 c1g5:g f7f5
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 h7h5:g c1e3 b7b5:g b3b5 c7c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 d2d4:g f8d6 f3g5:g d5c4 b1c3:g c8e6 g5f7:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t a2a3 b7b6:g f3e5 d6e5:g a1a2 d4d3:g h2h3 d8d5:g c1g5
+b e2e4 e7e5:t d2d3 d8h4:g a2a3 h4f6:g a3a4 f8b4:g c2c3 h7h6:g g2g4 f6g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 e1g1:g c6a5 d2d4:g e5d4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1b5 c7c6:g e1f2 d8b6:g f2e1 h7h5:g c2c3 b6c7:g d5c6 c8d7:g d2d4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 c7c5:g g1h3 c8e6:g h3f4 d8d4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a6 d1d4:g f7f6 e4e5:g f6f5
+b e2e4 e7e5:t b1c3 a7a5:g g2g4 b7b5:g h2h3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1b3 c3c2:g b3h3 c2b1q:g h3h4 b8c6:g g1f3 b1e4:g f1e2
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8f6 c4d5:g c8g4 c1f4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:g b8c6 a4a5:g c6b4 e3e4:g c8d7 e1d2:g b4d3 g2g4:g d3e5
+w e2e4:t f7f6 d1e2:g c7c6 c2c3:g e7e5 a2a4:g f8a3 e2a6:g a3d6
+b e2e4 e7e5:t g1f3 b8c6:t f1a6 d7d5:g a2a4 d5e4:g a1a3 d8d3:g h2h4 f7f5:g f3e5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8d6 c1h6:g d8g5 h2h3:g c8e6 h6g7:g d6f8 g7h8:g
+b e2e4 e7e5:t g2g3 g8f6:g d1f3 d8e7:g e1e2 b7b5:g f1g2
+w d2d4:t d7d5 e2e4:x d8d6 c1h6:g e7e5 b2b3:g g8e7 f1d3:g d6c6 d4e5:g c6d7 h2h4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t f7f6 f2f3:g e7e6 g1h3:g e8d7 a3a4:g a7a6 d2d3:g
+w d2d4:t d7d5 e2e3:g c8h3 f1d3:g h3f5 d3e4:g d8d6 b2b4:g d6c5 g1f3:g c5c2
+b d2d4 e7e5:x d4e5 d7d6:t a2a3 c8d7:g c1h6 d8h4:g d1d3 g7h6:g e2e4 e8d8:g
+w e2e4:t e7e5 g1f3:t a7a6 d2d4:g e5d4 e1e2:g d7d5
+w e2e4:t e7e5 g1f3:t d8h4 a2a3:g g8e7 f1b5:g e7d5 f3e5:g f8a3 e5c4:g d5f4 b5a6:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 g8f6:g a2a3 c6b8:g
+w e2e4:t e7e5 g1f3:t b8a6 h1g1:g f8b4 h2h3:g f7f5 b1c3:g g8f6
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 d8h4:g d1e2 h4e4:g h1g1 e4g6:g
+b e2e4 e7e5:t d1f3 g7g6:g f3e2 d8h4:g e2g4 b8a6:g g4g6 f8d6:g a2a3 f7g6:g f1a6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 d1d3:g b8a6 f2f3:g b7b5 d3c4:g c3b2 g2g3:g g7g5 c4c3:g h7h6
+b e2e4 e7e5:t g1h3 c7c5:g b2b3 d8e7:g h3g5 e7f6:g g5h3 f6c6:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 h7h6:g f3e5 f8e7:g e5g6 e7f8:g g6e7 g7g6:g b2b3
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g d8d7 e1f1:g b8c6 f3d4:g c6b4 d4f5:g d7b5
+w e2e4:t e7e5 g1f3:t b8a6 b1c3:g b7b5 a2a4:g h7h6
+b e2e4 e7e5:t d1h5 f8e7:g h5e5 d7d5:g f1e2 b7b5:g g1h3 e8d7:g e5d5 e7d6:g e2f3
+b e2e4 c7c5:t d2d4 c5d4:t d1f3 e7e6:g f3c3 b7b5:g g1f3 e6e5:g c3a5 f8b4:g
+w e2e4:t e7e5 d2d4:t f8d6 b2b3:g d6c5 g1h3:g g8h6 d1d3:g a7a6 d4e5:g d7d6
+w e2e4:t h7h6 d2d3:g d7d6 b2b3:g h8h7 c1e3:g h7h8 d1c1:g c7c5
+w d2d4:t d7d5 c2c4:t d5c4 d1b3:g d8d5 b3c3:g h7h6 c3a3:g c7c5
+w e2e4:t e7e5 g1f3:t d8f6 c2c4:g f8e7 e1e2:g d7d5 d1a4:g b8c6 c4d5:g f6h6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f2f4 d8d7:g f4f5 g7g6:g c1h6 d7e6:g f5e6 f7e6:g h6f4
+w e2e4:t c7c5 d2d4:t g8f6 f2f3:g b7b6 b2b4:g a7a5 b4a5:g e7e5 f1b5:g f6h5
+w e2e4:t e7e5 f2f4:x b8a6 h2h4:g a6b8 b2b3:g f8a3 d1f3:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t a2a4 e7e5:g f2f4 e5f4:g d4d5 a7a6:g g2g4 h8g8:g g1e2 f4f3:g c3b1
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 b7b6:g f1a6 g7g5:g f4g5 c8d7:g b1a3 g8e7:g h2h4
+w e2e4:t e7e5 g1f3:t b7b6 a2a4:g f8a3 d2d4:g a3b4
+b e2e4 e7e5:t e1e2 c7c6:g f2f3 h7h5:g d2d3 h8h6:g h2h3 f8e7:g b2b4
+w e2e4:t e7e5 g1f3:t f8c5 a2a4:g g8f6 d2d4:g a7a6 c1d2:g b8c6 d4e5:g c5f2
+w e2e4:t e7e5 g1f3:t d8h4 b1a3:g b8a6 f1c4:g f7f6 b2b4:g h4f4 c4d5:g a6b4 d5g8:g b4a2
+w e2e4:t f7f5 f1d3:g e7e5 e4f5:g g8h6 b2b4:g d7d5 e1e2:g
+w e2e4:t c7c5 d2d4:t a7a6 f2f4:g a8a7 c2c4:g g7g6
+w e2e4:t e7e5 g1f3:t d7d6 b1a3:g f7f6 c2c4:g f8e7
+b d2d4 g8f6:t c2c4 c7c5:g b1d2 c5d4:g h2h4 g7g6:g d2e4
+b e2e4 e7e5:t d1h5 f8c5:g h5e5 d8e7:g h2h3 c5f2:g e1f2
+w e2e4:t e7e5 g1f3:t d7d5 f1b5:g b8d7 b2b3:g f8e7 e4d5:g f7f6
+w e2e4:t e7e5 d2d4:t e5d4 d1d4:g f7f5 d4b6:g g8e7
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1b5 c8d7:g b2b4 c7c6:g f3g5 d7c8:g h1g1 f8c5:g b5c6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b2b4 c6d4:g b5f1 a7a6:g
+b e2e4 e7e5:t g1f3 d7d5:g a2a3 f8c5:g f3h4 c8f5:g f1d3 c5e7:g b2b3 a7a5:g c2c4
+b e2e4 c7c5:t d2d4 c5d4:t c1e3 b8c6:g g1f3 g7g6:g h2h3 d8a5:g f3d2 a5d2:g
+w e2e4:t e7e6 g1e2:g h7h5 h1g1:g b8c6
+b e2e4 e7e5:t h2h3 f7f5:g d2d3 b7b6:g h1h2 e8e7:g c1f4 a7a5:g
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 g7g5:g a2a3 g8f6:g d1f3
+b e2e4 c7c5:t f2f3 d7d5:g b2b4 f7f6:g g2g4
+b e2e4 c7c5:t d2d4 c5d4:t b2b4 f7f5:g g2g3 f5e4:g c2c4 d8a5:g b4a5 e7e5:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d4 f7f6:g e5f6 d8f6:g d4d3 h7h5:g d3g3 f6f2:g
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 f8a3:g h2h3 d8d6:g b2a3 e5e4:g
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 c6a5:g g2g4 d8f6:g b2b3 a5c4:g
+b d2d4 g8f6:t h2h3 a7a5:g c1h6 e7e5:g f2f3 c7c5:g
+b e2e4 c7c5:t d2d3 d7d5:g c1d2 f7f5:g e4d5 d8b6:g
+w e2e4:t b8a6 h2h4:g e7e6 f1a6:g e8e7 b2b4:g g8h6 d1e2:g g7g5 d2d4:g h6g4
+b e2e4 e7e5:t g1f3 d8f6:g g2g4 d7d5:g f3e5 f6e6:g e5c4 d5e4:g f2f3
+w e2e4:t e7e5 g1f3:t d8f6 e1e2:g b8c6 c2c3:g f6f3 g2f3:g f7f6 b2b4:g g7g5
+w e2e4:t a7a5 g2g4:g b8c6 d2d4:g b7b6 d1d3:g
+w e2e4:t b7b6 e4e5:g a7a5 b1c3:g d7d6 a2a4:g g7g6 c3a2:g g6g5
+b e2e4 d7d5:g e4d5 g7g5:g a2a3 h7h6:g f2f3 e7e5:g f1c4
+w e2e4:t h7h5 c2c4:g f7f6 d1g4:g h5h4 g4g7:g h4h3 g7f7:g e8f7
+b e2e4 d7d5:g b2b3 c7c6:g b1a3 d5e4:g c1b2 a7a5:g b2c3 a8a7:g a3b1
+w e2e4:t c7c5 d2d4:t c5d4 d1d4:g g7g5 d4d6:g f7f5 c1g5:g e8f7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 f3e5:g c5f8 e1f1:g f8c5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e8e7 h2h4:g c8d7 f2f4:g g8f6 c3d5:g f6d5 c4d5:g
+w e2e4:t c7c5 d2d4:t f7f5 c2c3:g c5d4 c1g5:g g8f6 f2f4:g
+b e2e4 c7c5:t b1c3 d8b6:g f2f4 b6b2:g g1h3 b2c3:g a1b1
+b e2e4 c7c5:t c2c3 h7h5:g f1a6 e7e5:g b1a3 d8c7:g
+b d2d4 d7d5:t c1h6 c8g4:g f2f4 c7c5:g c2c3 f7f6:g h2h4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g6 f1c4:g g8f6 d1d4:g f8a3 d4a7:g e8g8
+b d2d4 g8f6:t c1g5 f6h5:g e2e4 f7f5:g d1f3 a7a5:g
+b d2d4 g8f6:t c1h6 g7g6:g h6f4 a7a6:g b2b4 h7h6:g
+b d2d4 e7e5:x c1g5 c7c5:g g2g3 f7f6:g b1c3 h7h5:g c3d5
+b e2e4 c7c5:t g1h3 g8h6:g f2f4 b7b5:g d1g4 g7g5:g g4f5 f7f6:g b1c3
+w e2e4:t b7b5 b2b3:g c8b7 c1b2:g b7a6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5d3 g7g5:g d3a6 d7d6:g c2c4 h7h5:g h1g1 c6b4:g c4c5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b2b4 b7b6:g b5c6 f8c5:g c2c4
+w e2e4:t b8c6 d1h5:g c6a5 c2c4:g c7c6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 b2b4:g c7c6 c4d5:g b7b5 f3d4:g c6d5 a2a3:g f7f6 b1c3:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t e1e2 e4e3:g a1b1 g7g5:g b2b4 b7b5:g b1a1 c7c5:g
+w d2d4:t a7a6 b1a3:g g8f6 d1d3:g f6h5 c2c4:g c7c5 d3h7:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 d8h4:g e1e2 h4h2:g b1c3 b8a6:g
+w e2e4:t e7e5 f2f4:g c7c6 f4f5:g d8g5 f1e2:g e8d8 b1c3:g f8c5 a2a3:g g5g2 e2d3:g
+b d2d4 g8f6:t c2c4 e7e5:g e2e4 f6e4:g e1e2 c7c6:g c1h6
+w e2e4:t e7e5 b1c3:t g8h6 g2g4:g b7b6 c3b1:g d8e7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g5 a3b4:g d8c7 a1a2:g f7f5 g1h3:g c7c4
+w d2d4:t e7e6 b2b3:g e6e5 b1c3:g c7c6 c1b2:g d8e7 c3e4:g e7d6 e2e3:g c6c5
+w e2e4:t e7e5 g1f3:t d8f6 f1a6:g b7b6 a2a4:g
+b e2e4 e7e5:t d1e2 d8f6:g d2d3 c7c6:g c1g5 a7a6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3 c3b2:g f3d4 e7e5:g g2g4 b2c1q:g d1c1 f8c5:g f2f4
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 f8c5:g f3e5 d8f6:g a2a4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h6 f1c4:g d8a5 c4f7:g e8f7 f2f4:g d4c3 g1h3:g a5d8 e4e5:g b8a6
+w e2e4:t e7e5 g1f3:t g7g6 f1e2:g f8d6 f3e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1a6:g f8c5 h2h3:g f7f5 f3h4:g b7a6 d1e2:g
+b e2e4 d7d5:g e4d5 g8f6:t h2h4 f6h5:g g2g3 c8f5:g f1a6 d8d6:g d1e2 b7a6:g
+b e2e4 c7c5:t d2d4 f7f6:g g1e2 c5d4:g h2h4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d6 f2f3:g c8h3 b2b4:g c7c6 e2e3:g h7h6 c4c5:g d6e7
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g4f3 c4f7:g e8d7 c3b1:g g7g6 b2b4:g
+b e2e4 d7d5:g e4e5 c8d7:g d2d4 d7e6:g g2g3 e6c8:g h2h3 c8h3:g g1e2 a7a5:g
+w e2e4:t e7e5 g1f3:t c7c6 b1c3:g f8a3 b2b4:g a3b2 f1c4:g d8e7 c4f7:g e8d8
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g2g3 b7b5:g c3a4 e7e6:g c1g5 h8g8:g g1f3 h7h5:g f1g2 g7g6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1c4 d8d5:g e1g1 e4f3:g b2b4 d5d4:g d1f3 c8g4:g f3g4 g7g5:g
+b e2e4 e7e5:t f1b5 f8c5:g b5f1 g8f6:g c2c4 d7d5:g f1e2
+b e2e4 e7e5:t g1f3 f7f5:g e1e2 c7c5:g d2d4
+w e2e4:t g8h6 f1e2:g d7d6 g2g3:g h6g8 d2d3:g
+b e2e4 c7c5:t g1f3 d7d6:t f3d4 a7a6:g d1e2 h7h6:g e2b5 d8d7:g d4c6 e7e5:g c6e5
+w e2e4:t c7c5 b2b4:g g8h6 g1h3:g b8c6 e4e5:g h6f5 b4c5:g c6b8 a2a4:g f5e3 f1a6:g
+w e2e4:t c7c5 d2d4:t b7b6 c2c3:g h7h6 b2b4:g a7a6 e1d2:g c8b7 f1b5:g b8c6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 d1d4:g d8a5 d4b4:g a5c5 b4a4:g c5d5 e4d5:g
+w d2d4:t d7d5 c2c4:t c7c5 d1a4:g b8c6 e1d1:g a8b8 e2e4:g b7b6 d1c2:g
+b d2d4 d7d5:t c2c3 a7a5:g c1e3 c8f5:g b1d2 e7e6:g
+b d2d4 d7d5:t e1d2 d8d7:g b2b3 b7b6:g h2h4 f7f5:g h4h5
+w e2e4:t g8f6 f2f3:g b7b6 b1a3:g a7a6
+w e2e4:t e7e5 g1f3:t g8h6 d2d4:g f8c5 d4c5:g f7f6 f3g1:g a7a6
+b e2e4 c7c5:t d2d4 c5d4:t h2h3 g7g6:g f1c4 d4d3:g c2d3 g6g5:g c4f7 e8f7:g d1c2 a7a5:g
+w e2e4:t e7e5 b1c3:t e8e7 a2a3:g d7d5 g1f3:g
+w e2e4:t e7e5 f2f4:g a7a5 a2a4:g e5f4 e1f2:g d8e7 d1e2:g e7d6 g1h3:g
+b e2e4 c7c5:t d1h5 e7e5:g h5h3 b8c6:g h3e6 f7e6:g a2a4 d7d5:g g2g3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d4:g f7f5 d4d7:g e8d7 h2h4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5d3 c6a5:g f3g1 f8b4:g d1g4 b4d2:g c1d2 c7c6:g d3c4 f6d5:g
+b e2e4 d7d5:g f1c4 f7f5:g c4a6 c8d7:g a6e2 f5f4:g e2h5 g7g6:g g2g3
+b d2d4 f7f5:g g1f3 d7d6:g e2e4 b8c6:g c1e3 h7h5:g f3g1 e7e5:g f1d3
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 d8d5:g d1f3 c8e6:g f3f6
+b d2d4 d7d5:t b1d2 g7g6:g b2b3 b8d7:g g2g4
+w e2e4:t e7e5 h2h4:g h7h5 c2c4:g f8d6 b1c3:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 c7c5:g d3f1 f6e4:g f1d3 d7d6:g f3h4 e4c3:g d3h7 c3d1:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3 b7b5:g d1d3 f7f5:g d3c3 f5f4:g b1d2 d7d6:g c3e3 a7a5:g
+b d2d4 g8f6:t c2c4 e7e5:g e2e3 b8c6:g g1e2 d7d6:g e2g1
+b e2e4 c7c5:t c2c4 b7b6:g b1c3 g7g5:g f1e2 b8a6:g a1b1 b6b5:g g1f3 f8g7:g c4b5
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g c7c6 c1d2:g
+b d2d4 f7f5:g e2e4 c7c5:g d1g4 f5g4:g f1c4 g8f6:g c4g8 d8a5:g e1e2
+b e2e4 c7c5:t g1f3 f7f6:g b1a3 g7g5:g f1d3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8d7 e1g1:g b8c6 c4b5:g h7h5 a2a4:g f7f5
+b e2e4 d7d5:g f1a6 d8d6:g d1f3 d6b4:g f3f4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e4 f8e7:g f2f4 e7d6:g e5d6 e8f8:g
+w e2e4:t c7c6 g1h3:g f7f5 f2f3:g e8f7
+w d2d4:t d7d5 c1h6:g c7c6 d1d3:g g8f6
+w e2e4:t e7e6 d2d4:g a7a5 d1d3:g f8d6 c2c4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g2g3 g7g5:g f1b5 e4e3:g b5e2 h7h5:g
+b d2d4 f7f5:g c1f4 d7d6:g e2e4 c7c5:g f1b5 b8d7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1f4 e7e6:g d1d4 c3b2:g f4b8 h7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g f8d6 b1c3:g d8f6 a2a3:g f6g5 c3a2:g g5g4 a2c3:g
+w e2e4:t e7e5 g1f3:t a7a5 b1c3:g h7h6 f1a6:g b8c6 f3d4:g g8f6 b2b3:g f6g8 d1e2:g c6d4
+w e2e4:t c7c5 b2b4:g f7f6 b4c5:g d7d6 c5d6:g c8f5 d1e2:g f5d7 e2f3:g
+b d2d4 d7d5:t c2c4 e7e5:g g2g4 d5c4:g d4e5 g8e7:g c1f4 c8d7:g f4h6
+w e2e4:t h7h6 d1f3:g c7c6 f3g3:g a7a5 d2d4:g
+w e2e4:t c7c5 d2d4:t e7e6 c1f4:g b7b6 f1b5:g g7g5 f4g5:g f8d6 b5c4:g b8c6
+b e2e4 e7e5:t a2a3 f7f5:g g1h3 d7d5:g b1c3 b7b6:g e4f5 c8f5:g g2g4 e5e4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8b6 h2h4:g b6c6 f2f4:g a7a6
+w e2e4:t g8f6 h2h4:g h7h5 g1e2:g c7c5 d2d4:g d8a5 d1d2:g f6e4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8h6 g2g4:g h6g4 d1g4:g d4d3 g4d1:g d7d5 f1g2:g b8d7
+w d2d4:t d7d5 c2c4:t c7c5 c1e3:g c5d4 b2b4:g g8h6 f2f4:g
+b d2d4 d7d5:t c2c4 e7e6:t b2b3 f8b4:g b1d2 e8d7:g c1b2 c7c6:g
+w e2e4:t b7b6 d1g4:g a7a6 g4g3:g g8f6 h2h4:g b8c6 f1a6:g c6a7 c2c3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d7d6 e4e5:g e8d7 f2f4:g b8c6 g1f3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c6 b1c3:g h7h6 c4b3:g g8f6 f3g1:g h8h7 c3d5:g c8g4
+b d2d4 g8f6:t c2c4 e7e5:g a2a3 e8e7:g b2b3 b7b5:g d4e5
+w e2e4:t b8a6 d2d4:g c7c5 e1d2:g g8f6 c2c4:g h7h5
+b e2e4 c7c5:t e4e5 g7g5:g h2h4 d7d6:g e1e2 b8d7:g g1f3
+w e2e4:t h7h5 b1c3:g f7f5 f2f3:g d7d6 e4e5:g g8f6 g1h3:g f6d7
+w e2e4:t c7c5 d2d4:t d8c7 c1e3:g e8d8 d1e2:g g8f6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a6 b7b5:g f3d4 e5d4:g c2c3 c6e5:g a6c8 a8a6:g c8b7
+b d2d4 g8f6:t c2c4 c7c5:g c1d2 b8c6:g h2h3 c6e5:g g2g3 c5d4:g d1c1 e5c4:g e1d1 c4b2:g c1b2
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h6 g1f3:g f8a3 c4f7:g e8f7 b2b4:g g8f6 d1d4:g
+b d2d4 e7e5:x d4e5 d7d6:t c1g5 b7b6:g a2a4 d8g5:g a1a2
+w e2e4:t b8a6 b1c3:g b7b6 g1f3:g g8h6 f1a6:g h6g4 h2h3:g
+w e2e4:t e7e5 g1f3:t g8f6 c2c3:g f8b4 f3e5:g e8f8 f1d3:g b8c6 e5d7:g d8d7
+b e2e4 e7e5:t b1c3 f7f6:g f2f3 h7h5:g g1h3
+b d2d4 f7f5:g f2f4 d7d5:g b1a3 g7g5:g g2g4 g5f4:g h2h4 h7h6:g e1d2 e7e5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8b4 c3c4:g b4d2 f3d2:g d7d6 f2f3:g d8h4 g2g3:g h4h2
+b d2d4 f7f5:g c2c3 c7c5:g d1b3 d8a5:g a2a4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a3 b8a6:g g1e2 g7g5:g e2c3 f7f5:g c1g5 a6b8:g c3e2
+w d2d4:t b8a6 c1f4:g f7f6 f4c7:g a6c7 b2b4:g d7d5 g2g4:g
+w e2e4:t e7e5 d1g4:g f8e7 g4e6:g g7g5 e6d6:g b7b5 b2b4:g g8h6 g1h3:g
+b d2d4 d7d5:t c1h6 b7b6:g h6c1 d8d6:g f2f4 c7c5:g e2e4
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1d3 c8f5:g c1g5 d8c8:g e1d2 d5f4:g d1e1 f4d3:g
+w e2e4:t b7b6 f2f4:g a7a6 b1a3:g e7e5 f4e5:g c8b7 d1g4:g f8e7
+b e2e4 e7e5:t d2d3 f8b4:g d1d2 g8h6:g h2h3 c7c6:g d2c3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1e2 f6d5:g e2f3 d5b4:g f3e3 g7g5:g a2a4 b4c2:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g7g5 h2h4:g e5d4 a2a4:g c6e7
+b e2e4 c7c5:t d2d3 b8a6:g g1f3 b7b6:g c1f4
+w e2e4:t e7e5 f2f4:g d8e7 g1h3:g e7d8 d2d4:g
+w e2e4:t c7c6 b2b3:g g7g5 c2c3:g g8h6 g2g4:g
+b d2d4 d7d5:t g1h3 f7f5:g g2g4 h7h6:g g4g5 b7b5:g g5h6 h8h6:g
+w e2e4:t b7b5 g1h3:g f7f6 b1c3:g h7h5 c3b5:g f6f5 e4e5:g h5h4 b2b4:g g8h6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f8c5 e1d2:g g7g5 b2b4:g
+w e2e4:t e7e5 g1f3:t c7c5 h2h3:g d8a5 f3g5:g a5a3 b2a3:g e8e7 g5f7:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t e7e6 g1f3:g f8e7 c2c4:g e6e5 b1c3:g d7d6 d1a4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f5 a3a4:g h7h6 f2f4:g e7e6 c1b2:g g8f6 d1e2:g
+w e2e4:t a7a6 d1e2:g f7f6 e2a6:g g7g6 h2h4:g
+w e2e4:t b8a6 g1e2:g a6b8 a2a3:g e7e6 d2d3:g h7h6 h2h3:g f7f5 d3d4:g d8f6
+b d2d4 e7e5:x e2e3 e5d4:g e3e4 b8a6:g
+b e2e4 e7e5:t g1e2 h7h6:g e2g1 g7g5:g b2b3 g5g4:g d1f3
+b e2e4 e7e5:t g1f3 g8f6:t g2g3 b7b5:g f1b5 e8e7:g a2a4 f6d5:g f3h4 a7a5:g b2b3
+w e2e4:t e7e5 f2f4:x b8a6 f4e5:g d7d6 f1b5:g c7c6 e1e2:g d8e7
+w e2e4:t e7e5 g1f3:t a7a6 d2d4:g d8h4 c1f4:g h4h2
+b e2e4 e7e5:t h2h4 h7h6:g f1b5 g7g5:g b1a3 f8g7:g e1f1 c7c5:g f1e1
+b e2e4 e7e5:t c2c3 b7b5:g g1h3 a7a6:g g2g3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t a2a4 d7d6:g f2f3 b8a6:g c4c5 b7b5:g e5d6
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d4 d6d5:g d4a4 b8c6:g g2g4 e8d7:g c1f4 a7a5:g b2b3 e7e5:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d2 e8e7:g d2a5 d7d6:g h2h3 b7b5:g c1d2 c6d4:g a5c7
+w e2e4:t d7d6 a2a4:g c8h3 f1b5:g b8d7 b2b4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 a7a5:g d1a4 g7g5:g a4d4 f8h6:g d4h8 b7b6:g h8f6
+b e2e4 e7e5:t g1f3 g8f6:t f1e2 f8b4:g h1g1 b8a6:g e2a6 g7g5:g f3e5 d7d5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 a7a5:g d1d4 b7b5:g d4c5 c8b7:g c1f4
+w e2e4:t b8c6 g2g4:g c6a5 f1d3:g f7f6 b1c3:g d7d6
+b e2e4 e7e5:t g1e2 c7c5:g d2d3 d7d5:g b2b3 f7f6:g b1d2 d8d6:g d2f3 d6e6:g
+b e2e4 e7e5:t b1c3 a7a6:g g1h3 f8e7:g d2d3 h7h5:g e1e2
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g f8e7 e5c6:g e7c5 f2f3:g d8h4 e1e2:g
+w e2e4:t e7e5 f2f4:g b8a6 f4e5:g c7c6 c2c3:g a6c7 e5e6:g a7a6
+w e2e4:t e7e5 d2d4:t d7d6 f1b5:g b8d7 d1d3:g c7c5 g2g4:g
+b e2e4 e7e5:t g1f3 h7h6:g f3e5 c7c5:g d2d3 g8e7:g f2f4 c5c4:g e5d7 c4c3:g d7f8
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3a4 a7a5:g a4c5 g7g5:g e1d2 f6e4:g d2e3 h8g8:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1b3 f7f6:g f2f4 f6e5:g a2a4 c7c6:g
+w d2d4:t d7d5 c2c4:t c8d7 b1c3:g c7c6 c4d5:g h7h5 g1f3:g b8a6 a1b1:g
+b e2e4 e7e5:t f2f4 d7d5:g e1f2 f7f5:g g2g4 d5e4:g f2g2 d8d6:g d1e1 d6d2:g
+w e2e4:t e7e5 g1f3:t d7d5 e4d5:g d8e7 g2g4:g b7b5 h1g1:g c8g4 d2d4:g e8d8
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1f3 c7c6:g a2a4 f7f6:g
+w e2e4:t h7h5 b1a3:g c7c6 a3b1:g c6c5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c3b2 c4b3:g f8d6 f2f3:g g8e7 a2a4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t a7a5 d1e2:g b7b6 c3c4:g h7h5
+b d2d4 d7d5:t c2c4 e7e5:g c1d2 g7g5:g d2c3 c8d7:g
+b e2e4 e7e5:t g1f3 d7d5:g a2a4 g7g6:g f3e5 h7h6:g e5d3
+w d2d4:t d7d5 c2c4:t g8f6 h2h4:g c8g4 g1h3:g
+w e2e4:t f7f5 g1f3:g e8f7 f3e5:g f7f6 d2d4:g b7b5 e5d7:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 a2a4:g f8a3 f3h4:g e8g8 b2b4:g d7d5
+b d2d4 g8f6:t c2c4 e7e5:g b1a3 e5d4:g h2h4 b7b6:g a3c2 c8a6:g c2e3
+b e2e4 e7e5:t g1f3 f8a3:g d2d3 a3b4:g f3d2 h7h5:g f2f3 b4d2:g d1d2 f7f5:g
+w e2e4:t e7e5 g1f3:t c7c5 f3g1:g d7d5 a2a4:g c8f5 a4a5:g
+w e2e4:t e7e6 a2a4:g b8a6 g1h3:g b7b6 h3f4:g g8f6 f1d3:g
+b e2e4 c7c5:t g1f3 d7d6:t f3d4 e7e5:g d4f5 c5c4:g f5g3 g8e7:g f2f3 b8c6:g b1c3 d8d7:g g3e2
+w e2e4:t f7f5 d2d4:g g7g5 g1h3:g b7b5 b1c3:g b8a6 e4f5:g f8h6 c1d2:g d7d5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e8e7 b1c3:g e7d6 h1g1:g c6d4
+b e2e4 e7e5:t g1f3 h7h5:g g2g3 d8f6:g b1c3 f6d8:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 b7b5:g a2a4 b5b4:g g2g4
+w e2e4:t e7e5 g1f3:t d8h4 d2d4:g e5d4 b1a3:g f8c5 d1d2:g h4d8 d2b4:g c5b4 c1d2:g g8h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h6 c1g5:g d7d5 b2b4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d2 b7b5:g b1c3 f7f5:g e1d1 e7e5:g e4f5 d8g5:g g1h3 g5h5:g
+b e2e4 e7e5:t d1h5 c7c6:g f2f4 e5f4:g h5f7 e8f7:g f1c4
+b e2e4 c7c5:t f1a6 b7b5:g e4e5 d8b6:g b2b4
+b d2d4 d7d5:t c1h6 b8c6:g d1d2 f7f5:g e2e3 g7g5:g c2c4 c6b4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6d4 f3g5:g a7a6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 f6e4:g e1e2 e4f2:g f3e5 f2h1:g b5a4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8e7 g2g4:g b8a6 g4g5:g g7g6
+w e2e4:t b8a6 b2b3:g g8f6 g1h3:g f6h5 d2d4:g a6b8 b3b4:g h7h6
+b e2e4 e7e5:t d2d3 d8f6:g d1f3 f6f3:g b1a3 f3h5:g g2g3
+w e2e4:t e7e5 g1f3:t d7d6 b1a3:g c7c6 a3b5:g f8e7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4b3 d7d5:g e4d5 f6e4:g g2g4 e4g3:g d2d3 c6d4:g c1f4 g3e4:g
+w e2e4:t b7b6 f1c4:g a7a5 c4d3:g a8a7 h2h4:g f7f6 d3b5:g
+w e2e4:t e7e5 d2d4:t f8b4 b1d2:g e8e7 c2c3:g e5d4
+w e2e4:t e7e5 d2d4:t b8a6 b2b3:g e5d4 f1a6:g f7f6 a6b7:g
+w e2e4:t g7g5 c2c3:g f7f5 d2d4:g b7b5 c1f4:g f8h6 b1a3:g c7c5 h2h3:g
+b e2e4 c7c5:t f1b5 b8c6:g a2a4 g7g6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5e2 g8h6:g h2h4 f8c5:g f3d4 e8f7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1b3 c3b2:g b3f7 e8f7:g f2f4 d7d6:g f1a6 c8d7:g
+b e2e4 e7e5:t g1f3 f8c5:g b1c3 d8h4:g f3h4 c5a3:g d1f3 c7c5:g
+w d2d4:t d7d5 c2c4:t c8h3 g1h3:g e7e5 h3f4:g e5d4 f4e6:g g8e7 c1f4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 b1c3:g g7g6 f1c4:g f8a3 e4e5:g c6b4 d1d2:g d8e7 g2g3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b6 c4f7:g e8f7 b1c3:g g8h6 c3b5:g c6b4 b5d6:g
+w e2e4:t g7g6 b2b4:g c7c5 g2g3:g c5b4
+w e2e4:t e7e6 g1h3:g b8a6 d2d4:g c7c5 b2b4:g c5d4
+b e2e4 e7e5:t g1f3 g8f6:t b2b4 f8c5:g b1c3 c5f8:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c2c4 g7g5:g c1e3 h7h5:g d1d3 a7a6:g b1a3 d6e5:g e3f4 d8f6:g
+b e2e4 e7e5:t c2c3 f7f5:g f2f3 g8f6:g f3f4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1g4 a7a5:g b2c3 f7f5:g g4h3 e8f7:g e4f5 b7b6:g c3c4
+w e2e4:t e7e5 g1f3:t g7g5 h2h4:g f7f6 h4h5:g g8e7 f3d4:g d7d5 e4d5:g h7h6 c2c3:g
+w e2e4:t d7d6 a2a4:g e8d7 d1g4:g e7e6
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d4 f7f5:g h2h3 g8h6:g h3h4 a7a6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8e7 c1e3:g f7f5 g2g4:g c6b4 e4f5:g b4a2 f3d2:g
+b e2e4 e7e5:t f1b5 c7c5:g d2d4 g8e7:g c1f4 e5d4:g d1h5 e7f5:g e4f5 d8f6:g g1f3
+w e2e4:t e7e5 f2f4:x b8c6 d2d3:g h7h6 d1h5:g b7b6 g2g4:g a7a5 h5f7:g e8f7 b2b4:g c8a6
+w e2e4:t e7e5 g1f3:t g7g5 f1b5:g f8a3 g2g3:g b8c6 b5c6:g a8b8 f3g5:g
+w e2e4:t e7e5 d2d4:t g8h6 d4d5:g b7b5 f2f3:g f8a3 b2a3:g h8g8
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g a7a6 h2h4:g d8g5 d1d2:g a8a7 d2c3:g e8e7 g2g4:g g5e3 f2e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 f3d4:g c6d4 f2f4:g d7d5 c4f1:g c8e6
+w e2e4:t c7c6 b1a3:g d8a5 a3b1:g a5a4 f1a6:g b7a6 d2d3:g d7d6 d1h5:g
+w e2e4:t b8c6 f1b5:g g7g5 f2f4:g e7e6
+b e2e4 e7e5:t g1f3 d7d5:g e1e2 g8f6:g d2d3 f6e4:g f3g5 c8d7:g e2e3 c7c5:g
+b d2d4 d7d5:t e2e3 c8e6:g g2g3 b7b5:g f1c4 d5c4:g b1a3 d8c8:g b2b4 h7h5:g
+w e2e4:t e7e5 g1f3:t c7c5 d1e2:g g8f6 b2b4:g b8c6 d2d3:g f8d6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t a2a4 g8e7:g f3g1 a6b5:g c2c4 a8a4:g c4b5 a4e4:g e1f1 h8g8:g d2d3
+w e2e4:t g8h6 f2f4:g h6f5 b2b4:g f5e3 f1d3:g
+b e2e4 e7e5:t d2d3 f7f5:g e4f5 f8b4:g c2c3 g7g6:g e1d2 g8h6:g
+w e2e4:t b8a6 f1a6:g e7e5 c2c3:g h7h5 g1f3:g h5h4
+b e2e4 e7e5:t d1f3 g8h6:g g1e2 c7c5:g f3f7 e8f7:g g2g3 a7a5:g
+w d2d4:t d7d5 c2c4:t d8d6 a2a3:g d6h2 e1d2:g g7g6 d2d3:g e8d8 f2f4:g h2f4 c4d5:g b7b5
+b e2e4 d7d5:g e4d5 g8f6:t g2g3 h7h5:g b2b3 f6h7:g c2c3
+b e2e4 e7e5:t b1a3 d7d6:g f1a6 b8a6:g d1f3 d8d7:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1b5 d8d7:g c1e3 g7g5:g e3d4 b8a6:g f3d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f6g4 c4b5:g c6e7 b2b4:g e7c6 h1g1:g a8b8 c2c4:g
+b d2d4 d7d5:t c2c4 e7e5:g f2f3 f8b4:g e1f2 g7g5:g b1c3 h7h6:g c4d5 d8d5:g c3a4 d5e6:g
+w d2d4:t c7c5 g2g4:g b8a6 c2c4:g c5d4 e2e3:g a6b8
+b e2e4 e7e5:t d2d4 b7b5:g c2c4 c7c6:g b1c3
+w e2e4:t g8h6 d1e2:g e7e5 b1c3:g h8g8 a2a4:g f8d6 e2f3:g g8f8
+b e2e4 c7c5:t f1d3 b8a6:g b2b4 c5b4:g d3a6
+w e2e4:t c7c5 b2b4:g b8c6 b4c5:g c6e5 b1a3:g f7f6 c2c3:g e8f7 d1e2:g b7b6 c5c6:g
+w d2d4:t a7a5 e1d2:g d7d6 c2c4:g g8f6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t d1g4 d5c3:g c1e3 c7c5:g g4g7 d8d6:g a2a4
+b e2e4 e7e5:t f1a6 d7d5:g d1f3 b8a6:g f3f7 e8f7:g c2c3 d8e8:g g1h3 h7h6:g h1f1
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 h8g8:g f1b5 b8d7:g g1e2
+b d2d4 e7e5:x d4e5 b8c6:t b1a3 a8b8:g a1b1 h7h6:g c2c4 e8e7:g g1f3 a7a6:g
+w e2e4:t c7c5 b2b4:g b7b6 d1f3:g a7a5 f3a3:g f7f6 b4c5:g a8a7 c2c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4f7 e8f7:g f3h4 d8e8:g b1c3 d4c2:g e1e2 c2a1:g d1c2 e8e6:g h4f5
+w e2e4:t d7d6 f1a6:g d8d7 d1g4:g g8f6 e1e2:g b8c6 e4e5:g
+w e2e4:t c7c5 b2b4:g c5c4 c2c3:g e7e5 f1d3:g
+b d2d4 f7f5:g e2e4 f5e4:t g2g4 g8h6:g g4g5 e4e3:g f1a6 b8a6:g c1e3 a8b8:g e3d2
+b e2e4 c7c5:t g2g4 e7e6:g g4g5 d7d5:g f1e2 d8e7:g e2c4 e7d6:g c4d5 d6h2:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3d4 f8c5:g d4b3 d8f6:g h1g1
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 e7e6:g a2a4 d7d5:g d1g4 d8a5:g g1h3 c3b2:g b1d2 a5c5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t e7e5 f1d3:g c8h3 c3e4:g f7f5 g1h3:g d8d5
+b e2e4 e7e5:t g2g4 g7g6:g f1e2 d7d6:g a2a4 g8f6:g e1f1 f6g8:g
+w e2e4:t d7d6 d2d4:g b8a6 c2c4:g b7b5
+b e2e4 c7c5:t g1f3 d7d6:t b2b4 c5b4:g h2h3 a7a5:g b1c3 e7e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f6d5 f3e5:g f7f6 e5g6:g
+b d2d4 g8f6:t h2h3 h7h6:g c2c4 b8c6:g d1a4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 c8f5:g d1c2 b7b5:g c2e4 f5g4:g e4e3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:g h7h6 f2f4:g a7a6 a2a4:g f8a3 h2h4:g a3b4 c4f1:g h6h5
+w e2e4:t e7e5 b1c3:t f8d6 g2g4:g a7a5 g4g5:g d6a3 b2a3:g c7c5 g1e2:g h7h6 f2f3:g
+w e2e4:t d7d5 e4d5:g a7a5 b1c3:g b8a6 f1b5:g c7c6
+b e2e4 c7c5:t f1e2 a7a5:g d2d4 g7g6:g c1d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d1e2:g f8d6 a2a4:g h7h5 e1g1:g d6f8
+b d2d4 g8f6:t d4d5 c7c6:g f2f4 d7d6:g c1e3 h7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 f3g1:g b7b5 d1a4:g f6g4 a4c4:g d7d6 d2d4:g g4f6 c4f7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 h7h5:g f3e5 c6d4:g d1e2
+b d2d4 d7d5:t b1c3 h7h5:g g2g4 f7f5:g h2h3 e7e5:g d1d3 g7g5:g g4h5
+b e2e4 e7e5:t g1f3 g8f6:t f3h4 d7d5:g e4d5 c8d7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h6 d1g4:g f7f6 f2f3:g e7e5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 b2b4:g f8d6 d1d4:g d8g5 d4e5:g d6e5 e1e2:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 a7a5:g d2d3 f8a3:g f3g1 e8e7:g b2b4 g8f6:g a1a2 h8g8:g h2h4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8b4 c1d2:g h7h6 c4f7:g e8f8 d2b4:g d8e7
+w e2e4:t e7e6 d2d3:g d7d6 c1e3:g d8d7 g2g4:g b7b5 c2c4:g h7h5 b1a3:g c8b7
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t e7e5 d4d5:g d8f6 h2h4:g e8e7 d5d6:g f6d6 f2f4:g g8h6 b1d2:g e5f4
+w e2e4:t e7e5 d2d4:t g8f6 c1f4:g f8d6 c2c3:g f6d5 f1b5:g h7h5 b5c6:g d6e7
+b e2e4 e7e5:t f1a6 b7a6:g g1f3 g7g6:g f3g5 f8g7:g b2b4 g7h6:g a2a3 d8g5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4b5:g f8b4 c2c4:g b4d2 b1d2:g d8g5 a2a4:g c6e7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4 g7g5:g b1c3 d8e7:g c4f7
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8d6 d1a4:g b8d7 f1d3:g
+w e2e4:t e7e5 g1f3:t c7c5 e1e2:g f7f5 f3e5:g a7a6 d1e1:g d7d6 c2c4:g b8c6 g2g3:g
+w e2e4:t c7c5 f1e2:g d8b6 e2c4:g b8c6 c4d3:g g7g5 c2c3:g
+w e2e4:t g8h6 d1f3:g g7g6 f3f4:g b7b6 e1d1:g f8g7 b2b4:g g7d4 c2c4:g b8a6
+b d2d4 g8f6:t c2c4 h7h5:g b1d2 e7e6:g e2e4 b8c6:g d2b1 g7g5:g d1d3
+w e2e4:t e7e5 g1f3:t h7h5 b1c3:g e8e7 h2h4:g c7c6 d1e2:g d8c7
+b e2e4 e7e5:t f1e2 d8e7:g f2f3 d7d6:g
+w e2e4:t e7e5 g1f3:t b8a6 f1d3:g g8f6 d1e2:g f8a3 e1g1:g f6e4 d3e4:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8e7 c2c3:g c7c5 f1c4:g b8c6 f3g5:g f4f3 d1f3:g
+w e2e4:t c7c6 f1a6:g g7g6 a6d3:g d7d5 g2g4:g f7f5 c2c4:g d5e4
+b d2d4 d7d5:t d1d2 f7f5:g h2h3 c7c5:g d2d3 g8f6:g g1f3 f6e4:g h1h2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 b7b5:g b1c3 c6a5:g a4b5 f7f6:g f3h4 a5c4:g d1e2 c4d2:g e2f3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t a7a5 a2a4:g h7h5 b2b4:g h8h6 c3d4:g h6e6 h2h3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8e7 c1d2:g b8a6 a2a3:g h7h6 b2b3:g a8b8
+w e2e4:t c7c5 d2d4:t a7a6 c2c3:g h7h5 d1c2:g
+w e2e4:t e7e5 g1f3:t d7d5 f3h4:g g7g5 f1a6:g d5e4 h2h3:g c8g4
+w e2e4:t b8c6 d2d4:g e7e5 d1h5:g c6e7 f2f3:g a7a6 f1a6:g g8h6 g2g4:g
+w e2e4:t e7e5 g1f3:t f8c5 f1d3:g g8h6 d1e2:g d8e7 h1g1:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 d1d4:g e8e7 d4d6:g c7d6 h2h3:g h7h6 b2b4:g d8e8 c1f4:g
+b e2e4 e7e5:t c2c3 f8d6:g g1f3 f7f5:g c3c4 g8f6:g f3e5 h7h6:g e5f7
+b d2d4 g8f6:t e2e4 d7d5:g c1h6 a7a6:g
+b e2e4 c7c5:t d2d4 d8b6:g a2a4 e7e5:g c1d2 e8e7:g f1b5
+b d2d4 g8f6:t c2c4 e7e5:g b2b4 f8c5:g h2h4 c5b4:g b1c3 e8g8:g c4c5 c7c6:g h4h5 b4c3:g
+b e2e4 e7e5:t g1f3 f7f6:g b1c3 b7b5:g f3g5 c7c6:g f1b5 h7h5:g c3b1 f6f5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:g d8d5 d2d3:g d5a5 b1c3:g c8g4
+b d2d4 d7d5:t c1g5 f7f5:g e2e4 e7e5:g f2f3 g7g6:g g1h3
+w e2e4:t e7e5 b1c3:t g7g5 g2g4:g f8b4 f2f3:g c7c6 e1e2:g d8a5
+b d2d4 g8f6:t g1f3 f6h5:g f3e5 b7b5:g e5f7 b8a6:g c1d2 a6b8:g f2f4 e7e5:g
+b d2d4 g8f6:t c1h6 a7a6:g e2e3 e7e6:g g1e2 f8a3:g g2g3 a8a7:g f1g2
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8f6 h1g1:g c7c5 a2a3:g f6e4 c2c4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8g4 a2a4:g g7g5 h2h4:g f7f5 f1c4:g g8h6 c4e6:g g4d1 g2g4:g
+b e2e4 c7c5:t g1f3 d7d6:t a2a3 h7h6:g h1g1 g7g5:g g2g3 h8h7:g f1d3 b8d7:g f3g5 h6g5:g
+w d2d4:t d7d5 c2c4:t c8h3 e2e3:g h7h5 d1d3:g h3g4 d3d2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c5 b2b3:g g8h6 d1h5:g f8d6 b3b4:g d4c3 f2f3:g d6e5 c1b2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1d3 f7f5:g c1g5 g8h6:g h2h3 d8g5:g e5e6 c7c5:g d3f5 g5f5:g h1h2
+w e2e4:t e7e5 b1c3:t g7g5 d2d4:g b8c6 g1f3:g c6b4 g2g4:g a8b8 h2h3:g b4d3 d1d3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d6d5 b2b3:g f8e7 h1g1:g e7c5 c2c3:g g8h6 h2h4:g c5d6 c4b5:g
+b d2d4 d7d5:t g1f3 c7c6:g f3g5 f7f5:g g5h7 b7b5:g
+w e2e4:t g8f6 d1f3:g f6d5 e1e2:g d5b4 d2d3:g b4a2 f3f7:g e8f7 g1h3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 e1e2:g f8d6 e2e3:g c6b4
+b e2e4 e7e5:t f1c4 g8e7:g b2b3 b7b5:g b1a3
+w e2e4:t c7c6 g1f3:g g7g5 b2b4:g b7b6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8g7 f3g5:g f4f3 g2f3:g h7h5 f1b5:g g8h6 b2b4:g g7e5 b5d7:g
+w d2d4:t d7d5 c2c4:t d5c4 h2h4:g c7c5 d1a4:g
+w e2e4:t b7b5 h2h3:g e7e5 a2a4:g g8h6 g2g4:g b8c6 f1e2:g f8b4 c2c4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b8c6 c1b2:g g8h6 f2f4:g d8d7
+b e2e4 e7e5:t g1e2 b7b6:g g2g3 b8c6:g h2h3 f8e7:g d2d3 e8f8:g c1d2 e7g5:g e2c3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7 f1d3:g c7c5 b1a3:g g8h6 h1f1:g b8a6 c2c4:g a6b4
+b e2e4 c7c5:t g1e2 a7a6:g b2b4 h7h5:g b4c5 g7g5:g e2c3
+w d2d4:t g8h6 c2c3:g e7e6 e2e4:g g7g6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8d6 b1d2:g a8b8 c2c3:g d6c5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g8h6 c1h6:g f8e7 h6e3:g b7b6 d1d4:g c7c5
+w d2d4:t g7g6 b1d2:g e7e5 a2a4:g d8f6
+b e2e4 e7e5:t f2f4 d7d5:g g1f3 d5e4:g f3h4 b7b5:g f4e5 f8d6:g f1e2 c8g4:g h1g1
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4a6 f6e4:g a6b5 f7f5:g h1f1 h7h5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6b4 f1b5:g g8f6 c1f4:g f8d6 f3h4:g
+b d2d4 f7f5:g b2b3 g7g5:g d4d5 a7a6:g b1a3
+w e2e4:t b8c6 c2c4:g f7f5 f2f4:g c6e5 f1d3:g e5f3 g2f3:g f5e4
+w d2d4:t d7d5 e2e4:x c8e6 f1c4:g e6d7 h2h4:g
+b d2d4 d7d5:t d1d3 c7c5:g d3g6 d8d6:g g6g3 c5d4:g c2c4 g7g5:g c4c5 e8d7:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 g8h6:g d1d4 f8b4:g b1c3 b4a3:g c3d1 a3b2:g d4b6 d8d6:g
+b d2d4 g8f6:t c1f4 h7h6:g f4d6 e7d6:g b2b4 b8a6:g c2c4 a6b4:g d1a4 f6d5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 b2b4:g h7h5 c1h6:g d7d6 c3c4:g c6e5 d1d4:g e7e6 d4a7:g
+w e2e4:t e7e5 g1f3:t c7c5 h2h4:g b8c6 g2g3:g f7f6 e1e2:g f8d6 f3e5:g g7g6 h1h3:g
+b e2e4 e7e5:t a2a3 g7g6:g b2b4 f7f6:g g1e2 c7c5:g h2h4 g8h6:g c2c4
+w e2e4:t b7b5 e1e2:g g8h6 g1f3:g b8a6 h2h4:g c7c5 g2g4:g d8b6 g4g5:g h8g8
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 a7a5:g b1c3 f6g4:g d2d3 f7f5:g c1d2 g4f2:g
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g c6b4 a2a3:g e8e7 g2g4:g b4c6 f2f4:g d8e8 b2b3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8f6 d4d5:g f8b4 f3d2:g c6d4 c2c4:g e8f8 f2f3:g d4f5 e4f5:g
+w d2d4:t d7d5 c2c4:t c8d7 c1e3:g d7c8 g1h3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f8b4:g d1d2 a7a5:g g2g3 a8a7:g h2h3 e8f8:g d2b4 f8e8:g
+b e2e4 e7e5:t b1a3 b7b5:g a3b5 c7c6:g g1f3 c8a6:g
+w e2e4:t f7f6 g2g3:g b7b5 g1e2:g a7a6 e2c3:g d7d6 e4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 f3e5:g d7d5 e4d5:g a7a5
+b e2e4 d7d5:g e4e5 b7b5:g f1c4 c7c5:g c4f1 c8f5:g f2f3 f5c2:g e1f2 d5d4:g f1c4
+w e2e4:t h7h6 d1e2:g h6h5 e2e3:g h5h4 f1d3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 g2g4:g g7g5 c4e6:g g8f6 e6f5:g
+b e2e4 e7e5:t d2d4 b8a6:g g1f3 b7b6:g f3e5
+w e2e4:t b8a6 f1a6:g f7f6 h2h3:g b7b6 d2d4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g8f6 b1d2:g c3b2 c4e6:g b2c1q e6f5:g c1d2 d1d2:g d7d5 f2f4:g
+w e2e4:t b7b6 d1g4:g c7c5 c2c3:g c8a6 g4d7:g b8d7 f1e2:g
+w d2d4:t d7d5 f2f3:g c8d7 e1d2:g d7g4 f3g4:g e7e5 b1a3:g
+b d2d4 d7d5:t c2c4 e7e6:t h2h4 e8d7:g c1h6 f7f5:g g2g4 f8c5:g h1h3 c5d6:g d1b3 d5c4:g
+w e2e4:t e7e5 h2h4:g d7d6 d2d3:g g8f6
+w e2e4:t e7e5 b1c3:t d8e7 f2f3:g e7a3 b2b3:g a3a6 a1b1:g a6c4 g2g3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a5 c3d5:g g7g5 h2h4:g a5a4 e2e4:g g5h4 h1h3:g
+w e2e4:t g8h6 f1c4:g f7f6 c4f7:g e8f7 f2f4:g h8g8 e1e2:g e7e6 c2c3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t a2a4 b7b5:g b1d2 c7c5:g b2b4 c8g4:g c2c3 d6h2:g f2f4
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g d8f6 d2d4:g f8d6 h4g5:g d6b4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1a4 b8c6:g c3e4 d5c4:g e1d2
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b7b5 e1g1:g g8h6 c4f7:g h6f7 a2a4:g h8g8
+w e2e4:t g7g6 a2a3:g d7d5 b2b4:g d8d6 h2h4:g b8c6 a1a2:g d6g3
+w e2e4:t e7e5 d2d4:t c7c5 d1d3:g d8e7 d4e5:g c5c4 d3c4:g e7b4 e1d1:g
+w e2e4:t e7e5 g1f3:t b7b5 b1c3:g d7d5 g2g4:g d8d6
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 g8e7:g f1c4 d7d5:g c4d3 e7f5:g e4d5 d8d7:g d1e2 e5e4:g
+b d2d4 g8f6:t c2c4 e7e5:g b2b4 e5e4:g c1f4 g7g5:g f2f3
+b e2e4 c7c5:t d2d4 c5d4:t a2a4 d8a5:g c1d2 a5f5:g e4e5 f5e6:g
+w e2e4:t g8h6 f2f3:g c7c6 f1d3:g e7e5 b2b3:g f8b4 b1a3:g
+w e2e4:t b8a6 d1f3:g a6b4 g2g3:g b4d3 f1d3:g g7g6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t f2f4 f7f5:g b1a3 d7d5:g g1f3 g4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8h6 f1b5:g d8f6 f3h4:g a8b8 c1e3:g f6f2
+b e2e4 c7c5:t g1f3 d7d6:t f1b5 b8c6:g e4e5 d6e5:g e1f1 h7h5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8c6 d1c2:g d7d6 e1e2:g c6e7 e2e1:g e7g6 c1f4:g d6d5 f4c7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 h7h5:g e1e2 g7g5:g g2g4 b8c6:g
+w e2e4:t e7e5 g1f3:t d8f6 b1c3:g f6f3 c3b5:g f3e4 d1e2:g
+b d2d4 d7d5:t c2c4 d5c4:g a2a3 h7h5:g c1d2 b7b6:g b2b4 c4c3:g d1a4 b8c6:g a4a5
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 g8f6:g f2f4 g7g5:g d4f5 f8h6:g d1f3 h6f8:g c2c4 f8c5:g g2g4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 h8g8:g d1d4 g4h2:g g1f3 f8b4:g d4c3
+w e2e4:t b8c6 h2h4:g a7a6 c2c4:g c6a5 f1e2:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t a8b8 b2b4:g f8e7 d1d3:g e5d4 g2g4:g
+b d2d4 d7d5:t c2c4 a7a6:g b2b4 h7h6:g b1a3 d5c4:g d1a4 b7b5:g
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g d7d6 d1g4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1f4 b7b6:g a2a4 c3b2:g b1a3 d7d6:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t c7c6 f2f4:g f7f6 c3a4:g d5c4 f4f5:g
+w e2e4:t e7e5 g1f3:t b8a6 b2b4:g b7b5 e1e2:g f7f5 c2c4:g a8b8 c4c5:g
+b e2e4 e7e5:t b1c3 h7h5:g a2a4 d8f6:g g1f3 f6f3:g c3a2 f3f2:g
+w e2e4:t e7e6 a2a4:g d7d5 d2d4:g d8e7 b1a3:g g7g6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1e2 b8c6:g d1d2 e7e5:g b1a3 d5c3:g d2d1 d8f6:g c1g5 c3a2:g a3b5
+b e2e4 c7c5:t f1d3 b7b5:g g1f3 d7d6:g d3b5 b8d7:g d2d4 e7e5:g
+b e2e4 e7e5:t b1a3 a7a5:g a1b1 a8a6:g
+w e2e4:t e7e5 g1f3:t d7d5 e4d5:g b7b5 g2g3:g e8d7 h1g1:g g8f6 d2d4:g d8e8 f1b5:g b8c6
+w e2e4:t e7e5 g1f3:t f7f6 h2h3:g b8c6 h3h4:g f8b4 a2a4:g b4f8 b2b3:g e8f7
+w e2e4:t c7c5 b2b4:g a7a6 f1d3:g g8h6 a2a4:g f7f6 a4a5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t h7h6 b2b3:g e8e7 c1a3:g d7d6 a3c5:g g7g5 c5b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8c5 e1e2:g c5d6 h2h4:g f6e4 a2a4:g e4g3 f2g3:g f7f6
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 c7c5:g g2g3 c8d7:g c2c3 b8c6:g
+w e2e4:t e7e5 g1f3:t f8b4 f3h4:g b4d6 c2c3:g d8f6 b2b4:g d6b4 g2g4:g b8a6
+w e2e4:t c7c5 f1b5:g e7e5 d1f3:g d8f6 d2d4:g f6f3 g1f3:g
+b d2d4 d7d5:t c2c4 h7h6:g b2b3 b7b6:g d1d2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t b8a6 b2b3:g a6c5 d4c5:g a7a6 g2g4:g d8d7 f1g2:g g8f6 c4d5:g
+b e2e4 d7d5:g e4d5 g8f6:t d1g4 c8f5:g c2c4 e7e5:g b2b3 e8d7:g c4c5 g7g6:g g4g5
+w d2d4:t b8a6 c1e3:g g7g5 g2g4:g a6c5 e3f4:g
+b d2d4 e7e5:x e2e3 c7c5:g c2c3 f7f5:g d1d3 e8f7:g
+w d2d4:t d7d5 c2c4:t b8d7 f2f4:g e7e5 g1f3:g h7h6 b2b4:g a7a6 c4d5:g d8g5
+w d2d4:t d7d5 c2c4:t h7h5 f2f4:g c8d7 h2h4:g d8c8 a2a3:g e7e6
+b d2d4 e7e5:x d4e5 f8b4:g b1c3 b4a5:g
+w e2e4:t c7c5 b2b4:g h7h6 f1d3:g e7e5 d1f3:g f7f5 h2h4:g h8h7 e4f5:g g7g6 g2g3:g
+w d2d4:t d7d6 a2a4:g c8f5 f2f4:g c7c5 a4a5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2b3 d8c7:g d1d6 b7b6:g b1a3 c3c2:g
+b e2e4 d7d5:g d2d4 e7e6:g g1h3 f7f5:g f1d3 g7g5:g
+b d2d4 d7d5:t c2c4 e7e6:t f2f3 g7g5:g c1d2 d8d6:g
+w e2e4:t a7a6 f1d3:g b8c6 b2b4:g c6a5 b1a3:g g7g6 d3a6:g h7h5 a6d3:g
+b e2e4 c7c5:t b1a3 c5c4:g b2b3 e7e6:g
+b e2e4 e7e5:t h2h4 f8c5:g b1c3 c5f2:g e1f2 d8g5:g d1f3 d7d6:g f1a6 b7b5:g h4h5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1c4 f7f6:g c4d5 b8d7:g d5b7 h7h5:g b1a3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t e1e2 c7c6:g d1d3 b7b5:g c1e3
+w e2e4:t e7e5 g1f3:t a7a5 a2a4:g h7h6 f1d3:g f8b4 d3b5:g g8f6 b2b3:g f6e4 f3g5:g f7f5
+w d2d4:t c7c6 c1g5:g g8f6 g5f6:g h7h5 f6g7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b8a6 g2g4:g d8e7 f3g1:g e7f6 f1a6:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 c7c6:g f2f3 f8e7:g g5c1 d8a5:g
+b e2e4 e7e5:t f1b5 c7c6:g d1f3 d7d5:g f3g3 g7g5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6a5 e1e2:g d7d5 f3h4:g f7f6 e4d5:g c8d7 d5d6:g d7g4
+w e2e4:t f7f5 h2h4:g f5e4 f1a6:g b8a6
+w e2e4:t e7e5 f2f4:x f7f5 h2h3:g g7g6 f1b5:g f8b4 b5d3:g b4d6 c2c3:g d6c5
+w d2d4:t b8a6 e1d2:g c7c6 e2e3:g a6b8 d1g4:g d7d5
+w e2e4:t e7e5 f2f4:x d8g5 f4f5:g a7a6 d1e2:g g5e7 e1d1:g d7d5 c2c3:g c8f5 c3c4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d6 a2a4:g a7a6 h2h4:g d6c5 c1f4:g c7c6 h1h2:g c5c4 d1d2:g
+b e2e4 c7c5:t g1f3 h7h5:g e4e5 g7g5:g h2h4 d8a5:g h1h3
+w e2e4:t h7h6 c2c4:g b8a6 b2b4:g f7f6 d2d3:g a6b4 c1d2:g b4c6 d1h5:g g7g6
+b e2e4 c7c5:t d2d4 c5d4:t b1a3 e7e5:g h2h4 b8a6:g f1a6 d8h4:g c1d2 h4f6:g a3b5 f6f2:g
+w e2e4:t e7e5 g1f3:t f8d6 d2d4:g b8a6 c2c4:g d8h4 f3e5:g g8h6 e5d7:g d6h2 d1a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 c4f7:g e8e7 f7e8:g d7d5 h2h4:g g5g3 e1g1:g c6d4 a2a4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3e4 f6d5:g d1d3 h7h5:g b2b4 d5f6:g e4d6 e7d6:g
+w e2e4:t e7e5 f2f4:x f8e7 g2g4:g h7h5 a2a4:g e7h4 e1e2:g f7f5 e2d3:g d8e7
+b d2d4 f7f5:g e2e4 f5e4:t g1h3 a7a5:g h3g1 e7e5:g a2a3 a8a7:g f1d3
+b e2e4 e7e5:t d1g4 f7f6:g g4e6 d7e6:g d2d3 d8d3:g c1h6 d3f1:g e1f1
+b d2d4 e7e5:x d4e5 f7f5:g d1d6 h7h5:g c1g5 c7d6:g f2f3
+w e2e4:t c7c5 d2d4:t d7d6 d1g4:g g8h6 g4f4:g e7e6 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6b4 d1b3:g d7d5 b3d1:g g7g6 c3c4:g a7a6 f3e5:g b4d3 e5d3:g
+w e2e4:t c7c5 a2a3:g e7e5 g2g4:g f7f5 g4f5:g d8b6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 b1c3:g d8d1 e1d1:g c8g4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 h2h4:g f6d5 c3d4:g f7f5 c1e3:g d5c3 d4d5:g c3d5
+b d2d4 d7d5:t b1c3 g8h6:g f2f3 a7a6:g c3b5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d4d3 d1d2:g g7g6 g2g3:g
+w e2e4:t f7f6 d1h5:g g7g6 h2h4:g g8h6 h1h3:g c7c6
+b e2e4 e7e5:t h2h4 f7f6:g d1g4 g7g5:g d2d4 f8e7:g f1c4 b7b5:g c1f4 c8a6:g
+b e2e4 e7e5:t d1f3 h7h5:g f3h5 f8b4:g h5f5 g8h6:g f5h3 b4c5:g b1c3
+b d2d4 g8f6:t c2c4 c7c5:g g1h3 c5d4:g h3f4 d8a5:g b1d2 a7a6:g f4g6 a5b4:g d1b3 b4d2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t h2h3 d8d6:g d1d4 h7h5:g d4d1
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t h2h4 d6a3:g c2c4 b7b5:g b2b4 d8d3:g
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 b7b5:g d4e2 d8e7:g e2f4 e7e6:g g2g4 h7h5:g f4e6
+w d2d4:t d7d5 e2e4:x f7f5 f1e2:g b8d7 b1d2:g f5e4 c2c3:g g8f6 e2h5:g f6h5 a2a3:g
+w e2e4:t e7e5 d2d4:t a7a6 h2h4:g f8d6 f1a6:g c7c5
+b d2d4 g8f6:t c2c4 c7c5:g c1e3 h8g8:g g1f3 d7d6:g f3h4 f6d5:g g2g3 g7g6:g
+w e2e4:t c7c5 d2d4:t c5d4 f1d3:g g8h6 f2f4:g g7g5 b1c3:g g5f4 c3e2:g f7f6
+b e2e4 e7e5:t f2f3 d7d5:g a2a3 d8d7:g f1c4
+w e2e4:t c7c5 b2b4:g d8a5 c2c4:g g8f6 d1f3:g a5c7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 a2a4:g g7g5 c4f7:g e8f7
+w e2e4:t e7e5 f2f4:g f8d6 f1b5:g d8f6 a2a3:g b8a6 b2b4:g a6c5
+w d2d4:t d7d5 c2c4:t c7c6 e2e4:g c8e6 g2g3:g
+w e2e4:t e7e5 b1c3:t a7a6 d2d4:g h7h6 f1d3:g d8g5 d1e2:g b7b6 b2b4:g d7d5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 g7g5:g f1d3 c7c5:g d3a6 h7h6:g g1h3
+w e2e4:t b8c6 a2a4:g a7a5 f1c4:g c6b4 a1a3:g
+w d2d4:t f7f6 c1g5:g f6g5 e2e3:g h7h5 g1f3:g c7c5 e1d2:g
+w e2e4:t c7c5 b2b4:g h7h6 b1c3:g f7f6 f2f4:g e7e5 d2d4:g h6h5 g2g4:g e5d4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t a2a3 c8f5:g b1c3 c7c6:g d1d2 d4d3:g d2c2 d8g5:g
+b d2d4 d7d5:t b1a3 f7f5:g h2h4 h7h5:g g1f3 f5f4:g d1d3 e8d7:g d3c3
+w e2e4:t e7e5 g1f3:t g7g6 d2d4:g d7d5 f3d2:g b8c6 c2c4:g c6d4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b8a6 c3b1:g e7e6 f1b5:g e8e7 g2g4:g f7f6 c1f4:g f6f5
+w e2e4:t a7a6 h2h3:g c7c5 f1a6:g b8a6 d2d3:g h7h6
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 d8g5:g g2g4 f7f6:g g1h3
+w d2d4:t g8f6 g1f3:g c7c6 e1d2:g d8b6 b2b4:g f6h5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d3 c3b2:g e1d2 b2c1q:g d2c1 d7d5:g d3e2 d5e4:g e2b5 b8c6:g b5g5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d2 e7e6:g b2b4 c3d2:g c1d2 f8b4:g b1c3 b8a6:g f1d3 g8h6:g
+w d2d4:t a7a5 a2a4:g e7e5 c1d2:g f8b4 d4e5:g d8e7 f2f3:g b4a3 c2c4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:g c4c5 f8d6:g e5d6 d8f6:g d1d4 a7a6:g d4d2
+w e2e4:t a7a6 d1e2:g b8c6 e4e5:g b7b6
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3h4 g8e7:g b2b4 d8d5:g f2f4
+w e2e4:t g8h6 a2a3:g c7c5 a3a4:g g7g5 f1b5:g h6g8 f2f4:g h7h5 f4g5:g c5c4
+b d2d4 g8f6:t e2e3 a7a6:g c2c3 f6g4:g b1a3 b7b6:g
+b d2d4 g8f6:t b1a3 d7d6:g f2f3 f6d5:g c1h6 e8d7:g h6c1 b8a6:g
+w e2e4:t g7g6 g1f3:g e7e6 g2g3:g h7h5 e4e5:g f8c5
+b d2d4 f7f5:g e2e4 f5e4:t g2g3 a7a5:g c1f4 c7c5:g f2f3 g7g5:g f3e4
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 b7b6:g h2h3 a7a5:g f2f3 e7e5:g e1f2
+w e2e4:t e7e5 g1f3:t f8b4 d1e2:g g8h6 h2h4:g g7g6 a2a4:g d8e7 b1a3:g
+w e2e4:t e7e5 g1f3:t b8c6 b1c3:g f8d6 c3b1:g d8g5 h2h4:g g5g3 h4h5:g
+w d2d4:t b8c6 h2h3:g g8f6 h1h2:g f6h5
+b e2e4 e7e5:t h2h3 f7f5:g f2f4 f5e4:g f4f5
+w e2e4:t b8c6 f1b5:g c6b4 d1h5:g b4d3 c2d3:g g7g5 e1d1:g
+w e2e4:t e7e5 g1f3:t d7d5 f1c4:g d8d6 h2h4:g c7c6
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 d5e4:g h2h3 b8c6:g d1f3 f7f5:g b1c3 c6d4:g f3h5
+b d2d4 g8f6:t c2c4 e7e5:g a2a4 b7b5:g d1d3 d7d5:g e2e4 b8a6:g
+w e2e4:t e7e5 g1f3:t a7a6 f1a6:g b8c6 c2c3:g c6e7
+b e2e4 e7e5:t h2h3 f8a3:g f2f4 d7d6:g f1b5
+b e2e4 e7e5:t f1c4 f7f6:g c4d3 f8a3:g g1e2 g7g5:g d3a6 a3b2:g e2d4
+b e2e4 d7d5:g e4d5 g8f6:t f1a6 b7a6:g d5d6 f6g4:g d6e7 g4h2:g
+w d2d4:t d7d5 e2e4:x d5e4 c1e3:g c8e6 b1c3:g c7c6 c3e4:g e6d5 f1d3:g
+w e2e4:t e7e5 g1f3:t b7b5 a2a4:g f8d6 h2h4:g c8b7 h1g1:g g8f6 f1c4:g b7c8
+w e2e4:t e7e5 d2d4:t d8f6 c1f4:g e5f4 b1c3:g f6c6 b2b4:g h7h6 d1d3:g f8c5
+w e2e4:t e7e5 f2f4:g a7a6 d1f3:g f8c5 d2d4:g b8c6 g2g4:g b7b5 h2h3:g
+b e2e4 d7d5:g e4d5 f7f6:g b1a3 a7a6:g f1b5 d8d7:g b5a6 b7a6:g a3b1 d7e6:g
+w e2e4:t g7g6 f2f4:g b8a6 c2c4:g b7b5 d2d4:g f8h6 g1h3:g c8b7
+w e2e4:t c7c6 f2f3:g b8a6 g2g3:g f7f5 a2a4:g d8b6 b2b4:g
+b e2e4 e7e5:t f1e2 c7c5:g c2c4 a7a5:g g1f3 d8h4:g
+b d2d4 g8f6:t c2c4 e7e5:g g1f3 a7a5:g b1c3 h7h6:g c1f4 e5e4:g b2b4
+b e2e4 e7e5:t g1h3 f8c5:g h3f4 c5f2:g e1f2 b8a6:g a2a4
+b d2d4 g8f6:t g2g4 f6d5:g e2e3 f7f5:g f1h3 d5c3:g a2a3 f5g4:g d1g4 e7e6:g
+b e2e4 c7c5:t f2f4 b8c6:g f1c4 b7b5:g d1f3 g7g5:g f4g5
+w d2d4:t d7d5 c2c4:t c8e6 g2g3:g g7g6 b1c3:g f7f6 e2e3:g a7a5
+w d2d4:t e7e6 b1c3:g g8f6 c1h6:g e6e5 f2f3:g f6g4 d4e5:g g4f2
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1b5 b8d7:g h2h4 f7f5:g b2b4 f5f4:g b1c3 g7g6:g g2g4
+b e2e4 e7e5:t g1f3 g7g5:g f3d4 g8f6:g a2a4 f8c5:g f2f3 c7c6:g d4b3 d7d5:g h2h4
+b e2e4 c7c5:t d2d4 e7e5:g g2g4 h7h5:g f1g2 b8c6:g
+w e2e4:t c7c5 b2b4:g d8c7 d1e2:g d7d5 b4b5:g c8d7 f2f3:g d7g4 e2c4:g c7a5 b1a3:g
+w e2e4:t h7h5 b2b4:g e7e5 d2d4:g f8d6 a2a4:g e8e7 d4e5:g e7f8 g2g3:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d5 f1e2:g d8e7 e2d3:g e8d7 b1c3:g e7e4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t a7a5 f2f3:g d8e7 h2h4:g b7b5 c3e2:g e7c5 c4f7:g
+b e2e4 e7e5:t g1f3 g8f6:t e1e2 f8b4:g f3e5 b4d2:g e5g6 h7h5:g e2d2 b8c6:g f1e2 b7b5:g
+b d2d4 g8f6:t b1c3 e7e6:g a1b1 a7a5:g g1f3
+b e2e4 e7e5:t f2f3 f8a3:g f3f4 a3b2:g f1d3 b7b5:g c2c4 b8c6:g f4f5 b2c1:g
+b d2d4 e7e5:x d4e5 b8c6:t e1d2 c6e5:g e2e4 d8g5:g f2f4 e8e7:g f1b5 e5c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 c6d4:g c4e6 d4e6:g f2f3 b7b6:g c2c4 a7a5:g
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g e7h4 d2d3:g h4f6 f3d4:g c7c5
+b e2e4 c7c5:t d1g4 d7d5:g g4d7 d8d7:g e4e5 f7f5:g f1a6 d7e6:g
+w e2e4:t e7e5 a2a4:g g7g5 e1e2:g e8e7 c2c4:g e7f6
+w e2e4:t e7e5 f2f4:x f7f5 g2g4:g e5f4 f1a6:g e8f7 a6c4:g f7e7 c4g8:g d7d6
+w d2d4:t d7d5 e2e4:x c7c6 c1h6:g g8f6 h6g5:g e7e5 f1c4:g c8g4 a2a4:g d5e4 c4d5:g g4e2
+w e2e4:t e7e5 g1f3:t f8d6 f1e2:g d8h4 f3h4:g b7b5 e2h5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8f6 c4b5:g f6d7 b5a4:g d8f6 a2a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 h1g1:g g8e7 c4f7:g
+w e2e4:t e7e5 f2f4:g a7a5 f4e5:g e8e7 f1d3:g f7f5 c2c3:g g8f6
+b d2d4 g8f6:t b1d2 f6h5:g c2c3 f7f6:g f2f3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f5 f2f3:g e7e6 f1e2:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 h7h5:g c1d2 f8d6:g d1b3
+w e2e4:t a7a6 f1a6:g g7g5 a6f1:g c7c5 h2h4:g g5h4 d1f3:g e7e6
+w e2e4:t e7e5 f2f4:x f7f5 d1h5:g e8e7 h5e8:g e7d6 g1h3:g
+b e2e4 c7c5:t d2d4 c5d4:t d1e2 b7b6:g e2c4 a7a5:g f2f3 c8b7:g c1g5 a8a6:g g5c1 b7c8:g h2h3
+w e2e4:t e7e5 g1f3:t g8e7 a2a3:g e7f5 c2c3:g f8d6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c2c3:g g7g5 f3g1:g g8f6 c4d3:g h7h6 d3c2:g d6b4 c3b4:g
+b d2d4 d7d5:t g2g3 e7e6:g e2e4 c7c5:g d1g4 h7h5:g g4h5
+w d2d4:t d7d5 e2e4:x e8d7 c1d2:g g7g6 d1c1:g
+b e2e4 e7e5:t b1a3 g7g6:g f1c4 d7d5:g g1h3 b8a6:g c4a6
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g g8f6 f3e5:g b7b6
+w e2e4:t e7e5 g1f3:t g7g6 b2b4:g f8b4 b1a3:g
+w e2e4:t a7a5 b2b4:g d7d5 g2g4:g g8f6 b1c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 a2a4:g g7g6 g2g3:g e8d8 c4e6:g
+w e2e4:t e7e5 f1c4:g f8e7 c4d5:g g8f6 d1e2:g a7a5 g1h3:g e7a3 d2d4:g
+w e2e4:t e7e5 d2d4:t d8g5 g2g3:g g5f5 a2a3:g f5e4
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g f8e7 g2g3:g g8f6 f3e5:g c6b4 c2c4:g
+w e2e4:t c7c5 c2c3:g c5c4 f2f3:g f7f6 f1c4:g g8h6 d1b3:g b8c6
+w e2e4:t d7d6 f1a6:g b7b5 c2c4:g c8f5 a6b5:g
+b e2e4 c7c5:t b1a3 d7d5:g f1d3 h7h5:g
+w e2e4:t e7e5 g1f3:t g7g6 d1e2:g g8h6 h2h4:g h6f5 d2d4:g f5h4
+w e2e4:t e7e5 f2f4:g e5f4 g1e2:g b7b5 d2d4:g f8b4 d1d2:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d7 d4d5:g a7a5 b1a3:g c7c6 g1e2:g g7g5 e1d2:g d7c7
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 f8a3:g c2c4 g8h6:g g2g4 f7f6:g f1d3 e8f7:g d4c6
+w e2e4:t e7e5 f2f4:g d7d6 f1b5:g b8c6 h2h4:g e8e7 f4f5:g f7f6
+b e2e4 e7e5:t b1a3 f7f6:g f2f3 e8e7:g e1e2 d7d6:g e2e3 b8a6:g a3b1 c7c6:g
+w e2e4:t e7e5 g1f3:t b8a6 b2b4:g b7b6 a2a3:g a6b8 d1e2:g
+w e2e4:t g8h6 a2a4:g a7a5 d2d3:g e7e5
+w e2e4:t e7e5 d2d4:t e5d4 f1c4:g f8b4 d1d2:g f7f5
+w d2d4:t d7d5 c2c4:t g8f6 d1a4:g b8c6 e2e4:g d5e4 a4c6:g f6d7 c6c7:g d7c5
+w e2e4:t e7e5 f2f4:x g8e7 b2b4:g b8c6 d2d4:g h8g8 a2a3:g c6b4 a3b4:g d7d6
+b d2d4 g8f6:t g1f3 b7b6:g d1d2 c8b7:g d2g5 c7c5:g g5f4
+b d2d4 d7d5:t c2c4 e7e6:t g1f3 g7g6:g f3g5 d5c4:g g5f7 d8d7:g f7h8 h7h5:g
+b e2e4 e7e5:t g2g3 d8h4:g c2c4 h4e4:g d1e2 e4c4:g
+w e2e4:t e7e5 g1f3:t g8h6 g2g4:g h6f5 f3g1:g h7h6 b2b4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g8e7 e4e5:g h7h5 d2d4:g b8a6 b1c3:g d7d5 d1d3:g a6b8
+w e2e4:t e7e5 g1f3:t d7d6 b1c3:g h7h6 d2d3:g g7g5 f1e2:g c8h3 g2h3:g
+b d2d4 g8f6:t g2g3 f6d5:g f2f3 b8c6:g b2b3 d5e3:g b1d2 e3c2:g e1f2 c6e5:g
+w e2e4:t c7c5 d2d4:t d8c7 h2h4:g c7f4 f1d3:g d7d5 d3c4:g
+w e2e4:t e7e5 g1f3:t g7g5 h1g1:g d7d5 d2d4:g f7f6 d4e5:g c8f5 h2h4:g f6e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 c2c3:g g7g6 f3d4:g d8f6 e1f1:g a3b2
+b e2e4 e7e5:t g1h3 g7g5:g h3g5 c7c5:g f2f3 f8e7:g g5f7 g8f6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c5 c4b5:g b8c6 a2a4:g c8e6 c2c4:g e6c4 g2g4:g d8c7 b5c4:g d6d5
+w e2e4:t c7c5 b2b4:g d7d6 f1e2:g d8b6 e2g4:g b6b4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4b5 d4c2:g d1c2 f8e7:g b1a3 f7f5:g c2b3 g7g5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 e7e5:g d4e5 f8b4:g c2c3 b4c3:g b2c3 a7a5:g
+b e2e4 e7e5:t g1f3 g7g5:g h1g1 c7c6:g a2a4 f8d6:g f3h4 g8h6:g b1c3 g5h4:g b2b3
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b8c6 a4b5:g c8e6 g1f3:g d8d7 f3e5:g
+w e2e4:t c7c5 d2d4:t d8c7 f2f4:g c7f4 a2a4:g f4f2 e1f2:g e8d8
+b e2e4 c7c5:t d2d4 c5d4:t g1h3 e7e6:g e4e5 f8b4:g c1d2 d8f6:g d1g4 g7g5:g
+b d2d4 g8f6:t g1h3 f6g4:g c2c3 a7a6:g d1c2
+w e2e4:t f7f6 d1g4:g h7h6 g4g5:g d7d6
+w e2e4:t e7e6 b2b4:g f8c5 c1b2:g c5d6 b2d4:g
+w e2e4:t e7e5 g1f3:t c7c5 f1a6:g b7b6 h1f1:g c5c4 f3g5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g8h6 h2h4:g c8f5 e1e2:g b8d7 d2d4:g d8a5 e2e3:g d7e5
+w e2e4:t e7e5 d2d4:t d8f6 b2b3:g f6f5 c1h6:g b8c6 c2c4:g f8c5 a2a3:g g7g6 e4f5:g c6a5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1e2 d7d5:g e2a6 b8d7:g g1e2 g7g5:g
+b e2e4 e7e5:t f1c4 b7b6:g c4f7 e8f7:g a2a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 f3e5:g b4c3 b1c3:g a7a6 c4d5:g c6e7 d1e2:g e7d5 e5f3:g d5e7
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 e8e7:g g2g4 f7f6:g d4e5 c8f5:g a2a3 f5d3:g a4c2 d5c4:g
+w e2e4:t e7e5 b1c3:t g8h6 d2d4:g b8a6 d4e5:g d8h4 c1h6:g h4h6 f1a6:g
+w e2e4:t g7g6 d2d4:g g6g5 b1c3:g b7b5 b2b4:g c7c6 c1g5:g b8a6 a2a3:g f8h6
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 d8d5:g b2b4 d5d7:g e2g4 h7h6:g g4e6
+b d2d4 g8f6:t c2c4 d7d5:g g1h3 b7b5:g b1c3 b5c4:g
+w d2d4:t g8f6 a2a4:g h8g8 g2g4:g h7h6 a1a3:g c7c5 c1f4:g g7g6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f5 d2d3:g d8b6 f2f4:g b8a6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t e7e6 f2f4:g f7f6 a3b4:g
+w e2e4:t e7e5 g1f3:t f8e7 f1c4:g a7a5 c4f7:g e8f7 c2c4:g e7d6 f3e5:g
+w d2d4:t d7d5 c2c4:t d8d6 d1a4:g e8d8 c4c5:g d6h2 a4e8:g d8e8
+b d2d4 g8f6:t c2c4 h8g8:g a2a3 c7c6:g d4d5 c6d5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8h6 a2a3:g d7d6 b2b4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t f7f6 f1d3:g b8a6 a2a3:g e8f7 c3b5:g f7g6 d3c4:g e7e6
+w e2e4:t b7b5 c2c3:g b5b4 h2h4:g c8a6 h4h5:g b8c6
+b e2e4 e7e5:t b1c3 g7g5:g b2b4 e8e7:g d1g4 g8h6:g f1a6 f8g7:g
+w e2e4:t e7e5 f2f4:g g8f6 f1e2:g b8a6 e2d3:g a8b8
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 f6d5:g b2b3 c8e6:g e1e2 h7h6:g
+b e2e4 e7e5:t b1c3 f8d6:g d1h5 a7a5:g g1f3
+b e2e4 e7e5:t g1f3 c7c5:g b1c3 f7f5:g e4f5 f8e7:g c3b1 d7d5:g h2h3
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f8c5:g f2f4 f7f5:g e4f5 e5f4:g a2a3 a7a5:g
+w e2e4:t f7f6 b2b4:g b7b6 h2h4:g c8a6 c2c4:g a6b7
+w e2e4:t e7e5 a2a3:g b8c6 h2h3:g d8e7 d1h5:g c6b4 h1h2:g
+w e2e4:t e7e5 g1f3:t c7c6 a2a4:g c6c5 c2c4:g b7b6 a1a2:g b8a6 f3e5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t f3e5 c6e5:g b5e2 h7h5:g f2f3 g8h6:g h2h3 h6g4:g h3g4 f5f4:g e1f2
+b d2d4 d7d5:t c1e3 b7b5:g g1h3 c8e6:g
+b e2e4 c7c5:t c2c4 g8h6:g a2a4 h6g4:g d1f3 g4f2:g f3b3 d8c7:g b3c2
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g c2c3 h7h5:g d1e2 d8h4:g e2f2
+b d2d4 g8f6:t c1h6 b8c6:g d4d5 f6d5:g h6d2 e7e5:g b2b3
+w e2e4:t e7e5 f2f4:x d7d5 e4d5:g e5f4 d1e2:g f8e7 e2e4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5f1 f5e4:g f1a6 g7g5:g b2b3 b7a6:g
+b d2d4 d7d5:t c2c4 e7e5:g h2h3 d5c4:g b1c3 f7f6:g b2b4 c8e6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t a7a5 d1d2:g b8a6 g2g3:g
+b e2e4 d7d5:g f1e2 f7f5:g e2f1 e8f7:g h2h3
+w d2d4:t g8h6 c2c4:g f7f5 b1d2:g e8f7
+w e2e4:t e7e5 g2g4:g d8f6 b2b4:g f6e7
+b d2d4 d7d5:t h2h4 a7a5:g e2e3 c7c5:g d1g4 c5d4:g g4c8 d4e3:g
+b e2e4 e7e5:t g1f3 b7b6:g f1b5 f7f5:g b5f1 f5e4:g
+b e2e4 e7e5:t g2g3 f8b4:g f1e2 f7f6:g a2a3 c7c5:g f2f3 b8c6:g
+b d2d4 d7d5:t h2h3 a7a5:g c2c4 e7e6:g c4d5 f8e7:g d1a4 d8d7:g d5e6 e7b4:g
+w e2e4:t e7e5 g1f3:t f7f6 c2c4:g f8d6 f1d3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5f4:g d1g4 f8a3:g g4h3 d8h4:g
+b e2e4 d7d5:g e4d5 g8f6:t f2f3 a7a5:g f1a6 c7c5:g b1a3 f6g4:g a3b5 g4h6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g a7a6 h4g5:g d7d5 f1e2:g c8g4 c2c4:g b8d7
+b e2e4 e7e5:t b1c3 c7c5:g f1d3 g7g5:g c3b5
+w e2e4:t e7e5 g1f3:t f8e7 d2d3:g e7h4 f3d4:g g7g5
+b e2e4 e7e5:t g1f3 b8c6:t h2h4 b7b5:g h1h2 h7h6:g c2c3 g7g6:g f1c4 d8h4:g
+b d2d4 g8f6:t c2c4 c7c5:g g2g4 c5d4:g f1h3 d7d5:g f2f3 d5c4:g e1f1 c8e6:g c1g5 h8g8:g
+w d2d4:t g8f6 c1e3:g h7h6 g2g3:g f6g4 e3d2:g b8c6 d4d5:g a7a5 g1f3:g
+w e2e4:t e7e5 g1f3:g d7d6 d2d4:g c8g4 g2g3:g
+b e2e4 e7e5:t g1f3 f8a3:g h2h3 b7b5:g f3h2 c7c6:g f1d3 e8e7:g h2f1 b8a6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t d7d5 f2f4:g d5c4 f4f5:g h7h6 a2a4:g
+w e2e4:t e7e5 h2h4:g f8a3 f2f3:g a3d6 d2d4:g d6e7 g2g4:g f7f6
+w e2e4:t g8h6 d2d3:g e7e6 h2h4:g a7a5 d1f3:g b7b6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g7g6 f2f4:g a7a5 c3b5:g f8h6
+b e2e4 e7e5:t f1e2 h7h5:g b2b4 b7b5:g g2g3 d7d5:g b1a3 f8d6:g e4d5 d8d7:g
+w e2e4:t e7e5 b1c3:t g7g5 c3b5:g d8f6 a2a4:g c7c5 b5c7:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8h6 h2h4:g b7b6 e4e5:g c8b7 f1c4:g
+b e2e4 e7e5:t f1d3 g8e7:g g1h3 e7d5:g g2g3
+b e2e4 e7e5:t f2f4 a7a6:g g1h3 g7g6:g f1a6 b8a6:g f4e5
+b d2d4 e7e5:x d4e5 b8c6:t d1d3 f8c5:g b1a3 a7a5:g d3c4
+b e2e4 c7c5:t f1e2 b7b5:g g1h3 d8b6:g
+b d2d4 g8f6:t c1g5 c7c5:g d4c5 e7e6:g a2a4 d8a5:g c2c3 f6g4:g e2e4 g4h2:g
+b d2d4 f7f5:g c1e3 e8f7:g g1f3 e7e5:g f3e5 f7e8:g e3g5 f5f4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g g8h6 f2f4:g h6f5 d1f3:g b7b6 c4c5:g h8g8 b2b3:g d4e3
+b e2e4 e7e5:t f1e2 b8a6:g e2f3 a6b8:g c2c4 f7f5:g e4f5 b7b6:g
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g f6h5 f3h2:g d8h4 b2b4:g f7f5
+w e2e4:t c7c6 g2g3:g f7f6 a2a4:g b7b5 f2f3:g e8f7
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 c6a5:g d2d3 a5c4:g f3e5 f7f6:g f1e2 c4a3:g g2g4 a7a5:g
+b d2d4 d7d5:t c2c4 e7e5:g c1f4 e5d4:g g1h3 d8d6:g e2e4 b7b5:g a2a4 c8g4:g d1g4 d6c5:g f4h6
+b d2d4 g8f6:t c2c4 e7e5:g e2e3 f6d5:g c4c5 e5e4:g d1f3 f7f5:g
+w d2d4:t d7d5 c2c4:t e7e5 g2g4:g b8c6 c1e3:g f8b4 d1d2:g d8d6 b1c3:g c6d4
+w e2e4:t b7b6 d2d4:g g8f6 c2c4:g f6g4 b2b3:g b8c6 c1e3:g
+w e2e4:t e7e5 b2b3:g a7a6 h2h4:g g8e7 g1f3:g b7b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g6 c3d4:g b8c6 f1b5:g c6a5 b5d7:g e8d7
+b d2d4 d7d5:t c1d2 g7g6:g d2e3 c8g4:g b1a3 f7f5:g e3g5 a7a5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 e1d2:g b8c6 c3a4:g c8d7 c2c4:g c6d4 f2f4:g a8b8 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 g2g3:g d7d6 c4f7:g e8e7 f7e8:g g8h6
+w e2e4:t c7c6 f2f3:g d7d6 f1d3:g c8g4 f3g4:g
+w e2e4:t h7h5 d1f3:g c7c6 f3d3:g d7d6
+b d2d4 g8f6:t a2a3 e7e6:g a3a4 e6e5:g g1f3 a7a5:g c2c4 e8e7:g f3g1
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b2b3 d8d6:g c1a3 g8f6:g a3c5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b6 f2f3:g d8d4 d1e2:g e7e5 e2f2:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8h6 h2h3:g h6g8 b1c3:g d8g5 a2a4:g f7f6 b2b4:g
+w e2e4:t c7c5 d2d4:t d7d5 g1h3:g c8e6 h3f4:g c5c4 d1h5:g e8d7 f1d3:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8h6 d4e5:g c6e5 e1e2:g h6g4 f3g1:g
+w d2d4:t c7c6 g1h3:g d8a5 c1d2:g a5d2 b1d2:g g8h6 h3g5:g h6f5 d2e4:g
+b d2d4 g8f6:t b1a3 f6h5:g d4d5 c7c6:g d5c6 g7g5:g b2b3 a7a5:g
+w e2e4:t c7c5 b2b4:g f7f5 f2f4:g f5e4 d2d4:g g7g6 h2h4:g d8a5 h1h2:g
+w e2e4:t e7e5 g1f3:t f7f5 c2c4:g f8a3 d2d3:g b7b6
+w e2e4:t e7e5 c2c4:g d7d6 h2h3:g b8c6 d1e2:g d8g5 g2g4:g g5f5
+w e2e4:t c7c5 g2g4:g h7h5 f2f4:g g8h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 c1f4:g c8f5 g1f3:g g8f6 c3d4:g f6e4
+w e2e4:t c7c5 d2d4:t f7f5 e4f5:g h7h6 f1b5:g g8f6 c1h6:g d8a5 b1d2:g h8h6 d1h5:g e8d8
+b e2e4 e7e5:t g1f3 d8h4:g c2c4 h4f4:g f3d4 f4f3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4d3 b2b3:g g8f6 g1f3:g f6d5 d1d2:g d5c3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t d1e2 b7b5:g e2d2 f8c5:g d2e3 g7g5:g f1b5 c5b4:g e1e2 d4e3:g
+w e2e4:t h7h5 h2h3:g g8h6 c2c4:g f7f6 d1c2:g d7d5 c4d5:g d8d7
+w e2e4:t g8h6 g1f3:g d7d6 f3h4:g c8f5 h1g1:g b7b6 h4f5:g
+b e2e4 e7e5:t f2f4 d7d5:g d1f3 h7h5:g g1e2 f8d6:g e1d1 c8d7:g b1c3 f7f6:g f4f5 d5e4:g
+w e2e4:t g8f6 f1e2:g g7g5 b1c3:g a7a5 g2g4:g f8h6 e2c4:g
+b d2d4 d7d5:t c1d2 c8h3:g d2f4 c7c5:g
+w e2e4:t e7e5 g1f3:t f8a3 f3e5:g g7g5 e1e2:g e8f8
+w e2e4:t e7e6 h2h3:g g8f6 a2a4:g c7c6 b1c3:g d7d5 f2f4:g b8a6 d1e2:g f8d6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8e7 b1a3:g b8c6 f2f4:g c6a5 c3d4:g e7d6 a3c2:g d6f4 g1f3:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 f6h5:g h2h3 f7e6:g d1g4 d8d3:g g4d1 b8c6:g f1e2 g7g5:g
+w e2e4:t g8h6 d2d4:g f7f6 f1a6:g b8a6 e1f1:g a6b8
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5d3 g7g5:g f3e5 c6e7:g e5d7 c7c5:g d7e5 c8h3:g c2c3 h7h6:g a2a4
+w e2e4:t c7c5 b2b4:g h7h6 a2a3:g h8h7 g1e2:g d7d6 h1g1:g b7b5
+b e2e4 e7e5:t g1h3 d7d5:g b2b3 g7g5:g c2c3 d5e4:g f1b5 c8d7:g d1f3 f8g7:g f3e4
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 d8g5:g d4c6 a7a6:g h2h4 g5g4:g h1g1 b7c6:g d1g4 g8f6:g
+w e2e4:t e7e5 a2a4:g b7b6 d2d4:g e5d4 b1d2:g e8e7 h2h3:g
+b d2d4 g8f6:t h2h4 a7a5:g c1f4 h7h5:g b1d2 c7c5:g f4g3 c5d4:g g1f3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a6 d1e2:g d4c3 e2e3:g a6a5 e3d2:g c3d2 e1e2:g d2c1q g1f3:g
+b e2e4 c7c5:t d2d4 c5d4:t b1a3 e7e6:g f2f4 f8b4:g c2c3 b4a3:g c3d4 g8f6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1b5 e8e7:g h2h4 g8f6:g h1f1 f6d5:g f3h2 g7g5:g h4h5 d8d6:g
+b e2e4 c7c5:t f2f4 b8a6:g b2b4 f7f6:g h2h3 d7d6:g f1a6
+w e2e4:t e7e5 g1f3:t d8h4 f3g5:g h4e4 g5e4:g f8b4 d1e2:g f7f5 f2f4:g c7c5 e2h5:g e8f8
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e4e5 b8a6:g h2h4 d7d5:g a2a3 d4d3:g b1d2 h7h6:g
+b d2d4 d7d5:t c1h6 c7c6:g e2e3 g7g5:g b1c3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5b6 h2h4:g a7a5 b4b5:g d8f6 a2a4:g f6g6 d2d4:g g8f6 c4a2:g
+w d2d4:t d7d5 e2e4:x e7e5 c1h6:g c8e6 c2c4:g f8a3 h2h4:g f7f5 d1c1:g d5c4 b2a3:g d8d4
+w d2d4:t d7d5 c2c4:t g7g5 g2g4:g e7e6 d1d3:g c7c6 c1g5:g d5c4 d3h7:g d8a5
+w e2e4:t f7f5 e4e5:g c7c5 h2h4:g f5f4 g2g4:g
+b e2e4 e7e5:t h2h4 d7d6:g d1f3 b8c6:g h4h5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 e8d7:g c1e3 g8h6:g d1c2 d8f6:g b1a3 d5c4:g c2d2
+w e2e4:t e7e5 g1f3:t f8c5 a2a4:g g8h6 d2d4:g e5d4 f3g5:g d7d5 c1d2:g e8g8
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f8b4:g h2h3 g7g5:g f3d4 b4f8:g b2b4 c6b8:g
+b e2e4 e7e5:t b1c3 f8d6:g c3e2 a7a5:g c2c3 h7h6:g d2d3 d8g5:g c1f4 f7f5:g d1c1
+w e2e4:t e7e5 f2f4:g d7d6 d1h5:g e5f4 h5b5:g b8c6 b5b7:g g7g6 b7b6:g f8e7 b6c7:g e7f6
+w d2d4:t g8f6 g2g4:g f6g4 c2c3:g d7d6
+w e2e4:t a7a6 b2b4:g c7c5 g1h3:g e7e6 d1h5:g d8b6
+w d2d4:t h7h5 c1d2:g d7d6 b2b4:g e7e6 a2a3:g b7b5
+b e2e4 e7e5:t d2d4 d7d6:g d1h5 g7g6:g h5e2 c8g4:g
+w d2d4:t c7c6 c1f4:g a7a5 f4c7:g e7e5 d4e5:g g8e7 f2f3:g
+b d2d4 g8f6:t c2c4 e7e5:g g1f3 a7a5:g f3d2 h7h6:g
+w d2d4:t d7d5 e2e4:x f7f5 d1h5:g e8d7 h5g6:g b8a6
+b d2d4 g8f6:t b1a3 a7a6:g a3c4 c7c5:g c4a3 c5d4:g e2e3 g7g5:g
+w e2e4:t e7e5 g1f3:t f7f5 e4f5:g d8g5 f3g1:g g5f6
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 b7b5:g c1d2 e7e6:g d1f3 d7d5:g a2a4 d8a5:g e4d5 g7g5:g d5e6
+w d2d4:t d7d5 c2c4:t b8d7 g1f3:g h7h6 f3g1:g d5c4 g2g4:g a8b8 c1f4:g d7e5
+w e2e4:t b8c6 c2c4:g c6a5 a2a4:g a5b3 f2f4:g b3c5 f4f5:g c5e4 d1c2:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1e3 f8d6:g d1b3 b7b5:g e5e6 d6b4:g e3d2 b4c3:g
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g f8d6 b2b4:g g7g5 h4g5:g d6c5 h1g1:g f6e4
+w e2e4:t c7c5 f1c4:g f7f5 e4f5:g b8c6 c4d5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 c7c5:g b1c3 b7b5:g d5d6 g8e7:g e1e2 b5c4:g c3b5 c8d7:g
+b d2d4 d7d5:t g1f3 d8d6:g c2c4 b8a6:g
+w e2e4:t f7f6 f2f4:g b8c6 f4f5:g b7b6 d1g4:g d7d5 b1a3:g
+w e2e4:t e7e5 g1f3:t f8a3 d2d3:g h7h6 g2g3:g a3d6 d1d2:g g7g5 d2g5:g h6g5 c2c4:g b8c6
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 d8d6:g f1b5 c7c6:g c2c4 c6b5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4c5 d8a5:g b1d2 d7d6:g f2f3 a5a6:g h2h3
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1f4 d6f4:g g2g4 g7g5:g d1d8 e8d8:g c2c4
+b d2d4 d7d5:t a2a4 f7f5:g c2c4 a7a5:g c4d5 h7h6:g c1h6 g8h6:g e1d2 h8h7:g b1a3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t a2a4 f7f6:g e5e6 b8c6:g b1d2 d8e7:g a1a2 d4d3:g
+b e2e4 e7e5:t f2f4 g7g5:g f1c4 f8a3:g f4f5 a3b2:g c4b3 g5g4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d8f6 g2g4:g c8d7 c1d2:g f6h6 f1e2:g d4d3 e2d3:g h6h3
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t d1f3 f7f5:g c1d2 a7a6:g
+b d2d4 d7d5:t g1h3 e8d7:g e2e4 c7c5:g h3g5 b8a6:g c1e3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f5 f1e2:g a7a6 e2a6:g c6a7 e1e2:g
+b e2e4 c7c5:t c2c3 e7e5:g b1a3 g8f6:g f1a6 g7g5:g a6c4 b7b5:g a3c2 a7a5:g
+w e2e4:t e7e5 d1h5:g f8c5 g1h3:g b7b6 h5e5:g c5e7 e5f6:g
+w e2e4:t c7c5 d2d4:t d7d5 e4d5:g b8d7 b1a3:g g7g6
+b d2d4 g8f6:t d1d2 a7a6:g c2c4 g7g5:g b1a3 h7h5:g f2f4 d7d5:g e2e4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f1d3:g c8e6 d3a6:g e6h3 c3b1:g d8d4 d1f3:g
+w e2e4:t e7e5 d2d4:t b7b6 g1f3:g e8e7 f3g1:g e7e6 d1d3:g g8e7 d4d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 f8a3:g b2b4 a3c1:g d2d3
+w e2e4:t c7c5 g2g4:g d8a5 f1d3:g b8c6 c2c3:g g8h6 d3e2:g a7a6 h2h3:g
+b e2e4 c7c5:t e4e5 c5c4:g b1a3 b7b5:g c2c3 c8b7:g a3b5
+b d2d4 g8f6:t a2a3 c7c6:g c1h6 d8a5:g d1d2 h8g8:g b2b3 d7d6:g h6f4 a5a3:g
+w d2d4:t d7d5 c2c4:t c8g4 e2e4:g d5c4 d1a4:g b8d7 b1c3:g g4d1 a4c6:g
+w e2e4:t e7e5 g1f3:t b7b5 d2d3:g h7h6 c1e3:g c7c5 f1e2:g f7f5 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 d1d2:g g7g6 f3h4:g b4d6 c2c4:g
+b d2d4 f7f5:g c1g5 e7e6:g e1d2 d8f6:g e2e4 e8e7:g e4f5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1c2 d7d5:g c1d2 d8d7:g b2b4 d7c6:g g1h3 d5d4:g b1c3 c6c4:g
+b e2e4 d7d5:g e4d5 g8f6:t f2f3 e7e5:g g2g3 f6d5:g f1h3 g7g5:g h3d7 c8d7:g
+b d2d4 d7d5:t c2c4 d5c4:g b2b3 d8d6:g b3c4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a5 d2d4:g g8f6 f2f4:g d7d5 e4e5:g f6h5 f1b5:g b8d7
+w e2e4:t e7e5 d2d4:t h7h6 c2c4:g h6h5 b1a3:g
+w e2e4:t e7e5 f2f4:g d7d5 g2g4:g e5f4 g1f3:g d8e7 f1h3:g b8a6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 b1c3:g g8e7 b2b4:g c6b4 d1d4:g
+w d2d4:t d7d5 c1f4:g b8d7 e1d2:g a7a6 g2g4:g
+b d2d4 d7d5:t c2c4 e7e5:g a2a4 e5e4:g b2b4 f8d6:g c1a3
+b e2e4 e7e5:t d1h5 d8g5:g f1e2 b7b6:g b2b3 c7c5:g
+w e2e4:t g8h6 f2f4:g e7e5 b1c3:g f7f6 d2d4:g b7b5 c3b5:g c8b7 b5a7:g f8e7
+b d2d4 d7d5:t b1d2 g8h6:g a2a4 g7g6:g d2e4 f7f5:g c1d2 a7a6:g h2h3 c8e6:g d2g5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8h6 e1e2:g h6g4 d1a4:g d4c3 a4b4:g
+b d2d4 d7d5:t c1g5 c7c5:g g1f3 c8e6:g h2h4 d8a5:g c2c3 c5d4:g g5f6
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3g5 d8b6:g b1d2 c8f5:g f1b5 b8c6:g g2g4 e8d7:g
+b d2d4 d7d5:t c2c4 e7e5:g h2h3 c8f5:g d1a4 c7c6:g h3h4 d5c4:g g1f3
+w d2d4:t d7d5 e2e4:x c8f5 f2f4:g e7e5 b1c3:g d5e4
+b d2d4 g8f6:t c1g5 e7e5:g c2c3 h7h5:g d1d2 e5d4:g g5f4 c7c5:g f2f3
+b e2e4 e7e5:t b1c3 g7g5:g f1c4 f7f5:g c4e6 g8f6:g e6d7
+b e2e4 c7c5:t g1f3 b7b5:g f1c4 f7f5:g h2h4 g7g5:g g2g3 b8c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 a7a5:g e5d7 a8b8:g d7f6 g8f6:g d2d4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1a4 b7b5:g d2d3 f8b4:g a4b4 a7a6:g b1d2
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1h5 g7g5:g h5f7 e8f7:g b1c3 f7f6:g g2g3
+b e2e4 e7e5:t f1e2 b7b5:g d2d4 f7f5:g c1f4
+b e2e4 c7c5:t g1f3 d7d6:t d2d3 f7f5:g c1d2 c5c4:g a2a4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 c4f7:g e8e7 f7g8:g d8e8 c2c4:g g7g6 f3g5:g c6b4
+w d2d4:t c7c6 a2a4:g h7h6 b1a3:g g8f6 f2f4:g g7g6 g1f3:g
+w e2e4:t c7c5 f1e2:g d7d6 g2g4:g e7e6
+b d2d4 d7d5:t b2b4 a7a6:g b1a3 c7c6:g g1h3 c8h3:g c1e3 g7g6:g g2g3 f8g7:g
+w e2e4:t c7c5 d2d4:t g8f6 h2h3:g c5c4 f1c4:g f6e4 c1h6:g d7d6 b2b3:g e4d2 c4d5:g
+b e2e4 e7e5:t g1h3 a7a5:g h1g1 g8h6:g f1d3
+w e2e4:t e7e5 f2f4:x d7d6 d1g4:g b8a6 c2c4:g g8h6 g4d7:g d8d7 a2a4:g d7e7 b1a3:g h6g8
+b e2e4 e7e5:t g1f3 g8f6:t c2c4 h7h6:g b1a3 c7c6:g a3c2 g7g6:g g2g3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 h7h5:g d1a4 b8c6:g c3d1 h8h7:g a4b3 h5h4:g d1c3 c6b8:g b3b7
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t d7d5 a2a4:g d5e4 g2g4:g b7b6 f1g2:g f6h5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 f3e5:g c6e5 f2f3:g c7c5 h1g1:g e8d8
+w d2d4:t d7d5 g1f3:g c8d7 c2c4:g f7f5 c4c5:g a7a5
+w e2e4:t e7e5 g1f3:t e8e7 b2b3:g g7g6 b1a3:g b7b6 g2g4:g
+w e2e4:t e7e5 d1h5:g d7d6 f2f4:g d8f6 h5f7:g f6f7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4b5 f6e4:g g2g4 h7h5:g g4h5 f8e7:g d2d3
+w e2e4:t e7e5 f2f4:g e5f4 g2g4:g b8c6 e1e2:g g7g6 g4g5:g c6d4 e2d3:g
+b d2d4 e7e5:x a2a4 f8b4:g c2c3 b4c3:g b1c3 d7d6:g
+b d2d4 f7f5:g e2e4 f5e4:t f1c4 d7d6:g g2g4 c8g4:g
+w e2e4:t e7e5 g1f3:t g8h6 b2b4:g g7g5 f1c4:g f8d6 c4f7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 h7h5:g a2a4 b7b6:g b2c3 d7d5:g d3c4 c8a6:g
+w d2d4:t d7d5 c2c4:t d5c4 g1f3:g h7h5 h2h4:g c8f5 e2e4:g b7b5 f1c4:g b5c4 b2b4:g d8d4
+b e2e4 e7e5:t f2f4 b8c6:g f1a6 d8h4:g g2g3 d7d5:g g1f3 h4h2:g
+b e2e4 c7c5:t f1d3 h7h6:g f2f4 f7f5:g e1f2 a7a6:g b1c3 b7b5:g a1b1
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g1h3 f6g4:g c4b5 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g1 d7d5:g d1f3 a7a5:g d2d3 c6b4:g e4d5
+b d2d4 d7d5:t e2e3 a7a6:g h2h4 f7f6:g g2g3 a8a7:g d1d3 c7c5:g b1c3 a7a8:g
+b d2d4 f7f5:g e2e4 f5e4:t d1f3 e4f3:g f1a6 f3g2:g
+b e2e4 c7c5:t f1b5 f7f5:g b1a3 f5e4:g b5a6 h7h6:g d1g4 h8h7:g f2f4 b8a6:g
+b e2e4 e7e5:t d2d4 d7d6:g c1h6 c7c5:g c2c4 a7a6:g f1e2 c8g4:g h6c1 d8d7:g b2b4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8f5 h2h4:g f5g6 d1c2:g g6d3 b1a3:g d8d5 b2b3:g d5d4
+w e2e4:t c7c5 d2d4:t c5d4 b2b3:g f7f6 c1a3:g d8c7 f1c4:g g7g6 c4b5:g f8g7 a3d6:g
+w e2e4:t e7e5 g1f3:t c7c6 f1e2:g f8d6 d2d3:g a7a5 b2b3:g d6c7 f3g1:g
+b e2e4 e7e5:t d2d4 f8b4:g d1d2 c7c5:g e1d1
+w d2d4:t d7d5 c2c4:t g8h6 d1d2:g b8a6 d2a5:g d5c4 a5c7:g
+b e2e4 e7e5:t g1h3 b8c6:g h1g1 b7b5:g b1a3 c8b7:g a3b1
+w e2e4:t d7d6 c2c4:g e7e5 a2a3:g c8h3 d2d3:g h3g2 d1a4:g e8e7
+b e2e4 e7e5:t d1f3 g8f6:g a2a3 f6e4:g f1b5
+b d2d4 e7e5:x g1f3 a7a6:g f3e5 g8f6:g b1a3 d7d6:g h2h4 h7h5:g e5f3 c8e6:g c1f4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g a2a4 d8h4:g g2g3 h4g3:g h2g3 g7g5:g a1a2 b7b5:g f1b5
+w e2e4:t e7e5 d2d3:g f8c5 f2f4:g g7g5 h2h4:g b7b5
+b e2e4 e7e5:t f2f4 d7d5:g f1b5 c8d7:g b5c4 f7f5:g c4f1 g7g5:g d1g4 f8c5:g g1h3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 g2g3:g a8b8 c2c4:g f8a3 d1d4:g h7h5 d4d7:g e8d7 b2b3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 a7a6:g d1d7 e8d7:g g1f3 f6e8:g f3d4 b8c6:g a2a4 h8g8:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 h2h3:g a3b4 f3h2:g b4a5 h1g1:g
+w e2e4:t e7e5 d2d4:t f8d6 f2f4:g d6a3 g1e2:g a3b4 e2c3:g g8f6
+w d2d4:t d7d5 c2c4:t c8f5 g2g4:g f5e6 c1h6:g
+w e2e4:t e7e5 g1f3:t f7f6 a2a4:g b7b6 f1c4:g f8a3 a1a2:g
+b e2e4 e7e5:t g1f3 g7g6:g f1c4 f7f5:g c4f7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5e2 d8f6:g f3g1 f8c5:g
+b d2d4 g8f6:t b1c3 b8c6:g c3d5 h7h5:g c2c4 h5h4:g e2e3 g7g5:g d1c2
+w e2e4:t e7e6 f2f3:g f8e7 a2a3:g e6e5 h2h4:g b7b6 h1h3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8a3 f1d3:g e8f8 f3e5:g c6e7 d1f3:g h7h5 b2a3:g e7c6 e5g6:g
+b d2d4 d7d5:t c2c3 b8a6:g d1b3 h7h6:g b1d2 c8h3:g b3b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 b1a3:g b8a6 f1b5:g f7f5 e1e2:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b4 f7f6:g c1g5 f8e7:g d1a4 e8f8:g
+b d2d4 g8f6:t c2c4 c7c5:g b1a3 h7h6:g f2f3 c5d4:g e1f2
+w e2e4:t e7e5 b1c3:t b7b5 a1b1:g a7a5 f1b5:g f7f6 c3d5:g a5a4 a2a3:g g8h6 b5c4:g
+w e2e4:t e7e5 g1f3:t f7f6 d2d4:g e5d4 e1d2:g f6f5 e4f5:g b8a6 f1a6:g d7d6 f3e5:g e8e7
+w e2e4:t h7h6 e1e2:g a7a6 g1f3:g f7f6 f3e5:g f6e5 b2b4:g c7c5 b4c5:g g7g5
+w e2e4:t c7c5 b2b3:g d7d6 d2d4:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 c4b5:g f7f5 f3d4:g e5d4 h2h3:g f5f4 e4e5:g g7g5 b5e2:g
+b e2e4 e7e5:t b1c3 f7f5:g a2a4 g8f6:g e4f5 a7a5:g c3d5
+w e2e4:t e7e5 g1f3:t c7c5 f1c4:g d8h4 f3e5:g g7g6 c4f7:g e8e7 e5f3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f8d6 c3d4:g d6e5 b1a3:g c6e7 d1c2:g e5d4 b2b4:g d7d5 f3h4:g
+b d2d4 e7e5:x a2a4 f7f5:g e2e4 c7c6:g f1b5
+b d2d4 e7e5:x b2b4 f8c5:g c1e3 c5b4:g b1c3 f7f6:g e3d2 c7c5:g d4c5
+b d2d4 d7d5:t e2e3 h7h5:g f1b5 b8d7:g f2f4 a8b8:g
+b d2d4 f7f5:g c1g5 b8a6:g a2a4 e7e6:g h2h4 f8e7:g h1h3 a6b4:g g2g3 b4a6:g g3g4
+b e2e4 c7c5:t d2d4 c5d4:t c2c4 b7b5:g f1d3 d7d5:g c4d5 a7a5:g c1f4 c8e6:g b1c3
+b d2d4 d7d5:t c1d2 h7h5:g g2g4 d8d6:g e2e3 g8f6:g f1g2 b7b5:g c2c3 h8h7:g
+b d2d4 f7f5:g c1f4 d7d5:g c2c4 h7h6:g g2g3 e7e5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5e2 c6b8:g a2a3 b8c6:g f3e5 g7g5:g
+b e2e4 e7e5:t f1d3 g7g5:g f2f4 f8a3:g d1f3 h7h6:g g2g3 e5f4:g f3f1 f7f5:g g3f4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1h5 f6h5:g c1g5 b8c6:g g5e7 a8b8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b5 c3d4:g f7f6 g2g3:g e8f7 f1b5:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 g2g4:g a8b8 c4f7:g
+b e2e4 c7c5:t d2d4 h7h5:g d1h5 b8a6:g g1e2 h8h5:g b1c3 b7b5:g e2f4
+b e2e4 e7e5:t b2b3 h7h5:g b3b4 b8c6:g f1c4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c5 c4d3:g f7f6 d3b5:g e8f7 f3e5:g f6e5 f2f4:g
+w e2e4:t c7c5 b2b4:g g8h6 e4e5:g c5b4 g1h3:g h6g4 h3g1:g d8a5 f1d3:g f7f6 h2h4:g
+w e2e4:t e7e5 g1f3:t f8a3 d2d3:g e8e7 c1f4:g e5f4 c2c4:g a3b2
+w e2e4:t b8a6 b1c3:g a6b4 d1h5:g b4c2 e1d1:g d7d5 c3d5:g g8f6 d1e2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 f6g4:g b1c3 b7b5:g g5h3 c8a6:g c4d3 g4f2:g d1h5
+b e2e4 e7e5:t g1h3 b8c6:g f2f3 g8e7:g f1b5 h7h5:g b1a3 c6d4:g h3f4 a7a6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 b2b4:g b7b5 b1d2:g d8f6 d1g4:g f6c6 g4d7:g
+w e2e4:t b8c6 b1c3:g f7f6 h2h3:g c6b4 d1g4:g a7a5 g4g7:g b4a2
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 h7h5:g d1g4 a7a5:g f2f3 f8e7:g
+w e2e4:t b8a6 d1h5:g g7g5 a2a4:g g8h6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t g2g4 h8g8:g f3e5 f8d6:g d2d3 f6e4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1b5 b8c6:g b5e2 d8d5:g c2c3 d5d2:g b1d2 g7g5:g h1g1
+w e2e4:t a7a6 f2f4:g b7b5 f1b5:g a6b5 g1e2:g c7c6 f4f5:g g8f6 d2d4:g c6c5
+w e2e4:t e7e5 h2h4:g h7h6 g1f3:g e8e7 d2d3:g b8c6 c1g5:g h6g5 f1e2:g e7e6
+w e2e4:t h7h5 d1h5:g a7a5 h2h4:g a8a6 h5g4:g a6g6
+b e2e4 e7e5:t b1c3 d8g5:g c3a4 g5h5:g f1b5 h5d1:g e1d1
+b d2d4 d7d5:t c1f4 b8c6:g b2b4 c6d4:g f4c7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a5 c1f4:g e7e6 d1h5:g d8g5 f4e5:g
+w e2e4:t g7g6 b2b4:g e7e6 d2d3:g f8e7 c1a3:g g6g5 b4b5:g g8h6 e4e5:g
+b e2e4 e7e5:t b1c3 f8c5:g c3b1 d8g5:g f1b5 g5g2:g g1e2 h7h6:g e2f4 c5e3:g h2h3
+w e2e4:t e7e5 d2d4:t e5d4 d1d2:g d8f6 d2d3:g f6a6 c1d2:g f8c5 d3d4:g a6a3 d4d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4 a8a7:g b1a3 f7f6:g f3d4 g7g5:g c4b3 f8a3:g
+w d2d4:t d7d5 c2c4:t e8d7 a2a4:g d7d6 f2f4:g b8c6 c4c5:g d6d7 c1e3:g d8e8
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t f6e4 h2h4:g e4d6 h1h2:g d6c4 b2b4:g d8g5
+b d2d4 d7d5:t c2c4 c7c5:g c4d5 g7g6:g g1f3 f7f6:g d5d6 d8c7:g d6e7
+b d2d4 d7d5:t c1g5 b7b5:g b1a3 a7a5:g e2e3 b5b4:g d1g4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 e7e5:g d4e5 f8e7:g c1h6 g8h6:g e1d2 d7d5:g
+b e2e4 e7e5:t g1f3 g7g6:g h1g1 f7f6:g f1d3 b8c6:g
+w e2e4:t b8c6 g2g4:g c6e5 f1b5:g c7c6 h2h3:g f7f6 d2d4:g g7g6 d4d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g g7g6 e5f7:g f8c5 f7d8:g
+w e2e4:t c7c5 d2d4:t c5d4 b1d2:g d7d5 h2h3:g g8f6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t c7c5 a1b1:g g4f5 c4a6:g d6d5 d2d3:g f5d7 c3a4:g d7a4 h1g1:g
+b e2e4 d7d5:g f2f4 e7e5:g f1e2 e5f4:g b2b4 b8c6:g e4d5 f8b4:g d5c6
+b e2e4 e7e5:t f1d3 d8e7:g f2f3 g7g5:g e1e2 f8h6:g d1e1 h6g7:g e1d1
+b e2e4 e7e5:t g1f3 g8f6:t f3d4 h7h6:g f2f4 f6d5:g b1c3 d5e3:g f1d3
+b d2d4 f7f5:g a2a4 b8c6:g a1a2 e7e5:g f2f4
+w e2e4:t e7e5 d2d4:t d7d6 b1a3:g e8e7 g2g4:g c8d7 a1b1:g h7h6 g1h3:g b8a6 f2f4:g
+b d2d4 g8f6:t c2c3 a7a5:g d1d2 b8a6:g e2e3
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 g7g6:g f4g3 b8a6:g e1d2 f7f5:g g3c7 a6c7:g
+w e2e4:t e7e5 d2d4:t f8a3 c1f4:g b8c6 b1a3:g e5f4
+w d2d4:t d7d5 c2c4:t e7e6 b1a3:g c7c6 f2f4:g c6c5 d1a4:g d8d7 b2b4:g a7a5 h2h4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t f2f4 d6f4:g g2g3 d8g5:g b2b4 g5h6:g g3g4 h6f6:g c1f4
+w d2d4:t h7h5 g2g4:g b8c6 g4h5:g b7b6 e2e4:g c6d4 b1c3:g d4c2 d1c2:g g7g5
+w e2e4:t e7e5 f2f4:x b8c6 g1h3:g c6b8 e1e2:g h7h5 d2d4:g d8e7 e2d3:g e8d8
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 e1e2:g h7h6 c4g8:g h8g8 e2d3:g f8e7 d1e1:g f6f5 h1f1:g d7d6
+w e2e4:t d7d6 g2g4:g g8f6 f2f4:g d6d5 f1b5:g b8c6 f4f5:g
+w e2e4:t h7h5 h2h3:g g7g6 d2d4:g g6g5 b2b4:g
+b e2e4 d7d5:g c2c3 a7a5:g c3c4 e7e5:g d2d4 c8g4:g b1a3 h7h5:g c1f4 e5f4:g
+b e2e4 e7e5:t d2d3 g7g5:g g1e2 g8f6:g c1d2 f6g8:g c2c4 c7c6:g d2c3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1g5 b7b5:g g5h4 g4f6:g g1f3 g7g5:g f3g1
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8d7 c1d2:g h7h5 f2f4:g d7c6 d1h5:g
+b e2e4 e7e5:t b1c3 h7h5:g d1e2 b7b5:g g2g3 h8h6:g a2a3 f7f5:g b2b4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6e4 d1h5:t e4c5 c3d5:g c5e6 d5c7:g d8c7 c4d3:g e5e4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4d3 d4b3:g f3g5 d8e7:g c2b3 b7b5:g a2a3 c7c5:g d3e2
+b d2d4 g8f6:t c2c4 c7c5:g d1b3 d8c7:g b3f3 c7f4:g b1d2 b8c6:g a2a3
+w e2e4:t f7f5 e4f5:g d7d5 d2d4:g e8d7 b2b3:g a7a6
+w e2e4:t e7e5 b1c3:t g8f6 g1f3:g f8b4 a2a3:g b4c3
+b e2e4 e7e5:t b2b4 f7f6:g c1a3 g7g5:g d2d3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d4d3 c4f7:g e8e7 d1e2:g c6b4 g2g3:g b4c2 e2c2:g a7a5
+b e2e4 c7c5:t f1b5 g8h6:g b5e2 c5c4:g h2h3 g7g5:g e2c4 a7a5:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g a2a4 f8d6:g f1d3 f6d5:g c4c5 d8g5:g d3e4 d6c5:g e4h7 g5d2:g
+w d2d4:t e7e6 g2g4:g f8e7 b2b3:g e7h4 b1c3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1a3 g4e5:g c1d2 f8a3:g h2h3 a7a5:g b2b4 a5b4:g f2f4 e5d3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t e8e7 c4d5:g e6d5 g5e3:g c7c5 d1d3:g c8f5 a2a3:g
+w d2d4:t c7c6 b1a3:g e7e5 h2h3:g g8f6 a3b5:g b7b6 b5c7:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 b8a6:g d2d3 a6b8:g e1f2 c7c5:g b1a3 d8h4:g g2g3 h4g4:g d5d6
+b e2e4 d7d5:g c2c4 b8c6:g b1c3 c6b8:g g1e2 d5d4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1d2 f8a3:g h2h4 e6e5:g d1a4 c7c6:g b2a3 d8c7:g a4c6 e8f8:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b5 f3e5:g c6b4 e5d3:g d8f6 c4f7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8b4 b1d2:g d7d5 c2c3:g c6d4 a2a4:g d4f3 g2f3:g
+b d2d4 d7d5:t c2c4 d5c4:g h2h4 e7e5:g d1d3 b8d7:g g2g4 g8h6:g
+w d2d4:t g8h6 c1d2:g b8c6 d2e3:g c6e5 g2g3:g c7c5
+b e2e4 c7c5:t d1f3 a7a5:g f1e2 g8f6:g h2h4 a8a7:g f3f5 a7a6:g e2h5
+w e2e4:t e7e5 f1d3:g b8a6 c2c4:g d7d5 e4d5:g f8d6 d3e4:g a6c5
+w e2e4:t e7e5 g1f3:t f8b4 f1e2:g g8h6 e1f1:g d8e7 b1c3:g e7c5 f3h4:g
+w d2d4:t d7d5 e2e4:x b8a6 c1e3:g c7c5 h2h4:g a6c7 f1c4:g
+b e2e4 d7d5:g e4d5 g8f6:t a2a4 h7h5:g a4a5 d8d6:g h2h4 d6h2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 f3g5:g f8d6 c4a6:g b7a6 g5f7:g e8e7 b1a3:g d6c5
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 d7d5:g b1c3 f8a3:g f1e2 e8d7:g
+b d2d4 d7d5:t c2c4 e7e5:g c1g5 b7b5:g d4e5 g8h6:g
+w e2e4:t e7e5 g1f3:t f8b4 b1c3:g g8h6 h2h3:g b8a6
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 a7a5:g d3c4 b7b5:g d1e2 f6d5:g c4d5 e7e5:g b1c3 a8a6:g a2a3
+b e2e4 c7c5:t g1f3 d7d6:t d1e2 b7b5:g f3e5 d8d7:g e5f3 d7d8:g e4e5 b8c6:g
+b d2d4 d7d5:t h2h3 c8d7:g b1c3 a7a5:g c3d5
+b e2e4 e7e5:t g1f3 d7d5:g f1c4 d8e7:g g2g3 d5e4:g h2h3 e7d6:g c4b3 e4e3:g d1e2
+b e2e4 e7e5:t b1c3 d8f6:g f1a6 f6f5:g a6e2
+w e2e4:t c7c5 b2b4:g e7e5 c1a3:g f8d6 f1c4:g f7f5 d2d3:g e8e7 e4f5:g
+w e2e4:t b8c6 b1c3:g f7f5 a2a4:g g8f6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6b4 a2a4:g h8g8 g1f3:g
+b e2e4 e7e5:t f1a6 g8f6:g a6b5 h7h5:g b1a3 f6g4:g d2d4 f8d6:g a3c4 c7c5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1d3 c8d7:g b2b4 g7g5:g c1d2 g8e7:g g2g3
+w e2e4:t e7e5 g1f3:t d8e7 d2d4:g e7f6 a2a3:g f8b4 a3b4:g a7a5 b4a5:g e5d4
+w e2e4:t c7c5 f1d3:g e7e6 d3a6:g d8g5 e1f1:g e8d8 g2g3:g b7a6 d2d3:g g5f4
+w e2e4:t e7e5 d2d4:t e5d4 h2h4:g g8e7 f2f4:g
+w e2e4:t c7c6 d2d4:g g8f6 f1d3:g c6c5 d1f3:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 c8d7:g g1f3 e8e7:g c1d2 f7f5:g c4d5 d7e6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 b7b5:g e5e6 c7c5:g c4b5 c8e6:g d2f3 e6h3:g g1h3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t f6g4 b1a3:g g4h6 g5h7:g c6b8 h7f6:g
+b e2e4 e7e5:t c2c3 d7d6:g f1c4 b8a6:g d1e2 a6b4:g h2h4 d8e7:g g1f3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b7b5 h1g1:g g8e7 g2g4:g c7c5 f3d4:g f4f3 d1f3:g
+w d2d4:t d7d5 e2e4:x b8c6 f2f4:g c8f5 c2c3:g a8b8 d1f3:g g8h6 g2g4:g e7e6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1f4 c6d8:g b1d2 c7c6:g f3d4 h7h6:g
+b d2d4 e7e5:x f2f3 d7d5:g g1h3 c8h3:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g1f3 b7b5:g d1e2 e4f3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 d8d7:g c2c4 e8d8:g b1d2 g7g5:g f2f4 f8g7:g d1c2
+w e2e4:t e7e5 g1f3:t d8e7 d2d4:g e5d4 b1c3:g a7a6 c1e3:g e7h4 d1d4:g c7c5 d4d6:g h4h2
+w e2e4:t c7c5 d2d4:t c5d4 c1f4:g d7d6 f1b5:g c8d7 d1e2:g g8h6 b1d2:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1a3 f8b4:g c1d2 c7c5:g a1c1 b4a3:g d2h6 d8f6:g
+w d2d4:t d7d5 c2c4:t g7g5 g1f3:g c8d7 b2b3:g d7c8
+w e2e4:t f7f6 f1c4:g d7d6 g2g4:g e8d7 c4e6:g d7e6 c2c3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8c5 a4b5:g g7g6 a2a4:g g8f6 b5c4:g c6d4
+w e2e4:t e7e5 d2d4:t f7f6 f1b5:g g7g5 b5d7:g d8d7 d4e5:g d7b5 d1d4:g b5a4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3d5 f8e7:g d5f6 e7f6:g d1c2 b7b5:g
+w d2d4:t d7d5 c2c4:t c8g4 b1c3:g h7h6 e2e4:g g4d1 c1e3:g h8h7
+b e2e4 e7e5:t h2h4 f8c5:g d1g4 g8f6:g g4d7
+b d2d4 e7e5:x a2a4 c7c6:g a4a5 e5d4:g
+b e2e4 d7d5:g g1f3 c7c5:g b1c3 d5e4:g f3g1 c8d7:g d1g4
+b d2d4 f7f5:g e2e4 f5e4:t d1h5 g7g6:g h5f5 f8h6:g a2a4
+w e2e4:t b7b6 f1a6:g c7c5 b2b4:g b8c6 a6b5:g d7d5 f2f4:g c8b7 e4d5:g a8c8
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t f7f5 g2g4:g h7h5 b1d2:g c4c3 b2c3:g d8d4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c4c3 g2g4:g c7c5 d1a4:g b8c6 a4d1:g c6b4 d4c5:g
+b e2e4 e7e5:t g1e2 d7d5:g e4d5 c7c5:g d2d3 h7h5:g f2f3 a7a6:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1a4 g4h2:g h1h2 c7c5:g g2g4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t a7a6 c4f7:g e8f7 a2a4:g
+b e2e4 c7c5:t f1b5 c5c4:g b5c4 e7e6:g a2a3 d8f6:g c4a2 f6f5:g
+w e2e4:t d7d6 c2c4:g e7e6 a2a4:g c7c5 d2d3:g d8h4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 g7g6:g f1c4 d7d5:g c4f1 a7a5:g g2g4 d4c3:g b2b3 b7b5:g g1f3
+w e2e4:t c7c5 f2f3:g g7g5 c2c4:g b7b5 f1d3:g d8c7 f3f4:g c7e5 d1e2:g e7e6
+w e2e4:t d7d6 c2c4:g g8h6 d1a4:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3g5 d4b5:g d2d4 d8g5:g g2g3 f7f5:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 b7b6:g c4d5 f7f6:g e2e3
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 c6e7:g b5a6 g7g5:g f3e5 b7b5:g c3a4 f6g4:g
+w d2d4:t e7e5 c2c4:g f8b4 b1c3:g d8g5 g1f3:g b4f8 c1g5:g f8b4 g5f4:g
+b e2e4 c7c5:t f1d3 f7f6:g d3b5 d8c7:g f2f3 c7e5:g b5d7 e8d7:g f3f4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 d1d7:g e8d7 f1b5:g d7e6 b5e8:g d8e8
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e4 f8b4:g b1c3 c8h3:g d1d3 d8g5:g c4c5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5f1 c6b4:g f1c4 b4d5:g e1e2 d5f4:g e2e1 f6e4:g c4d3 g7g6:g d1e2
+b e2e4 e7e5:t f1a6 f8d6:g a6c4 g8h6:g c4f7 e8f7:g g1f3 f7g8:g b1c3 g7g6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 h2h3:g d7d6 b1c3:g c8d7 g1e2:g d7e6
+w e2e4:t g7g6 f1b5:g f8g7 b1a3:g a7a6 a3b1:g g7e5 b1c3:g e5f6
+b e2e4 d7d5:g b2b3 d8d6:g d1f3 e8d8:g h2h3 d5d4:g g2g4 g7g6:g
+w e2e4:t e7e5 g1f3:t e8e7 g2g4:g h7h5 f1e2:g b8a6
+w e2e4:t e7e5 g1f3:t a7a6 f3e5:g c7c5 d2d3:g b7b5 e5c4:g
+b e2e4 e7e5:t f1c4 a7a5:g f2f3 f8b4:g g2g3 b4c3:g c4d5
+w e2e4:t c7c5 f1e2:g b7b5 d2d4:g d8a5 c2c3:g b5b4 e2b5:g a5a3 g2g4:g
+b e2e4 c7c5:t d1h5 e7e5:g e1d1 d7d5:g f1b5 c8d7:g e4d5 d8c7:g d2d3 g8f6:g b5d7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d6 c3d4:g c8h3 g1h3:g d8d7 a2a3:g d7g4 b1c3:g g4g5 d1a4:g
+b d2d4 g8f6:t e2e4 d7d5:g f1b5 b8c6:g c1d2 h7h6:g b5e2 h6h5:g e2c4 d5e4:g c2c3
+w e2e4:t b8c6 h2h3:g e7e5 b1c3:g h7h6 b2b4:g c6a5 c1b2:g f8c5 d1c1:g c5e3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8c5 c3a4:g c5d6 d1f3:g d6e7 h2h3:g e7d6 c4d5:g d6c5 f3e3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5c4 d1d8:t e8d8 f2f4:g h7h5 b1a3:g f8c5 a3b5:g
+b e2e4 c7c5:t d2d4 c5d4:t g1e2 b8a6:g e2d4 f7f5:g
+b e2e4 e7e5:t c2c4 f8a3:g d1b3 d8h4:g b1c3 h4f2:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b7b5 e4e5:g d7d6 g2g4:g g8h6 b2b4:g d6d5
+b d2d4 d7d5:t c2c4 e7e5:g c1d2 d5c4:g d1c1 a7a5:g d2e3 d8h4:g g2g3 h4g3:g e3h6 f8c5:g
+b e2e4 d7d5:g b1c3 c8e6:g b2b4 g8f6:g d2d3 d5e4:g d1e2 f6h5:g g1f3
+w e2e4:t c7c5 c2c4:g b7b6 f2f4:g c8a6 h2h3:g g7g5 d2d3:g
+w e2e4:t e7e6 g2g3:g g8e7 b2b4:g e7f5 f1c4:g g7g6 d1g4:g
+w e2e4:t c7c5 d2d4:t d8a5 c1d2:g a5d8 d2e3:g d8b6 f1a6:g c5c4 a6b5:g b6a5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g c2c4 e8e7:g d5d6 e7f6:g b1c3 h7h5:g g2g4 d8d6:g d2d3
+b e2e4 e7e5:t d1g4 f8e7:g c2c4 f7f5:g f2f4 e7h4:g g4h4 a7a6:g g2g3
+w e2e4:t g8h6 g1f3:g h8g8 f3d4:g d7d5 d4f3:g c7c6 b1a3:g c8h3
+b e2e4 e7e5:t f2f3 d8h4:g g2g3 g8f6:g f1a6 h8g8:g
+w e2e4:t h7h6 g1h3:g g7g5 d2d3:g c7c6 d1h5:g a7a6 c1e3:g e7e5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 f7f5:g h2h3 e4e3:g d3d4 c7c5:g d1d2 g7g6:g d2a5 d8e7:g c1e3
+b d2d4 g8f6:t c2c4 e7e5:g g2g3 f8a3:g f1h3 f6e4:g g3g4 a3d6:g d1d3 a7a5:g c1h6 e5d4:g d3d4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t h7h5 f3d4:g g7g6 c2c4:g g8e7 a2a4:g f4f3 d4f3:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b7b5:g d1d3 e7e6:g c3b5 a7a5:g c1g5 d7d5:g g5f4 d5e4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b8c6 f1b5:g c6e5 b5d7:g e8d7 d1a4:g d7c7 b2b3:g c7b8 a4a5:g e5d3
+w e2e4:t e7e5 g1f3:t b7b5 g2g4:g d7d6 f1b5:g d8d7 f3e5:g d7c6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1g5 f8c5:g a2a3 f7f5:g b1d2 h8f8:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g c7c6 f1b5:g f8b4
+b e2e4 e7e5:t g1f3 d7d5:g b1c3 g8f6:g g2g3 a7a6:g f1a6 a8a6:g e4d5 d8e7:g h2h3 a6a2:g
+b d2d4 d7d5:t c2c3 h7h6:g b2b4 c8h3:g f2f3 h3g2:g c1g5 e7e5:g
+b d2d4 d7d5:t b1d2 a7a6:g d2b3 f7f6:g c1h6
+b e2e4 e7e5:t f2f4 d7d5:g c2c4 d8f6:g d1b3 b8c6:g g1e2 a7a5:g c4c5 f8c5:g e4d5 e8d7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 c4f7:g e8f7 b2b4:g c6b8 h2h4:g g8e7 e1g1:g d7d5 f3e5:g g5e5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t b7b6 c1f4:g a8b8 c4f1:g d8g5 a2a4:g
+b e2e4 e7e5:t c2c3 d7d5:g e4d5 b7b5:g f1b5 c7c6:g b5d3 f7f6:g d3c2
+w e2e4:t c7c5 f1e2:g g8h6 f2f4:g f7f5 e4f5:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8b4 e1e2:g b4a3 d1d4:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g g8e7 d2d4:g a7a5 h2h4:g e7g6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f3e5 f8c5:g c3b5 c5f2:g e1f2 b7b6:g b5d6 c7d6:g
+w e2e4:t g7g5 f2f4:g g8f6 e1e2:g e7e5 d2d4:g
+b e2e4 e7e5:t g2g4 b8c6:g h2h3 f8c5:g f1a6
+b e2e4 c7c5:t b2b3 f7f5:g e4e5 c5c4:g g1f3 g7g5:g
+w e2e4:t d7d6 d1f3:g c8g4 f3d1:g f7f6 g1f3:g b7b5 d1e2:g d8c8
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 b7b6:g a2a3 f8e7:g d2d3
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 c8e6:g d1f3 e6f5:g f3h3
+w e2e4:t h7h6 d1f3:g h8h7 d2d3:g d7d5 h2h4:g b8c6 c2c4:g e7e5 f3e2:g
+w e2e4:t a7a5 f2f4:g g8h6 c2c4:g b8a6 g1h3:g a6b4
+w e2e4:t h7h6 g1e2:g a7a6 e2c3:g a6a5 d1f3:g
+w e2e4:t b8a6 a2a3:g g8f6 f1a6:g h8g8 d2d3:g b7b5 a6c8:g g7g5 h2h3:g
+w d2d4:t f7f6 g2g3:g b7b5 c1e3:g b8c6 b2b4:g c6e5 f1h3:g g7g6 c2c4:g c8a6
+b e2e4 e7e5:t c2c3 a7a6:g f1c4 c7c6:g d2d3 g7g6:g c1e3 e8e7:g g1f3 c6c5:g
+b e2e4 d7d5:g e4d5 g8f6:t d1h5 c8f5:g f2f3 b7b5:g h2h3 f6d5:g f1c4 a7a6:g f3f4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 d8e7:g d1b3 e7e6:g c1e3
+w d2d4:t a7a6 f2f4:g f7f5 c2c4:g c7c6 d1b3:g h7h5 g2g4:g
+b d2d4 d7d5:t c2c4 h7h5:g f2f3 d5c4:g c1e3 c4c3:g g2g3 b8d7:g b1c3 f7f5:g g1h3
+w e2e4:t e7e5 d2d4:t c7c6 d1d2:g g8f6 f1b5:g f8c5 g1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4e2:g b7b6 e2d3:g d8f6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 d1e2:g f8d6 g2g4:g d6e5 f3h4:g f4f3
+w e2e4:t c7c6 b2b4:g d8c7 c2c3:g c7d8 d2d3:g b8a6 c3c4:g
+b d2d4 g8f6:t g2g4 f6g4:g c1h6 g4f6:g b1a3
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t b2b4 e7e5:g g2g3 c7c5:g g3g4 c5d4:g b4b5 f7f5:g d1d3 f5g4:g
+w e2e4:t g7g6 a2a4:g g8f6 g1e2:g f8g7 d2d4:g g7h6
+b e2e4 e7e5:t e1e2 d8f6:g c2c3 f6b6:g d1e1 c7c6:g h2h4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x d7d5 f3g5:g b8d7 c4d5:g
+b e2e4 e7e5:t f2f3 c7c5:g d2d4 d8a5:g c2c3 f7f5:g e1e2 a5c3:g b1c3
+w e2e4:t e7e5 g1f3:t f7f6 d2d4:g d7d6 f1c4:g f8e7 g2g4:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c2c4 d7d5:g c4d5 g8h6:g d1d4 e7a3:g c1f4 h8g8:g
+w d2d4:t d7d5 e2e4:x d5e4 f2f4:g g7g5 f1b5:g b8c6
+b d2d4 g8f6:t h2h4 h7h5:g d4d5 f6e4:g c1f4 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t a2a4 d7d6:g g1h3 d8a5:g b1d2 g7g5:g
+b d2d4 e7e5:x d1d2 e5d4:g d2e3 g8e7:g b1d2 d4e3:g a2a4 g7g5:g f2e3
+w e2e4:t e7e5 b2b3:g d8e7 g2g4:g g8f6 c2c4:g b8a6 h2h3:g d7d6 d2d4:g e8d7
+w e2e4:t e7e5 g1f3:t b7b5 c2c3:g g8e7 d2d4:g h7h5
+w e2e4:t a7a6 f2f4:g b7b5 b1a3:g g8f6 f1d3:g a6a5 a3c4:g b5c4 b2b4:g
+b e2e4 c7c5:t c2c3 g7g6:g b1a3 a7a5:g f1d3 h7h6:g d1f3 g6g5:g f3h3
+w d2d4:t b7b5 e1d2:g a7a5 c2c3:g h7h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8e7 c1g5:g d4c3 b1a3:g e7c6 d1h5:g c6d4 a1c1:g b8c6
+w e2e4:t e7e5 b1c3:t g7g5 f1b5:g g8e7 d2d4:g h7h6
+w e2e4:t e7e5 g1f3:t g8h6 f1d3:g d8e7 b2b4:g h6f5
+w d2d4:t f7f5 e2e3:g g8f6 f1c4:g d7d6 d1e2:g c8d7 c4g8:g g7g5 e2g4:g d7c8
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 c3b2:g g1h3 e7e5:g e3a7 d8g5:g d1d7 b8d7:g f2f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 c4e6:g d7e6 e1g1:g c6d8 d2d4:g
+b d2d4 g8f6:t c2c4 h8g8:g e1d2 h7h6:g d1a4
+w d2d4:t h7h5 f2f4:g b8c6 d1d3:g f7f6 e2e4:g c6b8 d3c3:g h8h6
+b e2e4 e7e5:t g2g3 b7b6:g b2b4 h7h6:g g1f3 h6h5:g
+w e2e4:t b8a6 f1d3:g f7f5 a2a4:g f5f4 b1c3:g a6b4 c3d5:g d7d6 d3c4:g g8f6
+b d2d4 d7d5:t c2c4 d5c4:g f2f3 c8h3:g e1d2
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 f3d4:g c7c6 b1c3:g d8g5 d4c6:g g8f6 a2a4:g g5d2 e1d2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f6 f2f4:g d4c3 d1c2:g d7d6 c2c3:g b7b5 f1b5:g b8d7 h2h4:g
+b d2d4 g8f6:t b1c3 f6g8:g c1f4 c7c5:g f4c1
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 g8h6:g b2c3 b8a6:g e3h6 e7e6:g d1g4 d8f6:g
+w d2d4:t e7e6 g2g4:g h7h5 c2c4:g f8b4 d1d2:g c7c6 a2a4:g b4f8 f1g2:g b7b5
+w e2e4:t g7g6 f1c4:g f7f6 c4g8:g e7e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4e6:g d8f6 f3e5:g g7g6 e6f5:g f6f5 b2b4:g d7d6 e5f3:g e8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4d5 d4b5:g c2c4 b5c3:g b2c3 h7h6:g f3e5 d8f6:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:g g1h3 g7g5:g f2f3 c8b7:g h3g1 e7e5:g
+b d2d4 d7d5:t h2h3 g7g5:g c1f4 d8d6:g c2c4 d6a6:g b1d2
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f7f6 e4e5:g f6f5 e5e6:g c7c6 a2a3:g d8e7 d1e2:g e7a3 e6d7:g
+b e2e4 d7d5:g g2g4 b8a6:g f1a6 h7h5:g
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 f8a3:g g2g3 g7g6:g b5d7 b8d7:g b1a3 c7c6:g a3b5 a7a6:g c2c3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8c6 c4f7:g e8f7 g2g4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g6 c2c4:g f7f5 a2a4:g f5e4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f5 f3d4:g f8c5 f1c4:g c6b4 d4e6:g
+w e2e4:t c7c5 d2d4:t g7g5 e4e5:g d7d5 c2c4:g c8e6 c1f4:g e6d7 g2g4:g d8a5 e1e2:g
+w e2e4:t e7e5 f2f4:g f7f5 e4f5:g b8c6 b1c3:g d8h4 g2g3:g g8e7 c3d5:g b7b5
+b e2e4 c7c5:t b1c3 g8f6:g b2b4 h7h6:g c3a4 g7g5:g a2a3 c5c4:g g1h3 c4c3:g
+b e2e4 e7e5:t g1f3 g8f6:t f3g1 f8c5:g h2h4 e8e7:g f1b5 d8e8:g b5d7 h8f8:g
+b e2e4 e7e5:t d1g4 f8b4:g a2a4 b7b6:g f1c4 f7f5:g g4f5
+b e2e4 e7e5:t f1a6 f7f6:g b1c3 e8f7:g a6f1 h7h5:g
+w e2e4:t e7e5 d2d4:t d7d6 d4e5:g d8h4 f1c4:g h7h5
+w d2d4:t d7d5 e2e4:x b8c6 d1h5:g d5e4 b2b4:g c8f5 b1c3:g f5g4 g2g3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g g8e7 h2h4:g e7f5 h1h3:g c6b4
+w e2e4:t e7e5 f1c4:g b8a6 d1e2:g d7d5 f2f4:g
+b d2d4 g8f6:t e2e4 h7h5:g h2h3 c7c6:g d1h5 g7g5:g h5h8 d8a5:g b1c3 a5c3:g e1e2
+b d2d4 d7d5:t c2c4 e7e5:g d1d3 c8e6:g g2g3 f8b4:g e1d1 d8c8:g c1f4 e8f8:g
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 f7f5:g c3b5 d8a5:g b5c7
+w e2e4:t e7e5 h2h4:g d7d6 a2a4:g d8h4 d2d4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1a3 d6b4:g c2c3 b4c3:g d1d2 d8d2:g
+w e2e4:t c7c5 d2d4:t d7d6 f2f3:g b8a6 g2g3:g c8g4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t a7a5 c3d5:g f8d6 e2e3:g b8d7 d5c7:g d8c7 f1d3:g a8a6 h2h4:g a6c6
+b d2d4 d7d5:t e2e3 h7h6:g f1c4 f7f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 c4e6:g e7g6 e6f7:g e8f7 f3g5:g f7e8 b1c3:g h7h6 h2h4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8a3 d1b3:g g7g6 g1f3:g d7d5 f1b5:g b8d7 b2a3:g
+w e2e4:t e7e5 g1f3:g f7f6 d2d3:g e8e7
+b d2d4 d7d5:t e2e3 a7a5:g a2a3 b8c6:g b1c3 g7g5:g d1d3 a8b8:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 f8b4:g d1e2 d7d5:g g2g3 d5e4:g d2d3 e4d3:g e2e5 b4e7:g e1d1
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t h2h3 e4e3:g b1c3 h7h5:g f3g1 e3d2:g e1d2 f8e7:g d2e1 a7a5:g
+b d2d4 g8f6:t e2e4 a7a6:g e1e2 h7h5:g c1d2 g7g5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8f6 g2g4:g f8c5 f3e5:g f6e4 e5d3:g h8g8
+w e2e4:t d7d5 e1e2:g e7e6 c2c4:g g8e7 g1f3:g e6e5
+b e2e4 c7c5:t d2d4 c5d4:t c1e3 d4d3:g e3g5 d7d5:g c2c3
+b e2e4 e7e5:t d1e2 a7a6:g e2d1 b8c6:g c2c4 g8h6:g
+w e2e4:t e7e5 g1f3:t b8c6 h2h4:g a7a5 a2a4:g g8f6
+w d2d4:t d7d6 d1d3:g b8c6 b1c3:g h7h6 a2a4:g d8d7 a1a3:g e7e6
+w d2d4:t d7d5 c2c4:t f7f5 d1a4:g d8d7 a4d7:g b8d7 h2h3:g
+w d2d4:t d7d6 b2b4:g g8f6 e2e3:g c8d7 f2f4:g e7e6 d1g4:g
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g d8d7 a4d7:g e8d7 g1f3:g d7e8
+w e2e4:t c7c5 d2d4:t b8a6 c2c3:g b7b5 a2a4:g b5b4 e4e5:g c5d4 d1f3:g d4c3 f3c3:g d7d6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 c7c5:g h2h3 d8d7:g b2b3 g7g6:g g2g4
+w e2e4:t c7c5 b1a3:g f7f5 g2g4:g b7b5 d2d3:g b8a6 f2f3:g e7e6
+b e2e4 e7e5:t c2c3 d8h4:g f1e2 f8b4:g e2f3 b7b5:g
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 h7h5:g c3d5 c8d7:g g2g3 e7e5:g f1h3 b7b6:g
+w d2d4:t a7a5 g2g3:g a8a7 c1h6:g g7g5 d4d5:g b8c6 d1d3:g e7e5 e2e4:g g8h6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8b4 a2a4:g g7g6 e1e2:g a7a6 f3d4:g c7c5 e4e5:g
+w e2e4:t e7e5 b1c3:t d7d5 g2g4:g f8e7 h2h4:g b7b6 c3e2:g c8f5 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1a6:g g8e7 c2c4:g d7d5 f3g5:g c6b8 g5f7:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8e7 b2b3:g c8e6 g2g4:g b7b5 a4a7:g e6f5 h2h4:g
+w e2e4:t e7e5 g1f3:t f7f6 b1a3:g c7c6 h2h4:g f8c5
+b e2e4 e7e5:t b1a3 d8f6:g f1d3 f6h4:g g2g3
+w e2e4:t e7e5 f2f4:x f8a3 b2b4:g b8c6 h2h3:g g8e7
+b e2e4 c7c5:t f2f3 e7e5:g f1d3 f7f5:g e4f5 h7h6:g g2g4 d8f6:g
+b d2d4 g8f6:t h2h3 h7h6:g c1g5 f6g8:g g5h4 b7b6:g
+w e2e4:t e7e5 g1f3:t d7d6 f3d4:g f7f5 d1h5:g e8e7
+w e2e4:t e7e5 g1f3:t b7b5 f3e5:g b5b4 e5f7:g f8c5 f7d6:g c5d6 h1g1:g g8e7 e1e2:g
+b e2e4 d7d5:g b1a3 b8d7:g g1f3 d7c5:g
+b e2e4 d7d5:g h2h4 c7c6:g d2d3 f7f5:g b1c3 d5e4:g c3a4 e4d3:g c2c4 d8a5:g
+w e2e4:t f7f5 e4e5:g g7g5 f2f3:g f5f4 d2d3:g a7a5
+b d2d4 d7d5:t a2a3 a7a6:g a1a2 d8d7:g d1d3 g7g5:g
+w e2e4:t g8h6 f1d3:g f7f5 f2f3:g h6g8 b1c3:g c7c5
+w e2e4:t c7c5 d2d4:t b8a6 h2h4:g h7h5 c1f4:g e7e6 f4d6:g d8a5 d1d2:g g7g5 d6b8:g
+b e2e4 c7c5:t g1f3 b8c6:g f1c4 d8b6:g c4f7 e8f7:g b2b3 f7e8:g c1b2 c6b4:g
+w e2e4:t c7c5 b2b4:g d8a5 b4b5:g g8f6 d1f3:g a5d2 c1d2:g a7a5 d2c1:g e7e5 f3e3:g f6e4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 b1c3:g f7f6 e4e5:g b8a6 f3g1:g a6c5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3b1 c7c5:g b1a3 c8d7:g b2b4 c5b4:g g1h3 d7c6:g
+w e2e4:t c7c5 d2d4:t f7f6 g1e2:g h7h5 e2g1:g c5c4 f2f4:g g8h6 g2g3:g d7d6
+w e2e4:t e7e5 d2d4:t e5d4 f1a6:g d7d6 a2a4:g d8f6 f2f3:g d4d3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 c2c4:g f8g7 d1c2:g g7d4
+b e2e4 e7e5:t g1e2 d8h4:g h1g1 b8c6:g g2g4 c6d4:g b1c3 h4e7:g c3b1
+w e2e4:t c7c6 d2d3:g d8a5 c1d2:g a5d8 f2f3:g
+w d2d4:t c7c6 b1c3:g d7d5 c1e3:g e7e6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1d3 f7f5:g e1d2 c7c6:g g1h3
+w e2e4:t e7e5 g1f3:t g8e7 f1e2:g h8g8 a2a4:g c7c5 g2g4:g e7d5 h1f1:g d5c7
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b2b3 g7g5:g e2e4 f6g8:g e1e2 b5c4:g e2e3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t f3e5 g8e7:g e1e2 d7d5:g d1g1 d5e4:g e5c4 c8e6:g e2e3
+w e2e4:t c7c5 e4e5:g h7h6 f2f4:g d8b6 g2g4:g b6a5 b1c3:g a5a2 c3d5:g b7b5
+b e2e4 c7c5:t g1f3 d7d6:t f1c4 d8c7:g a2a3 c7c6:g c4b5 c6b5:g f3g5 b5c6:g
+b d2d4 e7e5:x d4e5 d8h4:g b2b3 h7h5:g d1d7 b8d7:g e2e4
+b d2d4 d7d5:t f2f4 f7f6:g e1f2 e7e5:g e2e4 f6f5:g e4f5 b7b5:g
+b d2d4 g8f6:t b1a3 b8a6:g a3b5 c7c5:g b5d6
+b e2e4 e7e5:t d1h5 d7d5:g b1a3 g7g5:g h5f3 c7c5:g f1b5 d8d7:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g7g5 f3e5:g c6b4 g2g4:g a7a6 f1b5:g f8c5 e5d7:g
+w e2e4:t c7c5 d2d4:t h7h6 c2c3:g e7e5 g2g4:g a7a5 c1h6:g a8a6 h6f4:g a6d6 d4c5:g
+b e2e4 e7e5:t f1e2 f7f5:g g1f3 c7c6:g f3g1 f8b4:g g1f3 g8e7:g f3g1 c6c5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t e8d7 g2g4:g b7b6 f1b5:g b8c6 d5c6:g d7e6 b1c3:g
+b d2d4 d7d5:t c2c4 e7e5:g g1h3 b8a6:g d1a4 c8d7:g c4d5 e5d4:g e2e3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t h2h4 c6e7:g h1h2 d7d6:g g2g3 f6h5:g h2g2
+w d2d4:t d7d5 e2e4:x b8c6 e4d5:g a7a5 c1e3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g7g6 g2g4:g d5c4 h2h4:g f8c5 b2b4:g d8h4 d1a4:g c8d7 a4d7:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x f8a3 b2a3:g g5g4 e4e5:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 f7f5:g f1e2 f8b4:g e2f1 b7b5:g f1c4 a7a6:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b7b6 g5f6:g h7h5 f2f4:g f8d6 g2g3:g h8h6 f6g7:g b8a6
+w d2d4:t d7d6 a2a4:g c8e6 c1g5:g e6c4 f2f4:g c4b5
+w e2e4:t g7g6 b2b4:g a7a6 d2d4:g g8f6 d1f3:g g6g5
+b d2d4 f7f5:g g1f3 g8h6:g a2a3 a7a5:g h2h4
+w e2e4:t e7e5 g1f3:t c7c5 c2c3:g f8e7 b1a3:g d8b6 f1d3:g b8a6 a3c4:g e7f8
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 c8h3:g f2f4 f6d5:g d1a4 b7b5:g c4b5 d8c8:g e1f2 c7c5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 d1d5:g b7b5 d5b5:g c6b4 e1e2:g e7e5 g2g4:g
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 g8h6:g h2h3 c6e7:g b2b3 e7f5:g f1e2
+w e2e4:t g8h6 g2g4:g h6g4 b2b4:g a7a6 a2a3:g c7c5 d1g4:g
+w e2e4:t e7e5 g1f3:t f8a3 h1g1:g a3b2 d2d3:g g7g5
+b e2e4 e7e5:t g1f3 f8d6:g f1e2 f7f5:g e4f5 e5e4:g
+b d2d4 g8f6:t c1e3 b8a6:g d4d5 c7c6:g b1a3 f6h5:g b2b3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 b7b6:g b1c3 f8b4:g d1b3 c7c6:g
+b d2d4 e7e5:x d4e5 b7b5:g c1d2 a7a6:g a2a4 d8e7:g d1c1 c7c6:g d2h6 d7d5:g c1e3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x g2g3 a7a6:g f3d4 f8e7:g d1g4 c7c6:g c4e2 a6a5:g c2c4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t d8d6 c3e4:g c8e6 b2b4:g b8a6 g2g3:g
+b e2e4 d7d5:g e4d5 b7b6:g f1b5 b8c6:g g1h3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d7 d1d3:g d7f5 g2g4:g f5f2 e1f2:g
+w d2d4:t d7d5 c2c4:t d5c4 h2h4:g g8f6 c1e3:g f6g4 e3c1:g e8d7
+b e2e4 e7e5:t b1c3 g8f6:t f1d3 b7b6:g d1f3 b8c6:g d3b5 d7d5:g f3f5 f6g4:g c3d5 g4e3:g
+b e2e4 d7d5:g f1d3 f7f6:g f2f4 d5e4:g d1h5 e8d7:g g1e2 e4d3:g c2d3 f6f5:g h5f7
+w e2e4:t h7h5 b1c3:g g8h6 g2g4:g h6f5
+w e2e4:t e7e5 g1f3:t b8c6 f1a6:g f7f6 f3e5:g d7d6 e5f3:g b7b5 g2g3:g d8e7 a6b7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 e8e7:g c6b7 c7c5:g d1e2 a7a5:g a2a3 h8g8:g b7d5
+b d2d4 d7d5:t b2b4 g7g5:g f2f3 g8h6:g e2e3 d8d7:g c1b2 f7f6:g b1a3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f6 d1f3:g g8h6 f1d3:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g2g4 b8c6:g g1e2 f6d5:g e2g1 d8g5:g
+b e2e4 e7e5:t g2g4 d7d5:g d1f3 c8d7:g
+b e2e4 d7d5:g d2d3 c7c6:g f2f4 e7e5:g d1e2 f8b4:g b1d2 b4d2:g e1f2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 d1d4:g f6e4 d4a4:g g7g5 f2f4:g e7e6 f1b5:g
+w e2e4:t b7b6 f1b5:g a7a6 e1e2:g h7h6 b5d7:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 b7b5:g d4e5 c6b4:g c1f4 a7a5:g b1a3 h7h6:g a1c1 b4d3:g
+b e2e4 e7e5:t c2c3 g8h6:g f2f4 d8h4:g e1e2
+b d2d4 e7e5:x d4e5 d7d6:t b1d2 f7f5:g g2g4 d6e5:g f2f4 e8d7:g b2b4 g7g6:g c2c4 e5f4:g
+w e2e4:t g7g6 f1a6:g f8g7 d2d3:g g7h6
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 b7a6:g c2c3 c8b7:g c1h6 g8f6:g
+w e2e4:t f7f6 g1e2:g e7e6 e2c3:g e6e5 d2d4:g
+w e2e4:t e7e5 f2f4:g d8h4 g2g3:g d7d6 g1e2:g b8c6 g3h4:g c6a5 e2g3:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8c5 f2f4:g d4c3 b2c3:g e8f8 c1e3:g d8e8 g2g4:g
+w d2d4:t d7d5 e2e4:x d5e4 d1d2:g c7c6 d2c3:g e4e3 c3e3:g b8a6 c2c3:g c6c5 g1h3:g c8g4
+b d2d4 d7d5:t c1e3 e7e5:g g2g4 f8a3:g e1d2 e5e4:g b2b3 a3c1:g d1c1
+w e2e4:t e7e5 b1c3:t g8f6 g1e2:g f8e7 d2d4:g e7a3 e2g1:g f6e4 d1d2:g
+b e2e4 d7d5:g g2g4 c7c6:g e1e2 h7h5:g e4d5 g7g5:g h2h3 c8g4:g g1f3 g4f5:g f3d4
+b e2e4 d7d5:g e4d5 f7f6:g g1f3 f6f5:g h2h3 d8d5:g
+b d2d4 g8f6:t c2c4 b7b6:g e1d2 f6e4:g d2e3 f7f6:g c4c5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8h4 b2b4:g g8e7 f3h4:g d7d5 d1d3:g f7f6 c1f4:g c6b8 f4g3:g
+w e2e4:t e7e5 f2f4:g f7f6 d1h5:g g7g6 a2a4:g g8e7 h5h7:g e7d5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8g5 c4b5:g b8c6 b2b4:g g5g6 f3d4:g g6f5
+w e2e4:t e7e5 g1f3:t g8e7 b1c3:g e7g6 d2d4:g f7f6 f3e5:g h7h5 e1e2:g f6e5 b2b4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t h7h5 g2g4:g e8e7 c2c3:g g8h6 a2a3:g c8d7
+b e2e4 e7e5:t g1e2 f8c5:g f2f4 c5d4:g c2c4 g7g6:g g2g3 d4c5:g d2d4 c5b4:g
+w e2e4:t e7e5 b2b3:g c7c5 a2a4:g b8c6 c2c3:g d7d5 d2d4:g d8a5 e4d5:g c5d4
+b d2d4 d7d5:t g1h3 g7g5:g e1d2 e7e5:g b1c3 c7c5:g d4e5 c8e6:g c3d5 h7h6:g
+b d2d4 d7d5:t c2c4 e7e5:g c4c5 c8h3:g g1h3 g8e7:g d4e5 h7h5:g
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 f7f5:g f1c4 a7a6:g e1d2 f5e4:g f4b8 d8a5:g d2e2 a8a7:g
+w e2e4:t e7e5 g1f3:t f7f6 f1b5:g f8c5 b5d7:g
+w d2d4:t b8a6 h2h3:g a8b8 g2g4:g d7d6 h3h4:g g7g6 c2c4:g
+w e2e4:t d7d6 f1c4:g c7c6 b1c3:g e7e6 c4e6:g c6c5 a2a4:g d8b6 e6f7:g e8d8
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b5 c1h6:g d4d3 b2b4:g g8f6 d1d3:g f6h5
+w e2e4:t c7c5 b2b4:g g7g6 b4c5:g d8a5 g2g4:g e8d8 d1f3:g e7e5 f1b5:g
+b e2e4 e7e5:t c2c4 g7g5:g f1d3 d8e7:g f2f3
+b d2d4 d7d5:t c2c4 b7b5:g c4b5 a7a6:g g2g4 h7h5:g c1g5 g7g6:g a2a3 h5g4:g
+w e2e4:t c7c5 a2a3:g b8c6 g1e2:g c6a5 b2b3:g e7e5 e2g3:g d7d6 a3a4:g g8h6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g h7h6 c1f4:g b8a6 d1c2:g h6h5 f4e3:g g8f6 f1b5:g d4e3
+b e2e4 e7e5:t g1f3 c7c5:g c2c4 g7g6:g f3g5 b7b5:g
+b d2d4 g8f6:t c2c4 e7e5:g f2f4 f8b4:g c1d2 b4c3:g f4e5 h8f8:g d1c1 c7c5:g g1f3 b7b5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t e1e2 c6d4:g e2e1 d4c2:g d1c2 h7h6:g b5c4 b7b5:g b1c3 f8a3:g
+w d2d4:t d7d5 c2c4:t d5c4 b1a3:g d8d4 d1a4:g b8d7 a4c6:g d4b2
+w e2e4:t c7c6 d2d4:g g7g5 c1g5:g g8h6 e1e2:g e7e6 b2b4:g c6c5 d4d5:g
+b e2e4 e7e5:t f1d3 f8a3:g b1a3 h7h6:g
+w e2e4:t h7h5 d1h5:g c7c6 h5h8:g d8b6 d2d4:g e7e5 g2g3:g b6a5
+w d2d4:t d7d5 e2e4:x d5e4 f1d3:g d8d6 d4d5:g d6h6 d3a6:g h6c1 h2h3:g e8d7
+w d2d4:t d7d5 c2c4:t b7b6 b2b3:g c8h3 g1f3:g f7f6 c4d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 d2d3:g e7c5 f3e5:g g7g6
+b e2e4 e7e5:t f1e2 g7g5:g e2h5 e8e7:g h5g4 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:g b2b3 g8f6:g h2h4 e7e5:g h1h2
+w d2d4:t d7d5 b1d2:g b8a6 b2b3:g h7h5 c2c4:g c8f5 e2e4:g f7f6 d1g4:g g7g5
+w e2e4:t d7d5 d2d4:g a7a5 g1h3:g c7c5 d1d3:g
+w e2e4:t e7e6 b1c3:g d8g5 g1f3:g g5e5 f3g1:g e5f4 g1f3:g f4e3 f2e3:g
+b e2e4 e7e5:t f1c4 b7b5:g c2c3 d8g5:g b1a3 c7c6:g f2f3
+b d2d4 d7d5:t c1e3 a7a5:g e3h6 g7h6:g e2e4 f8g7:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1g5 b7b5:g d1c1 c8a6:g g2g3 e4e3:g
+b d2d4 d7d5:t c2c4 e7e6:t g1h3 g7g5:g d1d3 c7c5:g e2e3 h7h6:g e1d1 d8c7:g d3e2
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f8d6:g f1e2 d6f8:g b2b4 f7f5:g
+b d2d4 g8f6:t e2e3 a7a5:g c2c3 d7d6:g h2h4 c8h3:g d1a4 b7b5:g h1h2 h7h6:g
+w e2e4:t c7c5 b2b4:g e7e5 h2h4:g d8g5 b4c5:g f8e7 f1c4:g g5d2 c1d2:g e7f8 g2g4:g
+w e2e4:t c7c5 d2d4:t b8a6 b1a3:g d8b6 c1f4:g a6b8 g1f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 f3e5:g c6d4 f2f3:g b7b5 c2c3:g f8d6
+w e2e4:t e7e5 b1c3:t f8c5 f1e2:g b7b5 g2g4:g a7a5 f2f3:g
+w d2d4:t g8f6 f2f4:g c7c5 d4c5:g f6d5 e2e3:g d5c3 b1c3:g f7f5 g2g4:g d8b6
+w e2e4:t f7f6 f1d3:g b8c6 c2c4:g d7d6 d3e2:g g7g5 g1f3:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b4 c8g4:g c4c5 e5d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 b1a3:g a8b8 h1g1:g f8b4
+w e2e4:t h7h5 d1h5:g d7d5 h2h4:g a7a6 c2c4:g e8d7 h5d5:g d7e8 f2f3:g c8f5
+w e2e4:t e7e5 g1f3:t g7g5 f3g1:g c7c5 f2f4:g e5f4 b1c3:g f8e7 h2h4:g d7d6
+b d2d4 e7e5:x d4e5 d7d6:t b2b3 h7h6:g d1d5 e8d7:g d5e6 f7e6:g e1d2 c7c6:g
+w e2e4:t g8f6 e4e5:g f6d5 b1a3:g d5f4 c2c3:g b8c6 f1d3:g f4g2 e1e2:g c6a5
+b e2e4 e7e5:t g1h3 g7g6:g f1e2 f8g7:g d2d4 d8f6:g e1f1
+w e2e4:t e7e5 d2d3:g d8f6 g2g4:g f6f2 e1f2:g b8c6 f1h3:g c6a5 h3f1:g b7b6
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 c8d7:g b1d2 f7f6:g a4b4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t c6d4 c4f7:g e8e7 f7e8:g c7c5 h1g1:g d8a5 h2h4:g f6g4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8h6 c1e3:g c6b4 f3e5:g b4c2 d1c2:g a7a5 e5d7:g
+b d2d4 e7e5:x d4e5 d7d6:t e2e3 h7h5:g f1a6 d6e5:g
+w d2d4:t d7d5 c2c4:t g8f6 e2e4:g f6g8 f1e2:g a7a6 a2a4:g c8e6 g2g4:g c7c5 b2b3:g
+w e2e4:t c7c6 b2b4:g b7b6 c2c4:g a7a5 f2f4:g b8a6 b4a5:g f7f5 h2h4:g d7d6
+w e2e4:t g8f6 f1a6:g g7g6 b1c3:g f6e4 h2h4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c7c5:g b1c3 d8b6:g d6d7 c8d7:g c3b1 e8d8:g c1h6 b6b4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8c5 d1d7:g b8d7 c4e6:g f7f5 e6g8:g d7f6
+b e2e4 d7d5:g g1f3 d5e4:g f1d3 c8e6:g e1e2 e6d7:g e2f1 c7c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f6g8 c1h6:g e8e7 c4b5:g c6a5 b1c3:g e7e6 b2b3:g g7h6 b5c6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t f6g4 b2b4:g d7d6 g1h3:g
+w e2e4:t e7e5 d2d4:t e5d4 f1d3:g f8b4 c2c3:g h7h5 d3a6:g h8h6 e4e5:g g7g5
+b e2e4 d7d5:g e4d5 g8f6:t d5d6 c8e6:g g1e2 e6b3:g e2c3 h8g8:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t g1h3 a7a5:g d1d3 b5c4:g c1g5 c4c3:g d3h7 c3b2:g g5c1 b2a1q:g b1a3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f5 e4e5:g b8a6 f1d3:g f5f4 g1e2:g g8f6 a3b4:g h7h6 d3g6:g
+w e2e4:t e7e5 f2f4:x d7d6 h2h4:g f7f6 f4f5:g b8d7 c2c4:g
+w e2e4:t e7e5 g1f3:t d8h4 c2c4:g f8a3 f1e2:g c7c5 b1a3:g h4h3 f3g1:g g7g6 e2f1:g
+w e2e4:t e7e6 b1c3:g f8a3 d2d3:g g8e7 d1e2:g b7b5 c1f4:g c7c6 g2g3:g a3c5
+w e2e4:t g7g6 f2f4:g f8h6 d2d4:g e8f8
+b e2e4 c7c5:t d2d4 f7f6:g c1g5 c5d4:g g5c1 e7e6:g b1a3 d8a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 g1f3:g h7h5 f3d2:g c3d2 e1d2:g f7f5 e4f5:g d8a5
+w e2e4:t e7e5 f1a6:g d7d6 d2d4:g f7f6
+w e2e4:t c7c6 c2c3:g d7d5 e4d5:g c6d5 a2a4:g g8h6 g1e2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1h3:g g8e7 e4e5:g g7g5 f1e2:g b8a6 e2d3:g e7g8
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6a5 c4e6:g f8e7 e6d7:g e8f8 f3g5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t b8a6 c4d5:g g8h6 d1d3:g c7c5 e1d2:g d8a5 d2d1:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g7g6 d1d4:g a7a5 c1e3:g a8a6 d4a7:g b7b5 a7d7:g c8d7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 h7h5:g d1d5 c8e6:g d5b5 e8e7:g h2h4 g7g5:g c1g5
+b e2e4 d7d5:g a2a4 b7b5:g f1b5 b8d7:g d1g4 a8b8:g g4e2 b8b7:g d2d3 e7e5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8d7 c4a6:g b7b5 e1g1:g
+w e2e4:t e7e6 e4e5:g d7d5 g2g4:g b8a6
+w e2e4:t e7e5 g1f3:t d7d6 f3g1:g f8e7 g2g4:g b8d7 f1e2:g d7f8 e1f1:g a7a5
+w e2e4:t e7e5 g1f3:t b8a6 b2b4:g g7g5 c1a3:g d7d5 f3g1:g g8h6
+w e2e4:t d7d6 f1d3:g b7b5 f2f4:g g8h6 b1c3:g h6f5 e4f5:g e7e5 h2h3:g b8c6
+w d2d4:t b8c6 c2c4:g c6e5 d4e5:g e7e6 c1d2:g
+b e2e4 c7c5:t g1f3 d7d6:t f1b5 b8d7:g d2d4 h7h5:g b2b4 h8h7:g c1e3 d8b6:g b5c6 c5b4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b8a6 c3d4:g d7d5 e4d5:g a6c5 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 b1a3:g a7a5 h2h4:g d8h4 d2d3:g g7g5
+b e2e4 e7e5:t d1e2 f8b4:g g1f3 g8f6:g f3e5 f6e4:g
+w e2e4:t e7e5 g1f3:t f8e7 f3d4:g e7c5 d1f3:g g8h6 a2a4:g e8g8 f3g3:g c5a3 f1c4:g c7c5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 h2h3:g g8h6 d1e2:g f8d6 b1c3:g h8f8 f3d4:g c6d4
+b d2d4 d7d5:t a2a3 c7c5:g f2f3 g7g5:g g2g3 d8c7:g b2b3 f8g7:g
+w e2e4:t c7c5 d1g4:g d8c7 g4d1:g b8c6 g2g3:g c7g3
+w e2e4:t e7e5 g1f3:t f8e7 c2c4:g d7d5 b1a3:g e7g5 c4d5:g c8h3 d1c2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 g2g4:g d4c2 d1c2:g a7a5 c4d3:g f7f6 c2c6:g
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 f8b4:g f3h4 h7h5:g a2a4 d8e7:g c2c4 e7e6:g h4f5
+w e2e4:t e7e5 h2h4:g d8g5 g1e2:g d7d5 h1h3:g c7c6 e2d4:g
+b e2e4 e7e5:t h2h4 g8f6:g f1d3 e8e7:g e1e2 h7h5:g d3a6 b8a6:g b2b4
+b e2e4 c7c5:t d2d3 d7d6:g g2g4 g7g5:g d1d2 d6d5:g
+b d2d4 g8f6:t e2e3 g7g6:g e1e2 b8a6:g d4d5 f6e4:g d1d2 b7b5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t e7e6 a2a3:g d8d4 c3d5:g d4f2 e1f2:g e4e3
+b d2d4 d7d5:t h2h4 g7g5:g c1e3 e7e5:g c2c4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e5e6 f8b4:g c1d2 b4d2:g b1d2 b7b5:g d1b1 g4f2:g b1g6
+b e2e4 e7e5:t f2f4 f7f5:g d1h5 e8e7:g g1e2 e7f6:g f4e5 f6e5:g a2a3 e5e4:g
+w e2e4:t e7e5 g1f3:t d7d6 c2c4:g b8a6 d1e2:g a6c5 g2g4:g a7a5 a2a4:g g7g5 f3g1:g
+b d2d4 g8f6:t c2c4 c7c5:g b1a3 e7e6:g c1g5 b8c6:g e1d2 f6e4:g d2c1 h7h5:g g5d2
+w e2e4:t c7c5 b2b4:g b7b6 c1b2:g b6b5 g1h3:g f7f6 b4c5:g g8h6 b2f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 b2b4:g d8g5 g2g3:g g5f5 b4b5:g f5g4 b5c6:g g4f3
+b e2e4 d7d5:g f1a6 f7f6:g b1a3 g7g5:g e4d5 b7b5:g e1f1 g8h6:g d1e1 c8d7:g e1e4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1e2 c8f5:g b1c3 e8d7:g e2g1 a7a6:g d1g4 g7g6:g
+b e2e4 e7e5:t f1c4 d8g5:g c4f7 e8e7:g f2f4 g5g2:g
+w e2e4:t e7e5 f2f4:x b8c6 f1e2:g a7a6 e2b5:g g8f6 b5a6:g c6b8 h2h4:g f6d5
+w e2e4:t e7e5 f2f4:x d7d5 d1f3:g d8d7 d2d4:g f8b4 e1d1:g b4a5 c2c4:g h7h6 d4e5:g
+b e2e4 d7d5:g e4d5 d8d5:g f1e2 g8f6:g e1f1 b7b6:g
+b d2d4 d7d5:t c1e3 c8h3:g g2g4 g8f6:g d1d3 e7e5:g b2b3 a7a5:g
+w e2e4:t f7f6 d1f3:g c7c6 f3f5:g d7d6 f5d7:g c8d7 a2a4:g
+w d2d4:t g7g5 c1d2:g d7d6 h2h3:g c8e6 g2g4:g e6g4 h3g4:g f7f5 d1c1:g d8d7
+b d2d4 g8f6:t b2b3 b8a6:g g1h3 g7g5:g f2f4 b7b6:g
+b e2e4 d7d5:g e4d5 c8f5:g b1a3 f5h3:g f1e2 b8a6:g d5d6 h3c8:g e2f3
+b e2e4 e7e5:t f2f4 d7d5:g f1e2 c7c6:g e2f1 b7b5:g d1f3 d5e4:g b1a3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:g b2b3 c6b8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4d3 g1f3:g d7d5 c3c4:g b8a6 f1d3:g c8f5 h1g1:g d5e4
+w e2e4:t a7a5 b1c3:g g8f6 a2a3:g f6e4 b2b4:g d7d6 b4a5:g b7b6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4f7 e8f7:g d2d3 c6d4:g c2c3 b7b5:g c1f4 d4f3:g d1f3 d7d5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7 d2d3:g e7a3 b2b4:g a3b2 f3h4:g g8f6 g2g4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g7g5:g f1d3 d7d5:g d3e4 d5e4:g
+w d2d4:t d7d5 c2c4:t g8h6 b1c3:g b8d7 e2e4:g d7f6 a2a4:g c8d7
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1f3 f6d5:g c4c5 d8d6:g f1e2 g7g5:g
+w e2e4:t e7e5 c2c3:g f8c5 h2h4:g c5f2 e1f2:g a7a5 d2d3:g d8g5 c1f4:g
+b e2e4 e7e5:t d2d4 d8e7:g d1d2 g7g5:g d2d1 b7b5:g f1c4 e7c5:g
+b e2e4 c7c5:t e4e5 b8c6:g g1f3 c6e5:g
+b e2e4 e7e5:t f1a6 g7g5:g g2g4 b8c6:g a6b7 f7f6:g d2d4 f8b4:g b1c3 f6f5:g g4f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t a7a6 c4f7:g e8e7 f7g8:g f6e4 g5f3:g e4f2 e1f1:g f2d1
+b e2e4 d7d5:g e4d5 g8f6:t f2f3 f6h5:g e1f2 h5f6:g f1d3 c8g4:g f2g3
+w d2d4:t d7d5 c2c4:t c7c6 f2f4:g f7f5 b1d2:g e7e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 c4b5:g c7c5 b5d7:g c8d7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8f6 e4e5:g f6f5 d1d4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c7c6 c4b3:g d8h4 b3f7:g e8f7 d2d3:g
+w d2d4:t f7f6 b1a3:g c7c5 e2e3:g c5d4 e1e2:g f6f5 d1d2:g d7d6
+w e2e4:t e7e5 g1f3:t d8e7 f1e2:g e7e6 d2d4:g h7h5 d4e5:g e6d6 g2g3:g c7c5 d1d4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t h2h3 f8d6:g c1f4 h7h5:g
+b e2e4 d7d5:g a2a4 b7b5:g c2c3 c8g4:g f2f4 f7f5:g e4f5 a7a6:g
+b d2d4 f7f5:g c1e3 e8f7:g h2h3 g7g5:g c2c3 c7c5:g a2a3 e7e6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3g5 h7h6:g g5f7 h8h7:g b1c3 c6d4:g f2f4 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 g7g6:g d2d4 a8b8:g
+b e2e4 d7d5:g d1e2 c8h3:g f2f4 h3g2:g e2f2 g8f6:g d2d3 h8g8:g f2g3
+b d2d4 f7f5:g e2e4 a7a6:g f1b5 h7h6:g g1f3 f5e4:g
+w e2e4:t e7e5 g1f3:t g8h6 c2c4:g f8d6 f3d4:g
+w d2d4:t d7d5 c2c4:t f7f5 d1d3:g g8h6 h2h4:g b8c6 b2b4:g c8e6 c1g5:g
+w e2e4:t c7c5 d2d4:t d7d5 f1c4:g c8f5 c4e2:g d8b6
+w d2d4:t c7c5 b2b4:g c5b4 c2c3:g h7h6 e2e3:g b8a6 d1c2:g
+b d2d4 d7d5:t b2b3 e7e5:g d4e5 e8d7:g d1d5
+b e2e4 c7c5:t b1a3 g8f6:g f2f4 h8g8:g h2h4 c5c4:g f4f5
+b d2d4 g8f6:t c2c4 h8g8:g c1d2 f6d5:g c4c5 d5e3:g d2b4 d7d5:g f2f4 d8d6:g g1f3
+w e2e4:t g7g6 e1e2:g h7h6 f2f3:g f7f5 c2c3:g d7d6 a2a3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t h7h6 d1d3:g f8b4 b1d2:g b4c3 h1g1:g c3d2 f3d2:g b7b6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 e7e5:g f1d3 d7d5:g b2b3 g8f6:g d1g4 c8e6:g g4f5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 d8c7:g d1d7 c8d7:g c3e2 c7c3:g b2c3 f7f5:g c1d2 e7e5:g a2a4
+b d2d4 g8f6:t f2f3 g7g5:g e2e4 e7e5:g f1a6 f8h6:g c2c4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g b2b3 a7a6:g d2d3 c7c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4f7:g e8f7 d1e2:g c6b8 e2c4:g f7e8
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b6 d1g4:g b8c6 b1d2:g c6d4 g4h3:g e7e6 f2f4:g e6e5 h3c8:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1a4 e8e7:g c1f4 b8a6:g b1d2 d8e8:g a4d1 b7b5:g a1c1 e8c6:g g1f3
+b e2e4 e7e5:t f1e2 h7h5:g e2g4 d8g5:g g4h3 b8c6:g d2d3 g5e3:g d1e2
+b d2d4 d7d5:t c2c4 e7e6:t b1d2 g8e7:g g1f3 c7c5:g c4d5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g7g6:g c2c4 g8e7:g e1g1 d7d6:g g2g3 d6d5:g e4d5 g6g5:g
+b d2d4 f7f5:g d1d3 g7g5:g c1e3 h7h5:g e3f4 b7b5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8e7 b1c3:g a7a5 f1c4:g e7c5 c4f7:g e8f7 a2a3:g b8a6 d2d4:g
+b e2e4 d7d5:g e4d5 g8f6:t h2h3 g7g5:g f1c4 a7a5:g g2g3 d8d6:g d1g4 d6b4:g g4f4
+b d2d4 d7d5:t g1f3 c7c6:g b2b4 b7b5:g
+b d2d4 d7d5:t c1h6 b7b6:g g2g4 e7e6:g b1a3 d8g5:g f1h3 c7c5:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 f8b4:g b1d2 d7d6:g f3h4 b7b5:g
+w e2e4:t e7e5 g1f3:t d8f6 b1c3:g b8a6 h2h4:g
+b d2d4 g8f6:t c1f4 b7b5:g f4d2 e7e6:g d2f4 g7g5:g
+b d2d4 g8f6:t c2c4 c7c5:g c1d2 f6h5:g b1a3 f7f6:g h2h4 e7e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6b8 d1d2:g g8f6 c4d5:g f5f4
+w e2e4:t e7e5 f2f4:g c7c5 f4e5:g d8c7 c2c3:g d7d6 d2d3:g e8e7 g2g3:g g8f6 e1e2:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1a6 b8c6:g f3g5 d4d3:g
+b e2e4 d7d5:g h2h3 c8h3:g d2d3 g7g5:g g1h3 b7b5:g h3g1 g5g4:g c2c4 d5c4:g c1d2
+w e2e4:t e7e5 f2f4:x b7b5 f4e5:g g7g5 d2d4:g f7f5 d1e2:g f5e4 e2e4:g d7d5 e4h7:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 e7e6:g d4d7 b8d7:g b1c3 d7c5:g a2a3 d8d3:g b2b4
+w e2e4:t e7e5 g1f3:t b8c6 f3g5:g f8c5 g5h7:g d8f6
+w e2e4:t f7f6 b2b3:g e7e6 d1e2:g g7g5 e2g4:g d7d6 g4f5:g
+b e2e4 d7d5:g e4d5 h7h5:g a2a3 b8c6:g e1e2 c8g4:g e2e3 g4d7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d7 d1f3:g d7d4 e3e4:g c4c3 g2g4:g d4b6 b1c3:g c8e6 f3f7:g e8d8
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 d7d6:g f1b5 d8d7:g d2d4 c7c5:g f3e5
+w e2e4:t e7e5 g1f3:t f7f6 f3g5:g f6g5 f1d3:g b8a6 e1e2:g d8f6
+b d2d4 f7f5:g c1d2 h7h6:g d2c1 c7c5:g c1f4 e7e6:g f4e5 b7b5:g b1d2 e8e7:g
+b d2d4 g8f6:t a2a4 b7b5:g e2e4 c8b7:g c1f4
+b d2d4 f7f5:g e2e4 a7a6:g c1g5 c7c5:g c2c4 f5e4:g b2b3 e8f7:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d8c7 d1d4:g c7c3 d4d2:g c3a3 d2d7:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 f8d6:g f1b5 h7h6:g b1a3 c6d4:g h1g1 d4c6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 c6a5:g b2b4 d7d5:g f3g5 d8d7:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f8d6 b2b4:g f6d7 g5h4:g
+b e2e4 e7e5:t b1c3 b7b5:g f1d3 f8b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 b2b4:g d8f6 f3h4:g f6h4 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 f3e5:g g8e7 c4d3:g c7c6 e5c6:g a5c6 d1e2:g a7a6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f7f6 d1a4:g e8e7 c3b5:g b7b6
+w e2e4:t a7a6 d2d4:g b8c6 c1g5:g g8f6 g5f6:g c6d4 d1e2:g d4f3 e2f3:g b7b5
+w e2e4:t e7e5 f2f4:x d7d6 f4e5:g b8c6 f1b5:g e8d7 d1e2:g d6e5 e2c4:g f8c5
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f7f5:g c2c4 d7d6:g
+b d2d4 e7e5:x h2h3 d8e7:g d1d3 e7d8:g c1h6 e8e7:g b2b4 e5d4:g
+w d2d4:t d7d5 c2c4:t g8h6 c1f4:g h6g8 d1a4:g b7b5 g1f3:g f7f5 c4d5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8a6 g2g4:g e7e5 c3b5:g f8a3
+w e2e4:t e7e5 d2d4:g g8f6 c1e3:g h7h5 d1d3:g f6e4
+b d2d4 e7e5:x d4e5 a7a6:g d1d6 b7b5:g d6f8 e8f8:g
+b d2d4 f7f5:g g1h3 c7c5:g b1a3 a7a5:g h3g1 b7b5:g d1d3 d8b6:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3d5 d8d5:g b2b3 e6e5:g h2h3 d5g2:g c1d2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1d2 f8d6:g g1f3 d6b4:g c3a4 b4d2:g d1d2 c7c5:g
+w e2e4:t f7f5 f1a6:g b7a6 c2c4:g c7c5 b2b4:g c5b4
+w e2e4:t e7e5 d2d4:t f8d6 a2a4:g e8f8 b2b3:g a7a6 d4d5:g a8a7
+b e2e4 e7e5:t g2g3 d7d5:g d2d3 f8b4:g e1e2 b8c6:g e4d5 c8g4:g
+w e2e4:t a7a6 e4e5:g d7d6 f1a6:g c8h3 e5e6:g b8d7 b2b4:g h3f5 e6f7:g e8f7
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g d7d6 g4g5:g e8d7 h2h4:g c6b8
+b d2d4 g8f6:t c2c4 c7c5:g c1e3 g7g5:g e3g5 f6g8:g g5f4 e7e5:g f4d2 d8h4:g
+w e2e4:t e7e5 g1f3:t e8e7 f3e5:g e7e6 e5d3:g e6e7 a2a4:g h7h6
+b e2e4 e7e5:t f1a6 b7a6:g d1g4 d8g5:g b1c3 h7h5:g g4f5 d7d5:g c3d5 g5g2:g
+b e2e4 e7e5:t f1b5 g8e7:g b5d3 a7a6:g b1c3 c7c6:g c3b1 b7b5:g b2b3
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 h7h5:g c2c4 a7a5:g e1d2 f8b4:g d2e3 b4c5:g f3d4
+b e2e4 e7e5:t f1a6 f7f5:g b2b4 b7b5:g d2d3 d8f6:g d1h5 e8d8:g
+b e2e4 e7e5:t g1f3 b8c6:g f1d3 f8d6:g f3e5 d8h4:g e5g6 d6f8:g d1h5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8f6 a2a3:g b8c6 d1d7:g e8d7
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t e2e3 f8b4:g f1d3 b8c6:g d3h7 f6d7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 g7g5:g a2a4 f7f5:g d3c4 a7a6:g c4f7 e8f7:g e1e2 d7d6:g d1g1
+b d2d4 d7d5:t g2g3 c8d7:g b1a3 d8c8:g c1e3
+b e2e4 e7e5:t b1c3 d7d5:g g1e2 c7c5:g c3b1 c8h3:g g2h3 g7g6:g a2a4
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c2c3 c8e6:g f1d3 c7c6:g d3b5 a7a5:g b5c6 b7c6:g
+w e2e4:t c7c6 d1e2:g e7e5 b2b3:g d8a5 e2b5:g a5b6
+b e2e4 c7c5:t f1d3 a7a5:g b1c3 a8a6:g c3a4 c5c4:g d3c4
+w d2d4:t g8h6 d1d3:g g7g6 d3a6:g b8a6 c2c3:g c7c6 c1h6:g
+w e2e4:t c7c5 b2b4:g c5b4 c2c4:g f7f5 d1h5:g g7g6 h5g6:g h7g6 c1b2:g
+b e2e4 c7c5:t d2d4 c5d4:t d1f3 f7f5:g c1h6 f5e4:g h6e3 g7g5:g f3f8 e8f8:g b2b4 b7b5:g
+w d2d4:t e7e6 g1f3:g g8f6 a2a4:g h8g8 e2e4:g f6d5
+b d2d4 d7d5:t h2h4 b8c6:g g1f3 c6d4:g c1f4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8e6 d1f3:g g7g5 g2g4:g f8g7 d4d5:g b8c6 a2a4:g e8d7 f3g3:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c2c3 c6b4:g d1d3 e7c5:g d3c4 c5d6:g c4f4 b4d3:g
+b e2e4 e7e5:t f2f4 d8h4:g e1e2 g7g6:g g2g4 h4h6:g e2e3 f8c5:g e3f3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t e8e7 c3d5:g e7d6 c4b3:g b7b6 f2f3:g c8b7 g1e2:g
+b e2e4 e7e5:t g1f3 d7d5:g h2h3 d5e4:g f3h2 g8e7:g f1d3 f7f6:g h2f1 c8e6:g f2f3
+b e2e4 c7c5:t g1f3 c5c4:g b2b3 h7h6:g h2h3 c4b3:g
+w d2d4:t a7a6 a2a4:g b7b6 c2c4:g c8b7 b2b4:g h7h5 e1d2:g
+w e2e4:t e7e5 f2f4:x d8f6 d1f3:g f8d6 f3g4:g d6c5 g2g3:g h7h5 f1g2:g h5h4 g3h4:g a7a5
+w e2e4:t e7e5 f2f4:x g8e7 b1c3:g e7g8 d2d4:g e5f4 a2a4:g b8c6
+w e2e4:t e7e5 g1f3:t d7d5 h2h4:g c7c5 f1d3:g
+w e2e4:t e7e5 d2d4:t f8e7 d1e2:g a7a5 e2d3:g e5d4 c1h6:g f7f5 b2b4:g g8h6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 b7b5:g c4c5 e7e5:g d1f3 f8c5:g f3e4 f6g4:g
+b d2d4 d7d5:t c2c4 h7h5:g b2b3 e7e5:g g1f3 b8c6:g b1c3
+b e2e4 e7e5:t f2f4 d7d5:g b1c3 d8h4:g g2g3 h4f4:g
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 b7b5:g h1g1 c8b7:g f3d4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4d3:g d1c2 d7d6:g a2a4 d3d2:g e1d2 d8a5:g c2d1
+b d2d4 g8f6:t c1f4 f6e4:g f4e5 d7d5:g d1d2 g7g5:g f2f4 b7b6:g
+w e2e4:t e7e5 g1f3:t c7c5 c2c4:g d7d5 h2h4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g5 a3b4:g b8a6 c2c4:g h7h5 d2d4:g g5g4 f2f4:g f8g7 g1f3:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 d8a5:g d1d2 c8d7:g
+b d2d4 f7f5:g d1d2 c7c5:g b1c3 h7h6:g c3b1 d7d5:g e2e4 d8c7:g d2h6
+w e2e4:t f7f5 d2d3:g g7g6 c1f4:g e7e5 b2b3:g c7c5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g e8e7 a2a4:g a7a6 f1d3:g
+b e2e4 e7e5:t d1h5 d7d5:g f1b5 b8c6:g h5f7 e8f7:g b5f1 g7g5:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f8b4:g b1d2 f7f5:g f2f4 d8h4:g g2g3
+w e2e4:t e7e5 d2d4:t d7d6 f2f3:g d6d5 h2h4:g d8g5 e4d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 b2b4:g f8h6 c1b2:g d7d5
+w e2e4:t f7f5 g1f3:g h7h6 f1c4:g c7c5 d2d4:g d7d6 d1d3:g d8a5 c1d2:g g8f6
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t e1e2 e4f3:g e2f3 c8g4:g f3e4 g4d7:g f2f3
+b d2d4 d7d5:t c2c4 e7e5:g c1e3 d8h4:g e3c1 h4d4:g d1d3 f8a3:g c1f4 a3b2:g h2h3 c8e6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t b8c6 h1f1:g c6d4 d2d3:g g4c8 c3b1:g g8h6 c4f7:g e8e7 b1a3:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t c6d4 a2a4:g d4f3 d1f3:g f6g8 g2g4:g
+b d2d4 e7e5:x d4e5 b8c6:t d1d6 b7b5:g d6f6 h7h5:g f6c6 f8c5:g c6c5
+w d2d4:t d7d5 c2c4:t f7f6 e2e4:g d5e4 f2f4:g b7b6 b1c3:g c7c6 c3d5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 c2c3:g d7d5 g2g4:g b7b5 f1b5:g e8e7 f3h4:g d8d7
+b e2e4 c7c5:t f1a6 b8a6:g g1h3 b7b5:g b2b3 c5c4:g h3g1 a6b8:g b1c3 h7h5:g
+b e2e4 e7e5:t d2d3 c7c5:g h2h3 g7g5:g a2a3 g8f6:g c2c4
+b e2e4 c7c5:t b2b4 b7b5:g b4c5 c8a6:g h2h3 f7f5:g d2d4 g8f6:g e4f5
+b e2e4 e7e5:t g1f3 b8c6:t h2h3 g7g6:g f3g5 f8d6:g f1b5 e8e7:g d2d3 e7f8:g
+b e2e4 e7e5:t f1b5 c7c5:g h2h3 d8g5:g b5f1 g5e3:g
+w e2e4:t a7a5 h2h4:g c7c6 a2a3:g b7b5 f2f3:g g7g6 h1h2:g h7h5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1a6 b7a6:g d1e2 c8e6:g b1c3 e6d5:g e2c4
+w e2e4:t e7e5 g1f3:t b8a6 f1d3:g d8f6 c2c4:g a6c5
+w e2e4:t a7a5 f1b5:g e7e5 g2g3:g f7f5 b5c6:g h7h5
+w d2d4:t d7d5 d1d3:g a7a5 e2e4:g b8d7 d3d1:g g8f6 c1f4:g
+b e2e4 e7e5:t f1d3 f8d6:g e1f1 h7h5:g a2a4 a7a5:g c2c3 c7c6:g
+w e2e4:t e7e5 g1f3:t c7c5 a2a4:g d8f6 f3g5:g f6e6 d2d3:g
+w e2e4:t b7b6 b2b4:g f7f5 c2c3:g d7d6 f2f4:g f5e4 a2a4:g e4e3 b4b5:g
+w e2e4:t c7c5 b2b4:g b8a6 a2a4:g a6b8 d2d3:g g8f6 e1e2:g e7e6
+w e2e4:t g8h6 d2d4:g g7g6 f1e2:g h6f5 g1h3:g
+w e2e4:t e7e5 g1f3:t d8g5 d2d4:g f8b4 c1d2:g h7h6 d4e5:g g5e5 f3g5:g
+b e2e4 e7e5:t g1f3 g8f6:t d1e2 f8c5:g d2d3 f6e4:g c1e3 f7f5:g
+w d2d4:t d7d5 e2e4:x a7a6 a2a4:g d5e4 h2h3:g
+w e2e4:t e7e5 g2g4:g d8g5 f1c4:g h7h6 a2a3:g c7c5 g1e2:g h8h7
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1d3 c7c6:g e1e2 e4e3:g e2f1 e7e6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d8b6 d1d2:g b6b2 g2g4:g a7a5 h2h4:g b2d2 c1d2:g e7e6 a2a3:g
+w e2e4:t e7e5 g1f3:t a7a5 a2a4:g b7b6 b1c3:g g8e7 a1a2:g
+b e2e4 c7c5:t f2f3 g7g6:g b1c3 a7a5:g d2d4 a5a4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 c1f4:g d8b6 b2b3:g d4c3
+w e2e4:t d7d5 d2d4:g e8d7 d1g4:g d7d6 e1e2:g d5e4 b2b4:g b8d7
+w e2e4:t a7a5 f1a6:g a8a6 d2d4:g a6e6
+b e2e4 e7e5:t f1a6 b7b5:g b1c3 d7d5:g g2g3 c8a6:g e1f1 a6c8:g c3b5 c8d7:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f7f6:g d1h5 e8e7:g h5g6 c6e5:g g6g5 e7f7:g f2f3
+w e2e4:t e7e5 g1f3:t f7f5 f3e5:g c7c5 b1c3:g f8e7 f2f4:g d7d6 e5f3:g
+b e2e4 c7c5:t g1f3 d7d6:t b1a3 h7h6:g d2d4 b7b6:g f3e5 h6h5:g e5f3
+w e2e4:t e7e5 g1f3:t d8g5 d2d3:g c7c6 f3d4:g b8a6 d1d2:g g7g6
+w e2e4:t e7e5 g1f3:t f8a3 c2c3:g e8f8 d1b3:g f7f6 d2d4:g
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 a7a6:g f1b5 a6b5:g h4h5 f8a3:g f4e5
+b e2e4 d7d5:g e4d5 g8f6:t g1h3 c8h3:g g2h3 f6d5:g f1b5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f8e7 g5f4:g e8d7 h2h3:g e7b4 e2e4:g b4d6 c4d5:g
+b d2d4 d7d5:t c1h6 c8g4:g h2h4 a7a5:g e1d2
+w e2e4:t e7e5 f2f4:g d8e7 d1e2:g c7c6 c2c4:g b8a6 a2a4:g a6c5 g1h3:g e7d8 h3g5:g
+w e2e4:t c7c5 g1e2:g g7g6 c2c4:g d7d5 b2b4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 b7b5:g f1b5 b8c6:g d5c6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 g7g6:g e4e5 e7e6:g c1e3 f8g7:g
+b d2d4 d7d5:t c2c4 e7e5:g f2f4 f8b4:g b1d2 h7h5:g g1h3 b8c6:g c4d5 b4d2:g e1d2
+w e2e4:t c7c6 g2g4:g b8a6 d2d3:g d8a5 e1e2:g e7e5 c1f4:g
+w d2d4:t g8f6 e2e4:g d7d5 d1f3:g c8g4 f1c4:g e7e6 f3e3:g f8c5 c4b5:g e8e7
+b d2d4 d7d5:t f2f4 e7e5:g d1d3 g7g6:g d4e5 c8d7:g
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 f8a3:g f2f3 d5c4:g b2b3 b8c6:g c1g5 d8g5:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1b3 g4f2:g b3c2 f7f5:g b1c3 e8f7:g e1d2
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d2d3:g e8d7 f3e5:g d7e7 a2a3:g d5d4 d1g4:g
+b d2d4 f7f5:g c1e3 e7e6:g e3c1 f8c5:g c2c4 e6e5:g a2a3 c5d4:g b2b4 d8f6:g
+w e2e4:t f7f6 d1h5:g g7g6 h5h7:g h8h7 b1a3:g c7c5 f1e2:g h7h6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 d2d4:g e7e6 f2f3:g f8b4 c2c3:g d8h4
+b e2e4 e7e5:t f2f4 d7d5:g f1c4 c8e6:g e4d5 g7g6:g f4f5 e8e7:g c2c3 f8h6:g h2h4 f7f6:g d2d3
+w e2e4:t e7e5 g1f3:g g7g6 b2b3:g d8g5 a2a3:g g8f6 f3g5:g a7a6 a3a4:g a6a5
+w e2e4:t e7e6 f1e2:g f8e7 e2a6:g c7c6 a2a4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 g7g5:g d1d6 b8a6:g b2b4
+w e2e4:t c7c5 g1f3:g g8f6 h2h4:g e7e6 h4h5:g f8d6 h1h2:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d4d3 d1d3:g b7b6 c1h6:g
+b e2e4 c7c5:t h2h3 e7e5:g b1c3 f8e7:g f1b5 f7f5:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 d7d5:g b2b3 g8h6:g e1d2 d8d6:g d4d3 d6b6:g e4d5
+w e2e4:t e7e5 c2c4:g d8h4 b1c3:g d7d6 d2d4:g f8e7
+w d2d4:t d7d5 c2c4:t b8a6 c1f4:g d5c4 d1a4:g c8d7 f4c7:g e7e5 a2a3:g g7g5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g6 b2b4:g f7f6 c2c4:g b8c6 f3e5:g f8c5
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 g7g5:g d3d4 c6e7:g c1e3
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g2g3 c7c6:g d1a4 e6e5:g d5c6 c8d7:g g3g4 d7c8:g f1d3
+w e2e4:t e7e5 f2f4:g g7g6 g2g4:g b8c6 b2b3:g c6d4 h2h4:g g8f6 d1f3:g d7d5 f1b5:g
+b d2d4 d7d5:t b1c3 c8d7:g e2e4 b7b6:g f2f4 c7c6:g
+b d2d4 e7e5:x d4e5 b8c6:t b1a3 h7h6:g e5e6 d8f6:g a1b1 f6c3:g b2c3 f7e6:g h2h4 g8e7:g
+w e2e4:t e7e5 d2d4:t d8f6 a2a4:g b8a6 a4a5:g
+b d2d4 d7d5:t c2c4 e7e6:t f2f4 b7b6:g b1a3 d8d6:g a3c2
+w e2e4:t g7g6 f2f4:g g8f6 f1b5:g f6g8 b1a3:g g6g5 g1h3:g b8a6
+b e2e4 e7e5:t e1e2 d7d6:g d1e1 f7f5:g a2a3
+w e2e4:t e7e5 g1f3:t f8e7 f1e2:g f7f6 f3d4:g d7d5 h1f1:g e7c5 e2d3:g c8e6 c2c3:g e8d7
+w e2e4:t d7d6 b2b4:g f7f6 d1h5:g e8d7 f1c4:g c7c6 h5e8:g
+b d2d4 g8f6:t b1c3 c7c6:g g2g3 d8a5:g a2a4 a7a6:g c1h6 a5c3:g b2c3 b7b5:g h6f4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f1d3 c8d7:g d5d6 c7d6:g d3g6 d7a4:g d1a4
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 f7f5:g h1g1 a8b8:g f3e5 f8c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 c4f7:g e8f7 e1f1:g f8e7 g2g4:g f6g6 d2d4:g g6g4 c1g5:g
+b e2e4 e7e5:t f1c4 a7a5:g f2f4 d8e7:g h2h4 e7a3:g f4e5 f8e7:g
+w e2e4:t f7f5 f1e2:g e7e5 e2h5:g g7g6 d2d4:g g6h5 d4e5:g f8e7 e4f5:g e7d6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x h1f1 d8f6:g h2h3 a7a6:g c4b3
+b d2d4 d7d5:t c1h6 c7c5:g h6g7 f7f6:g g7f8 e7e5:g
+w d2d4:t d7d5 e2e4:x e8d7 a2a4:g b7b5 f2f3:g a7a6 c1d2:g d7e6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4d5 h7h6:g d5f7 e8f7:g f3g5 h6g5:g b1c3 a8b8:g d2d4 b7b5:g b2b4
+b d2d4 g8f6:t c2c4 f6d5:g b1c3 d5c3:g h2h3 c3e2:g
+w d2d4:t d7d5 c2c4:t e8d7 e2e4:g g7g6 g2g4:g d5c4 d1a4:g
+b d2d4 g8f6:t c2c4 e7e5:g b2b3 f8e7:g f2f3 f6g4:g b1a3 g4h6:g c1f4 f7f6:g f4e5
+b e2e4 e7e5:t c2c4 d8e7:g g1h3 f7f5:g b2b4 e7c5:g
+b e2e4 e7e5:t e1e2 d8h4:g g1f3 h4f2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 f3e5:g f8d6 c4e2:g d6b4
+w d2d4:t d7d5 c2c4:t g7g5 c1e3:g e8d7 b1d2:g b7b5
+b d2d4 d7d5:t c2c4 c8g4:g d1a4 c7c6:g g2g3 g4h3:g
+w e2e4:t e7e5 d2d4:t d7d6 f1b5:g e8e7 b5c4:g
+b d2d4 d7d5:t b2b3 b8c6:g c1h6 b7b6:g f2f3 c6d4:g d1d4 a7a5:g c2c3 g7h6:g h2h4
+b d2d4 e7e5:x d1d2 f8a3:g g2g3 g8f6:g g1f3 a3b2:g b1a3 e5d4:g f3g5
+w e2e4:t c7c5 d2d4:t e7e6 e1d2:g g7g6 e4e5:g f7f5 b2b3:g b7b5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b1a3 f8d6:g f3d2 d6a3:g g2g3 a7a5:g d1h5 b7b5:g f2f4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 b7b5:g b2b3 d8h4:g f3h4 f8c5:g
+w e2e4:t g7g6 b1c3:g g8h6 d2d4:g b8a6 h2h4:g d7d6 f1b5:g c7c6
+b d2d4 d7d5:t h2h3 c8h3:g c1e3 d8c8:g b2b4 h3d7:g h1h6 d7e6:g
+w e2e4:t f7f5 d1h5:g g7g6 h5g5:g e8f7 e4e5:g f5f4 g2g4:g
+b e2e4 e7e5:t b1a3 f8e7:g g1h3 e7c5:g b2b3 g8h6:g c1b2
+b d2d4 g8f6:t c1h6 b8c6:g g2g3 f6g4:g e1d2 a8b8:g h6f4 g4e3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d5c4 d1a4:g b7b5 a4a7:g g8e7 a7c5:g c8b7
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t h1g1 d8h4:g d1e2 h4h5:g f3g5 c8f5:g g5h7 f8b4:g
+w e2e4:t h7h6 f1e2:g g8f6 e2h5:g f6d5 a2a3:g
+w e2e4:t e7e5 g1f3:t f8b4 a2a4:g b4e7 b2b4:g b7b6 h2h4:g
+w e2e4:t e7e6 a2a3:g d7d6 f2f4:g f8e7 g1e2:g e7f8 c2c4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d6 d1h5:g b4a3 c1a3:g g8h6 g1f3:g a7a6 b1c3:g c8f5 h5f7:g e8f7
+w e2e4:t e7e5 f2f4:g b8c6 f1e2:g g8h6 b2b3:g c6e7
+b e2e4 d7d5:g f2f3 c8f5:g e4f5 d8d6:g f1d3 d6c5:g f5f6 c5e3:g
+b d2d4 g8f6:t e2e3 d7d6:g h2h4 h7h5:g d1f3 b7b6:g b2b3 c7c5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 f6e4:g f3d4 d8g5:g b5a6 c6d4:g h2h4 d4c2:g e1e2 g5h5:g e2d3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t f2f4 d8d5:g c4c5 d5c6:g d1d2 g7g5:g d2c3 f7f5:g c3h3 c6c5:g
+b e2e4 c7c5:t d1f3 g7g5:g f3f7 e8f7:g f1d3 e7e5:g a2a3 d7d6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 c7c5:g e5e6 d8e7:g e6f7
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b1c3 d8d5:g f1b5 b8c6:g a2a3 d5b5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8g5 g2g4:g g5f5 b2b4:g b8c6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8h4:g b1d2 h4d4:g g2g4 c6d8:g a1b1 d4c4:g f1g2 c7c5:g
+w e2e4:t e7e5 g1f3:t h7h5 e1e2:g d7d5 f3g1:g g8e7 a2a3:g e7c6 c2c4:g g7g5
+w e2e4:t g7g5 e4e5:g b7b5 h2h4:g a7a5 h4g5:g c8a6 f1b5:g f7f6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1a6 c6a5:g d2d3 f6g8:g
+b d2d4 d7d5:t c2c4 e7e5:g a2a3 g7g5:g b1c3 e8d7:g
+b e2e4 e7e5:t g1f3 f7f5:g f3e5 b8c6:g e5d3 c6b4:g g2g3 b4a2:g d3f4 d8e7:g
+w e2e4:t c7c5 d2d3:g f7f6 d1h5:g g7g6 h5h7:g
+b d2d4 d7d5:t c2c4 h7h5:g a2a4 d5c4:g c1h6
+w e2e4:t c7c5 d2d4:t b8c6 f2f3:g d7d6 a2a4:g g8h6 d1d3:g d6d5 d3b5:g
+w e2e4:t b7b6 h2h4:g h7h5 b2b3:g b8c6 b1c3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 d1a4:g d7d6 a4b5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8d6 g1e2:g c3b2 c1d2:g e8f8 a2a3:g
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g b8d7 b1a3:g g7g6 a3c2:g b7b6 f2f3:g f7f6 c1f4:g
+w e2e4:t e7e5 d2d4:t d7d6 f2f4:g c7c6 d1e2:g f7f6 e2d3:g d8b6 d4d5:g
+w e2e4:t f7f6 f2f3:g d7d5 h2h3:g h7h5 d2d4:g h5h4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8f6 c2c4:g g7g5 d2d4:g b7b5 d1e2:g b8c6 f2f3:g f6g4 c4b5:g g4h6
+b e2e4 e7e5:t b1c3 d7d6:g d2d4 a7a5:g f1e2 b7b5:g a2a3 e8e7:g
+b e2e4 e7e5:t f1b5 g7g5:g d1f3 h7h5:g e1f1 d8e7:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 d8d5:g b1a3 d5e5:g c1f4 h7h5:g d1a4 c8d7:g e2e4 d7b5:g
+w e2e4:t e7e5 d1f3:g c7c6 f3d3:g f8e7 d3c3:g d8c7 h2h4:g e7f8
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t c7c5 h2h4:g e4f3 f1b5:g d8d7 g1f3:g g7g5 b5c6:g f8g7
+w d2d4:t b8c6 g1f3:g f7f5 b1d2:g g7g5 b2b3:g a8b8 h1g1:g f8h6
+w e2e4:t e7e5 d2d4:t b8c6 b2b4:g c6a5 f2f4:g g7g5 d1f3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t b8c6 f2f3:g f8a3 g2g4:g
+w e2e4:t e7e5 b1c3:t b8c6 d2d4:g g8f6 d1f3:g f8b4 f1d3:g c6b8 f3d1:g h7h5 g2g4:g
+w e2e4:t e7e5 g1f3:t f8d6 c2c4:g d8h4 d1e2:g h4d8 e2d3:g c7c5 h1g1:g f7f6
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 f7f5:g b1c3 f8b4:g f1a6
+w d2d4:t d7d5 c2c4:t c8f5 e2e3:g e7e6 d1b3:g b8c6 b3d3:g c6a5
+b e2e4 e7e5:t b1c3 f8b4:g d2d3 d8f6:g e1d2 f6g6:g h2h3
+w e2e4:t g7g5 f1c4:g f8h6 h2h3:g d7d6 f2f4:g c8e6 c4b3:g e6f5 b3f7:g
+w e2e4:t b8c6 b1c3:g c6b4 d2d3:g e7e6 c1h6:g d7d6 g1f3:g b4d3 e1d2:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1c3 f8d6:g d1d6 d8g5:g e2e3 g4f2:g d6a6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 h2h4:g g7g6 g1f3:g b8a6 d1d6:g g8f6 d6d4:g h8g8 f1c4:g
+w e2e4:t e7e5 f1d3:g g7g6 d3e2:g f8c5 g1f3:g c5b4 c2c4:g b4d2 f3d2:g b8c6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 g2g4:g d7d6 h1g1:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t b2b4 c7c6:g g1h3 a7a5:g
+w e2e4:t e7e5 g1f3:t f8b4 a2a3:g b4d2 e1d2:g b8c6 d1e2:g h7h5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f6 f1b5:g a7a5 g2g4:g f6f5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1d3:g g8e7 b1c3:g b7b6 f3g5:g e7d5 d3b5:g c8b7 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4b5 d4c2:g d1c2 g8e7:g f3e5
+w e2e4:t e7e5 g1f3:t a7a6 d1e2:g h7h6 g2g3:g a6a5 c2c3:g
+w d2d4:t b8c6 c2c4:g c6b8 b2b3:g e7e6 g2g3:g d8f6 c4c5:g g8h6
+b e2e4 e7e5:t f1c4 g8e7:g e1f1 a7a6:g c4d3 c7c5:g f1e1
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 h2h3:g b7b5 b2b4:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1d3 d8a5:g e1f1 a5d5:g d3b5 d5b5:g d1d3 b5a6:g c1d2 f7f5:g f3e5
+b e2e4 e7e5:t d1e2 d8f6:g e2c4 f6e6:g b1c3 e8d8:g c4e2 d7d6:g g2g4 e6a2:g
+b d2d4 e7e5:x e2e3 c7c5:g d1g4 f8e7:g g2g3 e5e4:g g4e2 d8a5:g
+w d2d4:t d7d5 e2e4:x a7a6 b1a3:g f7f5 e4d5:g g8f6
+b d2d4 d7d5:t g2g3 c8h3:g a2a3 c7c5:g
+b e2e4 c7c5:t f1e2 g8f6:g b1c3 f6g8:g c3b5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c6e7 d2d3:g g8h6 c4b5:g
+b e2e4 e7e5:t b2b3 d7d6:g b1c3 h7h5:g g1f3 f7f6:g c1b2 e8f7:g a2a4 d8e7:g a1c1
+w e2e4:t e7e5 g1f3:t b8a6 d2d4:g g7g5 e1d2:g g8h6 h1g1:g a6b4 g2g4:g f8c5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8b4 e2e3:g g8h6 f2f3:g e8e7 f1d3:g
+w e2e4:t c7c5 b2b4:g d7d6 c2c4:g b7b5 a2a4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t h2h4 d8h4:g g2g4 f8a3:g f3h2 h4g4:g b5c4 g4e2:g
+b d2d4 d7d5:t a2a3 g7g5:g a1a2 a7a5:g g2g4 f7f5:g e2e3 f5f4:g
+w e2e4:t c7c6 a2a4:g d8b6 f1a6:g g7g5 d2d3:g h7h6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 b7b6:g g5f7 g7g6:g b2b3 d7d5:g g2g4 h7h5:g a2a4 d5c4:g
+w e2e4:t e7e6 d1h5:g d7d6 g2g4:g f8e7 e4e5:g d8d7 g1h3:g b7b5 a2a4:g
+b e2e4 e7e5:t f2f4 d7d5:g e1f2 f7f5:g b1c3 d5e4:g c3d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 b7b5:g h2h3 c3b2:g c1d2 a7a5:g d1c2 g7g5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g7g5 b2b3:g a7a5 d1g4:g d8c7
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g c6d4 d2d3:g g8e7 e5f3:g b7b5 c2c4:g h8g8
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4d3:g c1h6 d3d2:g e1d2 d7d6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8f5 b2b4:g g8h6 c1h6:g f5h3 g2g4:g c7c5 b4b5:g c5d4
+w e2e4:t c7c5 b1c3:g f7f5 b2b3:g b8a6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t h7h6 f2f3:g d7d5 e4d5:g
+b e2e4 d7d5:g d2d3 g7g5:g g1f3 c7c5:g f3d4 a7a6:g d4f3
+b e2e4 d7d5:g d2d3 b7b6:g d1e2 h7h5:g e2g4 c8f5:g c1h6 g8f6:g g4f4
+b d2d4 g8f6:t d1d3 a7a6:g e1d2 c7c6:g
+w e2e4:t e7e5 h2h4:g f8d6 f1a6:g d8h4 g1f3:g b8c6 a2a4:g g7g6 a6f1:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t b8d7 c1e3:g d8e7 c4d5:g e6e5 d1a4:g e5e4 a4b5:g a7a5 h2h4:g
+b d2d4 d7d5:t b1a3 c8d7:g f2f4 f7f5:g h2h4
+b d2d4 d7d5:t c2c4 e7e5:g d1d3 f7f5:g b1c3 d8e7:g c4d5
+b d2d4 g8f6:t c2c4 c7c5:g b2b4 d7d6:g g1h3 c8d7:g g2g3 d7h3:g
+w e2e4:t c7c5 d2d4:g d8c7 g2g4:g g8f6
+b d2d4 e7e5:x h2h4 a7a5:g b1a3 d8h4:g a3b5 h4h3:g d1d3
+b d2d4 d7d5:t a2a3 h7h5:g g1h3 f7f6:g a3a4 c7c5:g b1a3 a7a5:g
+b d2d4 g8f6:t c1h6 d7d6:g h6f4 h7h5:g d4d5 b7b5:g g1h3 b8d7:g f4e3
+b e2e4 c7c5:t b1c3 f7f5:g a2a3 h7h5:g c3a2
+w e2e4:t c7c5 b2b4:g b8a6 g1f3:g a6c7 f1c4:g b7b6 d2d3:g c7d5 c2c3:g g7g5
+w e2e4:t e7e5 a2a4:g d8f6 b2b4:g f8b4 g1h3:g f6h6 g2g4:g h6f6
+b e2e4 e7e5:t g1h3 b8c6:g h3f4 g7g6:g d1h5 d7d5:g b2b3 d5d4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a3 f7f6:g b2c3 d8b6:g h2h3 b6f2:g e1f2
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 d8g5:g f3g5 f7f5:g g5h7 b7b5:g h7f8 d7d5:g
+b e2e4 e7e5:t f1e2 a7a5:g e2f1 b8c6:g d1h5 d7d6:g e1d1 c8d7:g g1h3
+w e2e4:t c7c5 f1e2:g g7g6 e2b5:g g8f6 c2c3:g f6e4 e1e2:g
+w e2e4:t b7b6 g1e2:g b8c6 e2g1:g c6a5 g2g4:g c7c6
+w e2e4:t c7c5 f2f4:g d7d5 d1e2:g c8e6
+w e2e4:t e7e6 b2b3:g g8e7 h2h4:g b8c6
+b d2d4 e7e5:x d4e5 b8c6:t b2b3 g8f6:g g2g4 f6g8:g
+w e2e4:t e7e5 a2a4:g d7d5 f1b5:g c8d7 g1f3:g d8f6 h2h3:g d5e4 b2b3:g f6c6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 f7f6:g c1e3 e8f7:g a2a3 f6f5:g d1d2 e7e6:g e3d4
+b d2d4 g8f6:t c2c4 c7c5:g d4c5 d8a5:g b1d2 a5c5:g d1b3 c5g5:g a2a4 a7a5:g b3c3
+b d2d4 d7d5:t g2g3 f7f5:g d1d3 b8a6:g a2a3 a6b8:g h2h4 h7h5:g c1d2 a7a5:g
+b e2e4 c7c5:t f2f4 g7g5:g f1c4 f7f5:g c4f7 e8f7:g d1f3 b7b5:g f3e3 f7e6:g
+b e2e4 e7e5:t d2d4 d8h4:g b1d2 h4e4:g d1e2 e4f4:g e2g4 f4f2:g e1f2 d7d5:g g4d1
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t e1g1 a8b8:g f3g5 d7d6:g b2b3 b7b6:g b1c3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g1f3 a7a5:g d1e2 e4f3:g e2e5 b8a6:g a2a4 g7g5:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 g8f6:g b4b5 a7a5:g b1a3 f8a3:g f1d3 c6e7:g c1b2 a5a4:g
+w e2e4:t d7d6 b1c3:g c7c6 c3e2:g e7e6 e2d4:g g8f6
+w e2e4:t b8c6 b2b4:g c6a5 d1f3:g g7g5 f3f7:g
+w d2d4:t f7f6 c2c4:g c7c6 a2a4:g a7a6 b2b3:g e7e6 c1h6:g f8c5 g2g3:g
+w e2e4:t g7g5 b2b3:g g8h6 h2h4:g f8g7 c2c4:g e7e5
+b e2e4 d7d5:g c2c3 d5d4:g d1e2 e8d7:g d2d3 d7e8:g e2d2 c8e6:g g1f3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d2d3 h8g8:g b5a4 f6g4:g c1d2
+b e2e4 e7e5:t b1c3 e8e7:g g1e2 b8a6:g b2b4 g8f6:g
+b d2d4 d7d5:t c2c4 f7f6:g b2b3 c7c6:g g2g3 h7h5:g d1c2 a7a5:g c1h6 e8f7:g
+w e2e4:t c7c6 g2g3:g e7e6 a2a3:g f8a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 h1g1:g f7f6 b1c3:g g8e7 f3g5:g b7b5 g1f1:g c5a3 c3d5:g e7g6
+w e2e4:t e7e5 f2f4:g b7b5 d2d4:g d7d6 d4e5:g c8a6 c2c4:g g8f6 d1d6:g d8d6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 h2h4:g g6g5 d2d3:g f8b4 e1f1:g c6e7 f1e2:g e7f5 f3d2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g a7a5 a2a4:g g8f6 a1a2:g f6g8 f1d3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g e1f2 f8d6:g d1f3 f7f5:g f3e4 f5e4:g f1e2 c7c5:g
+b e2e4 c7c5:t c2c4 e7e5:g g1f3 a7a6:g f3d4 b7b6:g a2a3 g7g6:g f1e2 g8f6:g
+w e2e4:t d7d6 b2b4:g e8d7 f1e2:g c7c6 d2d4:g d7e8 b1a3:g c8e6 g1f3:g d8c7
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 b7b5:g c1d2 e7e6:g d4d5 b5c4:g g1h3 b8c6:g e1e2
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1h3 g7g5:g c1d2 c7c5:g e2e3 b7b5:g e3d4 e8e7:g d2g5
+b d2d4 d7d5:t c2c4 e7e5:g g2g4 a7a6:g b1d2 d5c4:g d1c2 e5d4:g c2a4 b8c6:g
+b d2d4 g8f6:t e2e3 f6e4:g f1b5 e4f2:g h2h4 f2h1:g g1f3 e7e5:g d1e2 d8h4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t f3e5 g8e7:g d2d4 a7a6:g c1e3 b7b6:g b5d3 d7d6:g e1g1
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t b2b3 b8c6:g g1h3 a7a6:g g2g4 c6e5:g c1d2 c7c5:g h3g5
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 d7d5:g f3d4 f7f6:g c2c4 e8f7:g
+b d2d4 d7d5:t g1f3 g8h6:g d1d2 d8d6:g d2b4 c7c5:g c1f4 e7e5:g b1d2
+w d2d4:t d7d5 c2c4:t e7e6 d1d2:g f8b4 b1a3:g b4c3 c4c5:g c7c6 e2e4:g g8h6
+b d2d4 e7e5:x d4e5 d7d6:t e2e4 c7c5:g c1h6 b7b5:g
+b e2e4 e7e5:t d2d3 g8f6:g d1h5 f6h5:g
+b d2d4 e7e5:x d4e5 b8c6:t c1d2 h7h6:g d2h6 d8g5:g h2h4 g7h6:g g1h3 g5g3:g d1d7 e8d7:g
+w e2e4:t g7g5 d1e2:g f7f6 e2b5:g g5g4
+b e2e4 e7e5:t e1e2 a7a6:g b1a3 f8b4:g h2h4 b4d2:g c1d2 a8a7:g
+w e2e4:t c7c5 d2d4:t c5c4 a2a4:g e7e6 g1f3:g
+w d2d4:t d7d5 c2c4:t g7g5 c1f4:g e7e6 d1b3:g e8d7 b3a3:g b8c6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 f7f6:g c4b3 a7a6:g b3c4 c8e6:g d1g4 b8c6:g c4e2 a8a7:g g1h3
+w e2e4:t c7c6 g2g4:g f7f5 g1f3:g f5f4 b2b4:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 g2g4:g f8d6 b1c3:g d8e7 e1e2:g e7h4 b2b3:g g7g5
+b e2e4 c7c5:t f1e2 c5c4:g e2c4 b7b5:g e1f1
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1f3 g7g5:g a2a3 b8d7:g f3d2
+b e2e4 e7e5:t d1g4 a7a5:g g4d7 c8d7:g b1a3 d8f6:g f1e2 f6b6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c4:g f7f6 d1b3:g c6a5 f3h4:g f8b4 h4f5:g d7d5
+b d2d4 e7e5:x a2a3 g8f6:g d1d3 h8g8:g d4e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c6a5 c4f7:g e8f8 c2c4:g
+w e2e4:t e7e5 f1d3:g b7b5 b2b4:g f8d6 c1b2:g e8f8 d1f3:g c7c6 e1f1:g d8b6
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 g7g5:g a2a4 f8a3:g b1c3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3e5 f8b4:g d1g4 b7b6:g g4d1
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4d3:g d7d5 b1a3:g d8e7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t e1d2 e7e5:g f3g5 g7g6:g f1b5 c8d7:g d2d3 d8c7:g b2b4
+b e2e4 e7e5:t f1c4 a7a6:g a2a3 c7c5:g h2h3
+b d2d4 d7d5:t c2c4 e7e6:t g1f3 d8d7:g e2e3 f7f5:g e1d2 d7c6:g d2c3
+b e2e4 d7d5:g d1e2 g7g5:g b1c3 d5e4:g e2f3 e4f3:g c3d1 h7h6:g
+w d2d4:t e7e6 c1h6:g f8c5 h6g7:g f7f5 g7f8:g c5f8 d4d5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 h7h5:g g2g4 b7b5:g f1b5 d8d7:g c1g5 a7a5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g c2c4 g8f6:g a2a4 e8e7:g f1d3 b8a6:g f4f5 e4d3:g b2b3 c7c6:g
+b e2e4 e7e5:t a2a3 d8f6:g f2f4 f8a3:g h2h4 c7c5:g c2c4 f6d8:g e1e2 e5f4:g
+w d2d4:t d7d5 c2c4:t e7e5 b1a3:g c8h3 c4c5:g h3f5 g1h3:g f5c2 d1c2:g b8c6 c1f4:g
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 a7a6:g a2a4 d8a5:g f3d2 a5c5:g d1h5 h7h6:g f1b5 c5c6:g b5a6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8c5 d4e5:g c5f2 e1f2:g d8g5 f3d4:g g5e3 c1e3:g
+w e2e4:t e7e5 g1f3:t f8d6 g2g4:g c7c6 c2c3:g d6e7 b2b4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 d1a4:g d4c3 b2b4:g e7e5
+b e2e4 e7e5:t e1e2 g7g6:g h2h3 b8a6:g e2f3 c7c5:g f3g4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g7g5 c3e4:g h7h6 f1d3:g h8h7 a2a4:g c8e6 d3f1:g d8d4 f1b5:g b8d7
+w d2d4:t f7f5 d1d2:g b8c6 d2g5:g c6d4
+w e2e4:t g8f6 b2b3:g b8a6 f2f4:g b7b6
+w d2d4:t c7c6 f2f4:g d8c7 e1d2:g c7f4 d2d3:g f4h6 c1h6:g g7h6
+b e2e4 e7e5:t b2b4 h7h5:g g1e2 g8e7:g d2d3 b8a6:g e2g3 a6b4:g d3d4 b7b5:g f1b5
+w e2e4:t e7e5 f1a6:g d7d6 d1f3:g c8g4 c2c4:g g4f5
+b e2e4 e7e5:t g1f3 d7d5:g a2a4 f8c5:g c2c3 c5f2:g e1f2 c8f5:g e4f5 a7a5:g f1a6 a8a6:g c3c4
+w d2d4:t d7d5 c2c4:t g8h6 d1a4:g b8d7 a4d7:g c8d7
+w d2d4:t d7d5 h2h4:g f7f6 b1a3:g f6f5 a3b1:g g7g5 b1a3:g c8d7
+w e2e4:t e7e6 h2h4:g f8e7 f1c4:g d7d5
+w d2d4:t d7d5 c2c4:t h7h5 d1c2:g f7f5 g2g3:g h5h4 c2d3:g b7b5 a2a4:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b4 g7g5:g b1c3 e5d4:g c3e4 c8e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6a5 b2b4:g a5b3 c4f7:g e8e7 f7e8:g f5f4 a2a4:g e7e8 e1e2:g
+w e2e4:t e7e5 b1c3:t g8f6 b2b4:g f6g8 f2f4:g d8h4
+b e2e4 c7c5:t g1f3 d7d6:t f3g5 b8a6:g g5f7 d8b6:g f7d6 b6d6:g f1a6
+b e2e4 e7e5:t g1f3 f8b4:g f1c4 b4d2:g f3d2 b8c6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f8c5 a2a4:g c5f8 e3d4:g b7b6 g2g4:g d8d6 c1f4:g g8f6 d1d2:g
+b e2e4 e7e5:t d1h5 d7d5:g h5f5 c8f5:g g1h3 b7b5:g f1d3
+b e2e4 d7d5:g e4d5 g8f6:t b2b4 d8d7:g d1g4 f6g4:g f2f3 a7a5:g b1a3 d7d5:g g1h3 d5e4:g f1e2
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g a8b8 e5f7:g d8h4 f7d8:g h4g4 d8e6:g g4d1
+b d2d4 g8f6:t c1e3 h7h5:g b1a3 c7c5:g g2g4 d8a5:g b2b4 f6d5:g
+w d2d4:t d7d5 f2f3:g a7a5 b1a3:g b7b5 a3b5:g f7f6 a2a4:g b8d7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c4:g d7d5 f1d3:g d8d6 c4d5:g c8g4 b1c3:g g4h5 d5c6:g
+w d2d4:t g8f6 d1d2:g b7b6 d2a5:g g7g6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 b1c3:g d8h4 f1c4:g d4b5 f3h4:g f7f6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1a4 f6d7:g a4d7 e8d7:g g2g4 h8g8:g a2a3 b8c6:g d5d6 d8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t c8f5 a4b3:g f5e6 b3a4:g e8d7
+w e2e4:t b8a6 g2g4:g a6b4 h2h4:g g8f6 h1h2:g f6d5 d2d4:g b7b6 e4e5:g b4c2
+w d2d4:t d7d5 c2c4:t e7e5 c1d2:g e5e4 b1a3:g f8e7 a1b1:g c7c6 c4d5:g e7a3 h2h3:g b8a6
+w d2d4:t d7d5 e2e4:x c8g4 g1f3:g h7h6 e4d5:g h8h7 e1d2:g d8d6 h2h4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 f1d3:g d8b6 f2f4:g c6b4 e1f1:g
+w e2e4:t h7h5 f2f4:g h8h7 c2c4:g e7e5
+b e2e4 e7e5:t g2g4 d8h4:g g1f3 f7f5:g f1a6 f5e4:g e1g1 f8a3:g f3e5 c7c6:g
+w e2e4:t e7e5 b1c3:t d7d6 f1b5:g c8d7 g2g4:g d8g5 b5c6:g g5g4 c6d7:g g4d7 d2d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 g2g3:g c6b8 c4f7:g e8f7 b1a3:g f7g6 a3b5:g
+b d2d4 d7d5:t c2c4 e7e5:g g1f3 c8g4:g f3g1 g7g5:g f2f4 a7a5:g f4g5 h7h6:g b1a3 d8e7:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t e4e3 f2f4:g d8d5 c3d5:g
+b e2e4 e7e5:t b1c3 g8f6:t f1c4 f6g8:g g1f3 f8c5:g g2g3 b7b5:g d2d3
+b e2e4 e7e5:t c2c4 b8a6:g h2h3 h7h6:g b2b4 e8e7:g a2a4 d7d5:g f1e2 d8d6:g a1a2
+b e2e4 e7e5:t d2d3 h7h5:g b1c3 f8c5:g d1d2 d8f6:g
+b e2e4 c7c5:t b2b4 h7h6:g h2h3 f7f5:g f1d3 d8c7:g g2g3 f5e4:g b4c5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d3 c7c6:g e1d1 g4h2:g e2e4 d7d5:g b2b3 d8d6:g c4c5 h2f1:g
+w e2e4:t e7e5 g1f3:t f7f6 f1b5:g e8f7 d2d4:g d7d6 b5c4:g d6d5
+w e2e4:t g8f6 a2a4:g f6e4 h2h4:g e4f2 d2d3:g b8a6 c2c4:g f2g4 g2g3:g g4e3
+w e2e4:t c7c5 b2b4:g d7d5 b4c5:g f7f5 h2h4:g g8h6 d1h5:g e8d7 h5g6:g f5e4 h1h2:g
+b e2e4 e7e5:t f1c4 g7g5:g c4a6 f8d6:g h2h4 f7f5:g g2g4 e8e7:g e4f5 d6a3:g
+b e2e4 e7e5:t a2a3 h7h6:g g1f3 f8d6:g f3h4 d8h4:g
+b e2e4 e7e5:t g1f3 d8f6:g b1c3 f8d6:g f3g1 b7b5:g d1f3
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 d7d6:g f3e5 b7b5:g a3b1 d6e5:g f2f4
+b e2e4 e7e5:t g1e2 h7h6:g d2d3 f8b4:g b1c3 c7c6:g e2g1 b4d6:g d1d2 d8c7:g
+b d2d4 g8f6:t c2c4 e7e5:g f2f4 f6e4:g d1b3 f7f5:g b1d2 a7a5:g a2a3 e4d2:g b3f3
+w e2e4:t e7e5 g1f3:t h7h6 a2a4:g f8c5 f3d4:g e8e7 f1c4:g h8h7 a4a5:g g7g6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 c8f5:g f3h4 c7c5:g f1d3 e8d7:g d3f5 d7c7:g c1g5 b8a6:g g5e7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8c5 d2d4:g c5d6 d4d5:g c7c6 f1a6:g d6c5 a6e2:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8f6 g1f3:g f8e7 c3c4:g e7d6
+b d2d4 d7d5:t e2e3 b8d7:g e1e2 d7c5:g c1d2 c8g4:g e2e1 a7a5:g a2a3 g4d1:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g5 a2a4:g f8c5 f1a6:g d7d6 d1b3:g b7a6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g4 f8c5:g a2a4 g7g5:g c1g5 g8e7:g b2b3 e7g6:g a4a5
+w e2e4:t c7c6 f2f4:g a7a5 f1d3:g h7h6 b1a3:g d8c7 d3b5:g c6c5
+w d2d4:t d7d5 f2f4:g g8h6 b1c3:g g7g6 e2e3:g c8e6 g1f3:g h6g8 c3d5:g h7h6
+b e2e4 e7e5:t b1c3 g8f6:t f1c4 e8e7:g a2a3 h7h5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6e4:g g2g4 h7h6:g a2a4 a7a5:g b2b4 c8d7:g c1b2 d7g4:g f1b5
+b e2e4 e7e5:t g1f3 b8c6:t f1a6 b7a6:g b1c3 a8b8:g e1e2 f8e7:g
+b e2e4 e7e5:t f2f4 d8h4:g e1e2 h4f6:g e2f3 f6f4:g f3e2 d7d5:g b1c3
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b2b4 f8d6:g e5d6 a7a5:g b1a3
+b e2e4 c7c5:t e1e2 g8f6:g b1c3 f6h5:g a2a3 b8c6:g
+b d2d4 d7d5:t c2c4 e7e5:g f2f3 d8h4:g g2g3 b7b6:g e2e3 h4h3:g b1a3 f8c5:g e3e4
+b d2d4 f7f5:g e2e4 f5e4:t d1f3 e7e5:g f3e4 e8f7:g e4c6 b7b6:g e1e2 d8e7:g c6e6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4d3:g c5b6 b1c3:g d7d5 f3e5:g g8f6
+b e2e4 e7e5:t f2f4 e5f4:g a2a4 f4f3:g g2g4 f7f5:g d1f3
+b e2e4 c7c5:t f1d3 h7h5:g c2c3 d7d6:g h2h4 e8d7:g b2b4 c5b4:g c1a3
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g a6c5 f2f3:g b7b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6 c3d4:g f8c5 f1e2:g f6g8 c1f4:g c5d4 e2b5:g
+b e2e4 c7c5:t d1e2 d7d5:g b1c3 e7e5:g b2b3 d8d6:g a1b1 d5e4:g c3e4 d6d2:g
+w e2e4:t c7c5 d2d4:t d8a5 d1d2:g a5c7 a2a4:g c7d8 d2a5:g f7f6 a5c5:g g7g6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4e6 h7h5:g b2b3 f7e6:g c2c3 b7b5:g c1b2 d7d5:g c3c4 a8b8:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x c7c6 f3e5:g g8h6 c4d5:g b8a6 e1g1:g f8d6 c2c4:g d8b6 f1f2:g
+b e2e4 e7e5:t d2d3 f8c5:g e1e2 c5b4:g c2c4
+b d2d4 g8f6:t b1d2 b7b6:g c2c3 c8b7:g b2b4 g7g5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f7f6 c2c4:g f6f5 h4g5:g c7c5
+b d2d4 d7d5:t a2a4 b7b5:g c1f4 f7f5:g f4d6 c7c5:g a4b5 g8f6:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t d8d7 f2f3:g h7h6 g5h6:g f6h7 h6g7:g b8c6
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 d8h4:g c1d2 c8e6:g d2e3 b7b5:g h2h3 h4f2:g e3f2 f7f5:g d1d6
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 b8c6:g d5d6 c8d7:g b5f1 d7g4:g
+w e2e4:t c7c5 d2d4:t h7h5 d4c5:g g7g6 f2f4:g e7e6 c2c3:g h5h4 c3c4:g f7f6
+w e2e4:t c7c6 c2c4:g f7f6 d2d4:g c6c5 g1e2:g b8a6 h2h4:g f6f5
+b d2d4 d7d5:t c2c4 e7e5:g c4c5 c8g4:g c1e3 g7g6:g
+b d2d4 g8f6:t f2f3 f6e4:g h2h4 b7b5:g f3f4 h7h6:g
+w e2e4:t c7c5 b2b4:g c5c4 c1a3:g c4c3 g1h3:g a7a5 b1c3:g a5b4 f2f3:g b4c3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t h2h3 e7e5:g e2e3 f6g8:g g2g3 g7g5:g d1d4 e8e7:g d4d1
+b d2d4 g8f6:t c2c4 c7c5:g d1a4 d8a5:g b1c3 f6g4:g
+b e2e4 e7e5:t g1f3 a7a5:g f1c4 f7f6:g f3e5 a8a7:g e1f1
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 b7b5:g b1a3 g7g5:g c4c5 d8f6:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b3 e5d4:g a2a4 f8b4:g b1c3 d8f6:g d1d3 g8e7:g c1f4 e7c6:g
+b d2d4 d7d5:t g1h3 g7g6:g d1d2 f7f5:g h3g5 d8d6:g g5h7 e7e6:g d2f4 d6b4:g c1d2
+w e2e4:t c7c5 d2d4:t d8a5 b1c3:g d7d6 g1h3:g b8a6 a2a4:g
+w e2e4:t e7e5 d2d4:t g8h6 d4e5:g e8e7 d1d6:g c7d6
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g f6e4 d2d3:g e4g3 f3d4:g d7d5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5f1 d7d5:g d1e2 c8e6:g f3e5 e6g4:g e5c6 h7h5:g e4d5 f8e7:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1b5 c7c6:g b2b4 c8e6:g
+w e2e4:t d7d5 d2d4:g c8d7 b2b3:g b7b5 g2g4:g
+w e2e4:t e7e5 g1f3:t g7g5 f1e2:g d7d6 e2c4:g a7a6 c4b5:g a6b5 e1g1:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t a7a6 f1d3:g f8b4 e4e5:g d7d5 e5e6:g d8d7
+w e2e4:t e7e5 f1e2:g f8d6 e2f1:g c7c5 f1c4:g
+b e2e4 e7e5:t f1a6 b7a6:g g2g4 g8e7:g
+w d2d4:t e7e5 g2g4:g d7d6 g4g5:g e8d7 f1g2:g f8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 h2h3:g e8e7 c4f7:g a7a5 f7c4:g g6g5
+b d2d4 g8f6:t h2h4 d7d5:g e2e4 b8c6:g f1c4 d5c4:g b1d2
+b e2e4 e7e5:t g1f3 b8c6:t g2g4 c6e7:g f1d3 f7f6:g
+w e2e4:t b7b5 d2d3:g b8a6 f2f3:g c8b7 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 c4f7:g e8f7 e1e2:g c8d7 a2a4:g d7f5 h1e1:g c6b4 e4f5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 d2d3:g c6b4 c4f7:g e8f7 f3e5:g f7e7
+w e2e4:t e7e6 e1e2:g d8e7 f2f4:g c7c6 a2a4:g a7a5 e2e3:g e7h4 e3d3:g h4g4
+b e2e4 e7e5:t d1f3 b7b6:g f3e3 c7c5:g f1d3 b8c6:g e1f1 d8h4:g
+b d2d4 d7d5:t c1f4 c8e6:g f4c7 d8d6:g c7a5 f7f6:g e2e4 h7h5:g a5b4 g7g5:g
+b d2d4 d7d5:t c2c4 e7e6:t c1f4 b7b5:g h2h3 b8a6:g d1c1 g8f6:g f4e5 b5c4:g
+b e2e4 c7c5:t b1a3 d7d5:g f1a6 b8a6:g c2c4 a6b8:g h2h3 c8g4:g d1g4 d5c4:g f2f3
+b e2e4 e7e5:t f1d3 h7h5:g e1e2 b8c6:g f2f4 c6d4:g e2f2 g8f6:g f4f5 f8b4:g g1h3
+b d2d4 d7d5:t c2c4 d5c4:g d4d5 b7b5:g b2b3 d8d5:g b3c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 g2g4:g f8e7 c4f7:g e8f7 h2h3:g d8f8 h1h2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 g2g4:g b8d7 d1a4:g g7g5 e2e3:g g8f6 h2h4:g c7c5 h1h3:g
+w e2e4:t c7c5 b2b4:g d8c7 e1e2:g c7e5 c1a3:g g7g5 h2h4:g e8d8 h4g5:g e5f5 e4f5:g d8e8
+w e2e4:t e7e5 d2d4:t f8b4 c2c3:g b4f8 d1f3:g b7b5 a2a4:g f8d6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b8c6 d2d4:g c6d4 d1d4:g d8g5 d4a7:g c7c6
+b e2e4 c7c5:t f2f4 e7e5:g c2c3 a7a5:g f1d3 e5f4:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g g2g3 e7e5:g h1g1 f8b4:g d1d2 a8b8:g f1h3 f7f6:g h3f5
+b e2e4 e7e5:t f1e2 b8c6:g b1c3 d8h4:g
+b e2e4 e7e5:t g2g3 f7f6:g b1a3 d8e7:g d1e2 e7c5:g a3b5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5c4 c6d4:g f3d4 f8e7:g d1f3 b7b5:g c4f1 f5e4:g f3f6 a7a5:g c2c4
+b d2d4 e7e5:x e2e4 f8d6:g d1h5 d6c5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8d6 g1f3:g d6h2 c4a6:g
+b e2e4 c7c5:t b1c3 g7g5:g c3a4 f7f5:g a1b1 g8h6:g f2f4 e7e5:g c2c4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g8e7 d1g4:g c3b2 c4f7:g e8f7 g4g6:g
+b d2d4 e7e5:x d4e5 b8c6:t b1c3 c6e5:g d1d7 e8d7:g c3e4 d7e8:g g1h3 f8b4:g c2c3 e8d7:g
+b d2d4 e7e5:x d4e5 d7d6:t g1f3 d8d7:g f3d4 g8e7:g e5d6 h7h5:g d4f3 b7b5:g
+w e2e4:t e7e5 b1c3:t g7g6 h2h4:g f8d6 h1h2:g d6b4 g2g3:g b4f8 h4h5:g b7b6 h5g6:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t g1f3 f7f6:g h1g1 h7h5:g h2h4 c7c5:g b1d2 b7b5:g b2b4 c8f5:g
+w e2e4:t e7e5 b1c3:t g8f6 d2d4:g f6g4 c1f4:g a7a5 d1e2:g g4h6 b2b4:g c7c6 d4e5:g
+w d2d4:t d7d5 e2e4:x c7c6 b2b4:g c8e6 e1d2:g e6g4 e4d5:g g4d1 f2f3:g d8d5
+b d2d4 e7e5:x d4e5 b8c6:t b1c3 a7a6:g b2b3 d8f6:g d1d6 f8d6:g f2f4 f6f4:g
+w e2e4:t f7f5 g2g4:g e7e6 c2c4:g f5g4 g1e2:g g8h6 f2f3:g a7a5
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 c8e6:g f2f3 e6f5:g
+b d2d4 d7d5:t d1d3 e7e5:g g2g3 h7h5:g f2f4 g8e7:g c1e3 e5d4:g b1c3 b7b5:g d3c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 f3e5:g c6d8 c4b5:g
+b e2e4 c7c5:t f1d3 f7f6:g d1g4 b8a6:g g4g6 h7g6:g f2f3 b7b6:g c2c4 d7d6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4e3 c3a4:g d8d7 d1e2:g f6g4 a2a3:g e7e5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 d1d4:g f8d6 c1e3:g d6f8 d4a7:g c6b8
+w e2e4:t e7e5 g1f3:t d7d5 g2g3:g d8d7 f3g5:g f7f6 a2a4:g f8a3 b2b3:g d7e6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 e1f1:g b7b6 g2g4:g h7h6 f3e5:g c6e5 c4d5:g a7a5 d5e6:g c7c5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x h1g1 c7c6:g f3h4 d8g5:g h4f5 a7a6:g a2a4 g5d2:g b1d2 d4f3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a5 f1d3:g d4c3 a2a3:g b7b5 c1d2:g g8h6 b2b4:g f7f5 h2h4:g
+w e2e4:t e7e5 d2d4:t c7c5 d4d5:g c5c4 b1a3:g f8d6 f1c4:g
+w e2e4:t e7e6 c2c4:g b8c6 e4e5:g a7a5 d1g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:g c6b4 c4e2:g b7b5 f3e5:g f7f6 g2g4:g b4d3
+w e2e4:t e7e5 d2d4:t f8d6 c2c4:g g7g5 c4c5:g e5d4 a2a4:g d6e5 e1e2:g
+w e2e4:t e7e6 d1e2:g f8b4 e4e5:g a7a5 c2c4:g b8c6 h2h4:g
+w e2e4:t c7c5 g2g4:g d8a5 f2f4:g e7e5 a2a4:g d7d6
+w e2e4:t e7e5 g1f3:t f8b4 e1e2:g d7d5 f3d4:g c8e6 f2f4:g d8d6 a2a4:g
+w d2d4:t b8a6 f2f3:g b7b5 c1f4:g c7c5 e2e4:g a6c7 f1d3:g c8b7 e1f2:g c5d4
+w e2e4:t e7e5 g1f3:t b8a6 f1e2:g f8c5 a2a3:g c7c6
+b e2e4 c7c5:t d1e2 e7e5:g g1h3 b7b5:g e2h5 d7d6:g h5f3 c8e6:g
+w e2e4:t e7e5 d2d4:t b7b6 c1d2:g g8f6 f1b5:g f6d5 e4d5:g d8h4 d2a5:g h4f2 e1f2:g
+w e2e4:t f7f5 e4e5:g g8f6 h2h3:g g7g6 g1f3:g f6e4 d2d4:g c7c5 b1a3:g b8c6
+w d2d4:t b8c6 b1c3:g g8f6 c3e4:g f6d5 g1f3:g
+b e2e4 c7c5:t b2b4 b7b6:g d1f3 c5b4:g
+w e2e4:t g8f6 d2d4:g b7b6 c1d2:g h7h6 d2h6:g c8a6
+w e2e4:t e7e5 f1c4:g d8f6 f2f3:g d7d6 e1f2:g h7h5 b1c3:g b7b5
+w e2e4:t c7c5 f1e2:g b8c6 h2h3:g a8b8 c2c4:g g7g5 g2g4:g c6a5 h3h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 c4f7:g c6b4 a2a3:g g8h6 c2c3:g d7d6 d1c2:g
+b e2e4 e7e5:t a2a3 d8e7:g d2d4 g7g6:g c1d2 f7f5:g e4f5 e5d4:g g1e2 g6f5:g
+b e2e4 e7e5:t h2h3 d8h4:g d2d3 d7d6:g f1e2 c8h3:g a2a3 h4f6:g b1d2
+b e2e4 e7e5:t f1e2 g7g5:g e2c4 a7a5:g b2b3 b7b5:g c4e6 c8a6:g g1f3
+b d2d4 e7e5:x d4e5 f8a3:g e2e3 g7g5:g g1h3 a3e7:g a2a4 f7f5:g
+w e2e4:t f7f5 d1h5:g g7g6 h5f3:g d7d5 f3a3:g c8e6 f1b5:g
+b e2e4 e7e5:t f1a6 f8c5:g g2g4 b7a6:g d1f3
+w e2e4:t b7b6 f1c4:g a7a5 a2a4:g b8c6 c4f7:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b2b3 f8c5:g f1b5 b8c6:g b5c6 b7c6:g b3b4 e4e3:g e1e2 g8e7:g b1a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b1c3:g c6b8 c3d5:g c5f2 e1f2:g g8e7
+w e2e4:t g8h6 d1h5:g h6g8 h5d5:g f7f5
+b e2e4 c7c5:t f1e2 d7d6:g b1a3 f7f6:g f2f4 e8f7:g a3c4 d6d5:g e1f2
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8h4 f3h4:g f8e7 g2g3:g e8d8 g3g4:g
+b d2d4 d7d5:t e1d2 d8d6:g d1e1 d6c5:g
+b d2d4 g8f6:t c2c4 c7c5:g c1e3 a7a5:g b2b4 d8b6:g d1c2 e7e5:g
+b e2e4 e7e5:t h2h3 g8e7:g f2f4 e5f4:g e1e2 e7g8:g e2f3
+w e2e4:t c7c5 b2b4:g h7h6 c2c4:g f7f5 g1e2:g f5e4 d1c2:g e8f7
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 b1c3:g a7a6 a2a3:g f8a3 a1a3:g h7h6
+w e2e4:t e7e5 g1f3:t d8g5 d2d4:g f8c5 f3e5:g h7h5 f2f4:g g5g3 e1d2:g h8h7 d1e2:g g3h4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t c8f5 e1d2:g d8e7 h2h4:g e8d8 a2a4:g
+b e2e4 e7e5:t f1d3 d8e7:g d1g4 f7f6:g g2g3 b7b6:g d3c4 c7c5:g g4e6 d7e6:g c4f1
+b e2e4 e7e5:t d1e2 g7g6:g e2h5 d8h4:g e1d1 a7a6:g f1a6 h7h6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t h7h5 g2g4:g f8a3 c4b5:g a7a5
+w e2e4:t e7e5 g1f3:t b7b6 b1a3:g f8e7 h2h3:g e7h4 a3b1:g h4f2
+w e2e4:t g7g6 g1e2:g d7d5 e4d5:g b8d7
+b e2e4 e7e5:t f1c4 f7f5:g h2h3 f8d6:g f2f4 d8h4:g e1e2 e8f8:g e2e3 b7b6:g
+w e2e4:t e7e5 d2d4:t d8h4 b2b4:g h7h6 a2a4:g h4f2 e1f2:g b8c6 c1g5:g c6e7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8h4 e4e5:g d4c3 d1d2:g h4g3
+b e2e4 e7e5:t g1f3 b8c6:t f3g5 b7b5:g g2g4 g8h6:g
+b e2e4 e7e5:t g1f3 b8c6:t h2h3 f8e7:g c2c4 g7g5:g c4c5 h7h5:g b1c3 a7a5:g c3d5 d7d6:g
+b e2e4 c7c5:t f1d3 d7d5:g d3a6 g7g5:g e4e5
+w e2e4:t a7a6 a2a3:g b7b6 c2c4:g b8c6 d2d3:g
+b d2d4 g8f6:t c1g5 d7d5:g d1d3 f6g4:g g5e7 f8e7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 c4d5:g c6b4 h1f1:g
+b e2e4 e7e5:t f1c4 h7h6:g g2g4 c7c5:g c4f7 e8f7:g g1e2 f8d6:g h1g1 f7e8:g
+w e2e4:t b8c6 d2d4:g e7e6 c1g5:g f8b4 b1d2:g d7d6 g5f4:g g8f6 h2h4:g
+b d2d4 f7f5:g g1f3 b7b5:g f3e5 g7g5:g a2a4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 c3b5:g f6d7 b5d6:g c7d6 e1d2:g e4e3 f2e3:g h7h5 d1h5:g h8h5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3 e7e6:g f3e5 b8c6:g f1b5 c3b2:g b5a6 g8h6:g e1g1 d8f6:g
+b d2d4 g8f6:t c1e3 f6e4:g e3f4 h7h5:g f4g3 e7e6:g b2b3 f8b4:g c2c3 b8c6:g
+w e2e4:t h7h5 b1c3:g g8h6 d2d4:g b7b6 f1c4:g c8b7 d1d3:g e7e6 e1d1:g
+w d2d4:t d7d5 c2c4:t c8f5 g2g4:g f5g6 h2h4:g g6h5 a2a4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8d7 b2b3:g d7e6 f1c4:g f7f6 c4e6:g h7h5 e1d2:g
+w d2d4:t g7g6 d1d3:g a7a5 d3d2:g e7e6 a2a4:g
+w e2e4:t e7e5 d2d4:g d8f6 b1a3:g f8b4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8c5 h2h4:g e8e7 b2b3:g g8h6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1c4 e7e5:g d1e2 b8a6:g b1c3 f8c5:g g1h3 c5f2:g e1f1
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 h7h6:g c2c4 c8g4:g d5d6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 d2d4:g d8h4 d1d3:g
+b e2e4 e7e5:t f1d3 d7d6:g b1c3 f7f6:g c3e2 c7c6:g b2b4 g8e7:g a2a3 c8e6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d7d6 c1h6:g a7a5 d1d4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 b2b3:g f6g8 c3d5:g c7c5 c1e3:g d8a5
+b d2d4 f7f5:g c1e3 e8f7:g g1f3 b7b5:g b1c3 f5f4:g f3g5 f7g6:g
+b e2e4 e7e5:t b1c3 g8f6:t c3b1 a7a5:g f1e2 g7g5:g g2g4 f6g8:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 f3e5:g f8d6 e4d5:g d6f8 e5c6:g d8f6 f1e2:g c8g4
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 h7h5:g f3e5 c6e5:g d1h5 b7b6:g g2g4 e5d3:g f1d3
+b e2e4 e7e5:t f1c4 f8c5:g c4f1 d8f6:g g1f3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g7g5:g c4e6 b7b5:g d2d3 d7e6:g
+b d2d4 g8f6:t c2c4 e7e5:g c1e3 f8a3:g b1a3 b8a6:g
+w e2e4:t c7c5 g1e2:g a7a5 h1g1:g a8a7 f2f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8c5 c2c3:g e8f8 c4d3:g a7a5 d4c5:g d7d6 c1f4:g f6d5 e1e2:g
+w e2e4:t e7e5 g1f3:t g7g6 b1c3:g b7b5 f3e5:g f7f6 d1h5:g g8h6
+b d2d4 d7d5:t g1h3 a7a5:g b1c3 b8a6:g h3g5 d8d6:g c3a4 d6g3:g d1d3
+w e2e4:t c7c5 b2b4:g b7b6 g1f3:g h7h5 g2g4:g g8h6
+w e2e4:t g7g6 f2f4:g f7f5 c2c4:g a7a5 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 c4f7:g e7f7 e1e2:g f8e7 f3g1:g f7b3 b1a3:g
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 b8d7:g e1d2 d5c4:g a2a3 c4c3:g d2d1 c7c5:g
+w e2e4:t e7e5 b1c3:t g7g5 c3e2:g d7d5 a1b1:g e8e7 c2c3:g d8d6
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 d4d3:g e2f1 e7e5:g c2d3
+w e2e4:t e7e5 f2f4:x f7f6 h2h3:g g7g5 g2g4:g f8b4 d1e2:g b4a5 b1c3:g g8h6 f4e5:g
+w e2e4:t e7e6 c2c3:g e8e7 c3c4:g d7d5 b1a3:g e7f6
+w d2d4:t d7d5 c2c4:t c8f5 f2f4:g g8h6 g2g4:g e7e5 d1a4:g c7c6 f1h3:g d8h4
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1d2 f7f6:g f3g1 h7h5:g g1h3 c6d8:g b1a3 d8e6:g f2f4
+b d2d4 d7d5:t c2c4 e7e5:g c1e3 e5d4:g d1c2 f8b4:g e1d1 b8c6:g d1c1 d4e3:g f2f3
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8f6 g2g4:g f6d4 d1d3:g e8e7 e1d1:g e6e5 c3d5:g e7e8
+w e2e4:t c7c6 d2d4:g d8c7 f2f4:g e8d8 e1e2:g h7h5 e4e5:g d8e8 h2h4:g c7e5
+b e2e4 e7e5:t g1f3 h7h5:g f1d3 g7g5:g c2c4 f7f5:g h2h4 d8e7:g f3d4
+w e2e4:t c7c5 d1h5:g g7g5 d2d4:g b7b6 h5h7:g d7d5 c1e3:g d5e4 f1c4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t e7e6 e4e5:g f8c5 d1d7:g e8d7 e1d2:g d7c6 c3d5:g
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 g8h6:g c4d5 d8g5:g h2h4 b7b5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8e7 b1c3:g e7d8 d1e2:g a7a6 a2a3:g b7b6 f3g5:g
+b d2d4 d7d5:t c2c4 e7e6:t c1d2 f8e7:g d2e3 a7a6:g d1a4 b7b5:g e1d2 b5a4:g g2g4
+w e2e4:t e7e5 g1f3:t f8c5 f3g1:g b7b6 a2a4:g g8e7 f1d3:g d7d5 d1f3:g d5d4 e1d1:g
+w e2e4:t c7c5 b2b4:g b8c6 d1e2:g h7h5 h2h3:g c6b4
+b e2e4 e7e5:t f1d3 e8e7:g g1e2 h7h5:g e2f4 b8c6:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h6 d1f3:g c8h3 e3e4:g
+b e2e4 e7e5:t g1f3 d7d6:g a2a4 a7a5:g g2g4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 b8c6:g f2f4 f8b4:g b1d2 f7f5:g e1f2 b4d2:g e5e6 d2e3:g c1e3
+w e2e4:t e7e5 g1f3:t g7g6 f3d4:g e5d4 f1a6:g d8h4 h1g1:g g8e7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 d1d4:g f7f5 d4d7:g e8d7
+w e2e4:t c7c5 d2d4:t d7d5 d1f3:g b8c6 b2b3:g c6d4 f3f7:g e8d7 f7d5:g d7c7
+w d2d4:t b7b5 d1d3:g c7c6 c2c3:g a7a6 c1e3:g
+w e2e4:t e7e6 f1b5:g c7c6 c2c4:g d8e7 e1e2:g a7a5 b5a4:g b7b6 e2d3:g a8a6
+b e2e4 e7e5:t g1e2 d8h4:g b1c3 h4h2:g f2f3 h7h5:g e2f4 f7f6:g
+w e2e4:t c7c6 h2h4:g e7e6 g1f3:g d8c7 f3d4:g g8e7 h1h3:g
+w e2e4:t g8f6 b1c3:g f6e4 e1e2:g b7b6 c3e4:g h7h6 e4d6:g
+b e2e4 c7c5:t b1a3 d7d6:g g1h3 c8h3:g e4e5 g8f6:g d1e2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 g2g4:g g7g6 b2b4:g f8d6 g4g5:g c6b4 e1g1:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d8b6 c3b1:g b6a5 b2b4:g f7f6 h2h4:g
+b d2d4 g8f6:t c2c4 e7e5:g d1a4 h8g8:g c1g5 e8e7:g b2b4 b7b5:g g5h4 e5d4:g
+b e2e4 e7e5:t g1f3 d7d5:g f3d4 d8d6:g c2c4 e5d4:g h2h3 b8a6:g f2f4 f7f6:g b1c3 c7c5:g
+w e2e4:t e7e5 d2d4:t g7g5 g2g4:g f8c5 c2c4:g c5d4 c1d2:g
+w e2e4:t e7e5 h2h3:g f8d6 g2g4:g b8a6 f1b5:g g8e7 f2f4:g e7d5
+b d2d4 e7e5:x f2f4 f8b4:g c2c3 e5d4:g g2g4 d7d5:g e2e4 c8f5:g a2a3 b4a3:g f1c4
+b e2e4 e7e5:t d1h5 g8h6:g g2g3 f8c5:g e1e2 b7b5:g b2b3 a7a5:g d2d3
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 h7h6:g h4f5 h8h7:g f1a6
+w e2e4:t e7e6 f1a6:g f8b4 f2f3:g g8f6 e1e2:g g7g5 d2d4:g
+w e2e4:t e7e5 g1f3:t c7c6 h2h3:g g7g6 e1e2:g f8a3 h1g1:g
+b e2e4 e7e5:t d1h5 f8c5:g b1c3 d8e7:g f1a6 c5a3:g a6f1 e7f8:g
+b e2e4 e7e5:t e1e2 d7d6:g f2f4 a7a5:g a2a3 f7f5:g e2e3
+w e2e4:t e7e5 d2d4:t d7d6 e1d2:g c8h3 d4d5:g h3e6 d5e6:g d8e7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d8b6 f1a6:g b6f2 e1f2:g b7b5 a6c8:g e7e6 f2e1:g a7a6
+b e2e4 c7c5:t b1c3 b7b5:g c3a4 d7d6:g a4c3 c8d7:g f1b5 d8a5:g g1h3 e7e5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4d3 f7f5:g b2b3 d4b3:g b1a3 c7c5:g c1b2 d7d6:g c2c4 d8h4:g
+b e2e4 d7d5:g f1c4 d5e4:g c4d3 a7a6:g g1f3 d8d5:g
+b d2d4 d7d5:t c2c4 d5c4:g g1h3 c7c5:g b1d2 d8d4:g f2f3 d4h4:g h3f2
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 d8e7:g g2g4 d7d5:g b2b4 c8g4:g b1a3 g4d1:g a3b5
+w e2e4:t c7c5 b2b4:g g8h6 d2d4:g d8c7 b1d2:g c7g3 d1f3:g g3e5
+b e2e4 c7c5:t b2b3 g7g5:g c1b2 h7h6:g d1g4 b8c6:g
+w e2e4:t c7c6 g2g3:g d8b6 g3g4:g g7g5 d1e2:g e8d8 e2b5:g
+w e2e4:t e7e5 g1f3:t g8f6 f3e5:g g7g5 d1e2:g f8b4 e5d3:g h7h5 g2g3:g f6e4 b1a3:g
+b e2e4 e7e5:t b1c3 d8f6:g f1c4 f6g6:g c4b5 g6f6:g d1h5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c5 c1f4:g b7b5 f4c7:g c8a6 d1a4:g g7g5 a4a6:g f8d6 b1a3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b6:g d1d4 c8a6:g h2h3 e7e5:g d4c3 a6c4:g c1h6 e5e4:g
+b e2e4 e7e5:t h2h4 f8d6:g h1h2 g7g6:g
+w d2d4:t e7e5 b2b4:g c7c5 b4c5:g f8c5 e2e4:g g8h6 h2h4:g
+b e2e4 e7e5:t d1h5 d7d5:g h5h4 c8d7:g g1e2
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8d7 d2d4:g d6d5 c1h6:g d8e8 a2a3:g d5c4 d4e5:g
+w e2e4:t h7h5 f2f3:g g8h6 d2d3:g b8a6 g1e2:g c7c5 e2c3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b1d2 c8a6:g g2g3 g7g6:g c4b5 h7h5:g a2a4 e7e5:g d2c4
+w d2d4:t f7f5 c2c4:g b8c6 c1e3:g e7e5 a2a4:g
+w e2e4:t c7c5 b2b4:g a7a6 e1e2:g g7g5 b1a3:g a6a5 a3b5:g b8a6 d1e1:g
+b e2e4 d7d5:g f1d3 g8h6:g g2g4 g7g6:g b2b3 f7f6:g d1f3
+b e2e4 d7d5:g e1e2 d8d7:g b1c3 h7h5:g d2d3
+w e2e4:t c7c6 a2a3:g c6c5 a1a2:g b8c6 e1e2:g e7e5
+w e2e4:t e7e5 g1f3:t g7g6 d2d3:g d8h4 f3h4:g g8f6 f1e2:g f6h5 c1h6:g h5g7 h4f5:g
+w e2e4:t h7h6 g2g4:g b8a6 g1e2:g d7d6 a2a3:g g7g5 d2d4:g c8g4 f1g2:g
+b e2e4 e7e5:t g1f3 d7d5:g b1c3 b7b5:g a2a4 g8f6:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g c4c5 f6h5:g h2h4 h5g3:g d1f3 d8h4:g
+w e2e4:t e7e5 g1f3:t h7h6 f1a6:g d8g5 f3e5:g
+b e2e4 e7e5:t d1g4 g8f6:g b1a3 f6g4:g f1a6 g4h6:g a6f1 d8f6:g g2g3 h6g8:g
+w e2e4:t c7c6 f2f4:g b7b5 h2h4:g g8f6 b1c3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4d5 f8d6:g d5c6 f6h5:g b1a3 d6a3:g d2d3 b7b5:g f3g1 h5f4:g
+w e2e4:t e7e6 c2c4:g c7c5 d1e2:g f7f6
+w e2e4:t h7h5 b2b4:g b7b6 d1h5:g d7d6 g1e2:g c7c6 c1a3:g b8a6 e2c3:g
+b d2d4 g8f6:t d1d3 d7d5:g b1a3 h7h5:g f2f4 e7e5:g c1e3 e5d4:g g1h3 e8d7:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d4d5 f6d5:g b2b3 d5e3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g f7f6 e3d4:g f8e7 a2a4:g g7g6 c4c5:g g6g5 g1h3:g d8d6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 d7d5:g f3e5 d5e4:g b5c6 e8e7:g d2d3 g8h6:g c2c3
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 d8f6:g c2c3 f6h6:g d1b3 h6d2:g
+w d2d4:t d7d5 c2c4:t b8c6 a2a4:g d5c4 b2b4:g c6d4 h2h4:g e7e6 f2f4:g
+w d2d4:t d7d5 c2c4:t g8f6 a2a4:g b7b6 c1h6:g f6e4 c4d5:g e7e5 b1d2:g
+b e2e4 e7e5:t g1f3 b8c6:t b1a3 f8d6:g a3b1 a8b8:g h2h3 c6b4:g
+w e2e4:t e7e5 g1f3:t g8f6 e1e2:g f8e7 f3g1:g g7g6 d2d4:g b7b6
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 c6e5:g c2c3 g8f6:g f3e5 d7d5:g b2b3 h7h6:g e2e3 c7c5:g d1f3
+b e2e4 e7e5:t h2h4 f7f5:g f1b5 c7c5:g g2g3 a7a5:g
+b d2d4 g8f6:t f2f4 e7e5:g c2c3 e5d4:g b1d2 d7d5:g d2c4 b7b6:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6a5 f3g5:g f8d6 g2g3:g a5c6 d1c2:g
+b e2e4 c7c5:t f2f4 g7g5:g b1c3 f7f5:g c3a4
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g g8f6 f3g5:g c7c6 g5h3:g f4f3 b1c3:g
+b e2e4 e7e5:t f1a6 b7b6:g b2b3 b8c6:g c1a3 f7f6:g d2d4
+b e2e4 c7c5:t g1f3 d7d6:t f1d3 d8c7:g d3f1 c7c6:g f1c4 f7f5:g c4d3 a7a5:g d3b5 c6b5:g
+b e2e4 c7c5:t d1e2 g7g6:g h2h3 e7e6:g
+w e2e4:t g8f6 c2c4:g f6e4 d2d3:g e4c3 b2c3:g b7b6 f2f4:g a7a6 a2a4:g
+w e2e4:t e7e5 b1c3:t g8e7 c3d5:g g7g5 d5c7:g d8c7 a1b1:g c7c2 b2b4:g
+b d2d4 e7e5:x d4e5 f8b4:g c1d2 e8f8:g d2b4 g8e7:g d1d3 f8e8:g
+w e2e4:t e7e5 g1f3:t g8f6 g2g4:g h7h6 f3h4:g f6e4 f1h3:g
+b d2d4 g8f6:t c2c4 f6d5:g e2e4 f7f5:g f1e2 f5e4:g b1c3 c7c6:g c3d5 c6d5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c7c5 g1f3:g d8d7 g2g4:g
+w e2e4:t g7g6 b2b3:g e7e5 f2f3:g d8h4 e1e2:g h4d8
+w e2e4:t g8f6 f2f4:g c7c6 c2c4:g e7e5 f1e2:g f8d6 e2g4:g e5f4 e4e5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t f1b5 d7d5:g g2g3 d8e7:g b2b4 e7c5:g b5d3 c5e3:g d3e2 e3c3:g
+w e2e4:t c7c5 b2b4:g d7d5 f2f4:g d5e4 f1b5:g b8c6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8f6 f1c4:g a7a5 c4f7:g e8f7 d1f3:g h7h5 g2g4:g d7d6
+w e2e4:t e7e5 c2c4:g g7g5 g1f3:g f8b4 d1b3:g b4c3 b3b7:g c3a5 c4c5:g h7h6
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 g8e7:g c3b5 f7f5:g a1b1 c8e6:g d4e5 e7c8:g
+b e2e4 e7e5:t d2d4 e8e7:g f1d3 a7a5:g c2c4 b7b5:g g2g4 c7c6:g b1a3 e5d4:g d1f3
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6g4 b2b4:g a7a5 d2d3:g g4f6 g2g4:g b8c6 c4b5:g
+b e2e4 e7e5:t f1b5 a7a6:g g2g3 g7g5:g b5e2 f8h6:g b1c3 g5g4:g
+w e2e4:t c7c5 f1d3:g h7h5 g2g3:g g8h6 c2c4:g h6g4 f2f3:g g7g6 f3g4:g
+b e2e4 e7e5:t d1g4 d8f6:g f1e2 f6d8:g g1h3 d7d6:g g4g7 c8h3:g a2a4 d8h4:g e2d1
+b e2e4 d7d5:g c2c4 g8h6:g d1a4 b7b5:g g1f3 c7c6:g a2a3 h6g8:g
+b e2e4 e7e5:t g1f3 b8c6:t h2h4 c6b8:g f1e2 h7h5:g f3e5
+w e2e4:t g8h6 d1g4:g h6g8 e4e5:g c7c5 e5e6:g b8a6
+b e2e4 e7e5:t h2h3 d8h4:g b1c3 g8e7:g f1b5 h4e4:g g1e2
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8b4 g2g3:g b4d2 d1d2:g b8c6 d2e3:g a7a6
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f7f6 g2g4:g c7c5 f1g2:g e8f7
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t a7a6 c4f7:g e8f7 g1f3:g d7d6 f3g5:g f7g8 d1h5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t h2h3 f6d5:g c3d5 b7b6:g f3e5 d8h4:g d5b6 h4e4:g d1e2 c6e5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d3 h8g8:g f3h4 f8c5:g f2f3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1e2 c7c6:g c1g5 d7d6:g g5f6
+b d2d4 f7f5:g f2f4 e7e5:g c2c4 h7h6:g d4e5 d8h4:g g2g3 h8h7:g f1h3 a7a5:g d1d6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 f2f4:g h7h5 g2g4:g d8d4
+w e2e4:t c7c5 d2d4:t c5d4 f2f4:g e7e6 h2h4:g a7a6
+w e2e4:t e7e5 h2h4:g f7f6 d1g4:g f8a3 g4h3:g e8e7 h3g4:g h7h5 b2b3:g
+b d2d4 e7e5:x b1c3 g7g5:g d1d3 d7d5:g f2f3 f8c5:g d3b5 e8f8:g e2e3 c8d7:g e1e2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5f8 h2h4:g d7d6 a2a3:g e8d7 d2d4:g c6d4 d1d4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8f6 a2a3:g h7h5 f1c4:g f6g8 f3e5:g b7b6 d1e2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t f3g5 h7h5:g g5f7 c6b8:g b5f1 g8h6:g c2c3 d8e7:g c3c4
+w e2e4:t e7e5 g1f3:t g7g5 b2b4:g a7a6 d2d4:g g8f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 h1g1:g c8h3 g2g4:g c6a5 c4a6:g a5c4 a2a4:g g7g5 a6c4:g d8f6
+b d2d4 g8f6:t a2a4 f6h5:g d1d2 b8c6:g h2h4 h5f4:g d4d5
+b d2d4 e7e5:x c2c3 d8e7:g c1h6 e7d8:g g1f3 g8h6:g
+w e2e4:t e7e5 g1f3:t f8a3 h2h4:g b8c6 e1e2:g a3f8 b1c3:g c6b4 c3d5:g g8f6 d1e1:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g c7c6 c1d2:g c8f5 d1f3:g d8d6 e5d6:g
+w e2e4:t e7e5 b2b4:g f8c5 f1a6:g g8h6 d1e2:g c5b4 e1d1:g g7g5 h2h4:g
+w d2d4:t d7d5 e2e4:x c8e6 d1d2:g d8d7 d2e3:g a7a5 e3e2:g d7a4 b1d2:g a4d4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 e4e5:g d8f6 d1b3:g c8h3 c1f4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t c7c6 f2f4:g f7f6 e2e4:g d8b6 d1a4:g e8d7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1c3 c7c6:g g1f3 g8f6:g d1d3 c8f5:g
+w e2e4:t e7e5 f2f4:x d7d6 d2d4:g d8h4 g2g3:g h4g3 h2g3:g c8g4 g1h3:g
+b d2d4 e7e5:x d4e5 b8a6:g c1h6 c7c5:g h6c1 d8h4:g c1f4 h4h3:g f4h6 h3c3:g b1c3
+w e2e4:t f7f6 a2a4:g a7a5 f1d3:g g8h6 d3e2:g b7b6 d2d4:g c8a6
+b e2e4 e7e5:t f2f4 d7d5:g d2d4 c8e6:g a2a4 b8c6:g b1c3 c6e7:g d1d3 e5f4:g
+w e2e4:t e7e5 g1f3:t c7c6 f3e5:g f7f6 a2a3:g f8e7 f1d3:g e7d6 g2g4:g d8a5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8h6 c1e3:g d4e3 f2f3:g b8c6
+w e2e4:t e7e5 f2f4:x b8a6 c2c4:g f8c5 f4e5:g c5d6 f1d3:g d6e5 a2a4:g d8e7
+w e2e4:t b7b6 g2g4:g g7g5 e1e2:g c7c6 e4e5:g c8b7 e2f3:g g8f6 g1e2:g
+w e2e4:t e7e5 g1f3:t f8a3 f1e2:g f7f6 f3e5:g
+b e2e4 e7e5:t f2f3 d8h4:g g2g3 h4e4:g f3e4 c7c5:g g1e2 d7d5:g b2b4 d5e4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 c4f7:g e8f8 h1f1:g d7d5 b2b4:g
+w e2e4:t g7g5 g1f3:g f7f6 b2b4:g c7c6
+b e2e4 e7e5:t g1f3 b7b5:g g2g3 d8f6:g f3h4 f6f3:g f1e2 f3f5:g h4g2 f5f2:g
+w e2e4:t e7e5 g1f3:t f8e7 f1d3:g b7b5 h2h4:g c7c6 a2a4:g f7f5 d3c4:g
+w d2d4:t d7d5 c2c4:t c7c5 d1a4:g c8d7 a4d7:g e8d7 b2b4:g d5c4 h2h4:g d8e8 g1h3:g
+w e2e4:t e7e5 g1f3:t b8c6 a2a3:g d8h4 d2d4:g g8e7 b2b3:g a7a5 c2c4:g h4e4
+w d2d4:t b8a6 c1d2:g a6b4 c2c4:g b4d3 e2d3:g a7a6
+b e2e4 c7c5:t g1f3 d7d6:t g2g4 f7f6:g f1a6 g7g5:g f3e5 d6d5:g e5d7 d8d7:g h1g1 h7h5:g
+w e2e4:t c7c5 d2d4:t f7f5 d1g4:g g7g5 g4g5:g c5c4 b2b4:g d7d6 f2f4:g e8d7
+b d2d4 f7f5:g d1d2 d7d5:g d2g5 e7e6:g b1c3 b7b5:g b2b4 c7c5:g g5g6 h7g6:g
+w e2e4:t b8c6 b2b4:g e7e6 f1a6:g a8b8
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t f6d7 a2a4:g h7h6 d1d3:g c7c5 g2g3:g
+b e2e4 e7e5:t d2d4 d8f6:g f1e2 h7h5:g d1d2
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8d6 c4d5:g h7h6 b2b3:g d6e5 c1h6:g
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 a7a6:g b2b4 f7f5:g d2d3 f5e4:g c1e3 g7g5:g f2f3
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t h7h5 f3e5:g f8e7 e5d7:g f7f6 d7b8:g c8f5 e4f5:g
+b e2e4 c7c5:t g1f3 h7h6:g g2g3 b7b5:g f3d4 b8a6:g f1c4 b5c4:g c2c3 f7f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g f7f6 f3g1:g c6b4 b1c3:g f6f5 c4b5:g c5f2
+w d2d4:t c7c5 g2g4:g h7h6 d4d5:g d8a5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1f4 e7e5:g b1d2 g8h6:g d1c1 h8g8:g
+w e2e4:t e7e6 e4e5:g a7a5 d2d4:g d7d5 c1f4:g f7f6 f1b5:g b8c6 b5c6:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 h8g8:g d5d6 e7d6:g c1f4 b7b6:g
+w e2e4:t e7e5 g1f3:t b8a6 f1a6:g c7c5 g2g4:g d8g5 f3e5:g
+w e2e4:t b7b6 g2g4:g g8f6 e4e5:g d7d6 e5f6:g h8g8 f6e7:g c8g4 e7d8q:g e8d8
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x d2d3 c7c6:g f3d4 d8f6:g c4f7 e8f7:g g2g4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 c3d5:g c7c5 c2c3:g b7b5 d5b4:g f6h5 f1b5:g b8c6
+b e2e4 c7c5:t d2d4 c5d4:t a2a4 h7h5:g g2g4 b7b5:g b1c3 h5g4:g a4a5
+b d2d4 g8f6:t c2c3 b7b5:g d1b3 b8a6:g f2f4 h7h5:g g1f3
+w d2d4:t b7b5 e2e4:g b8a6 d1e2:g g7g5 c1d2:g e7e5
+b e2e4 e7e5:t g1h3 g7g5:g g2g4 a7a6:g d2d3 b8c6:g c1g5
+w e2e4:t b8c6 f1d3:g g8f6 d1g4:g f6g4 b2b4:g c6d4 d3e2:g g4h2 g2g4:g g7g5
+b e2e4 e7e5:t d2d4 f7f6:g c1f4 f8b4:g e1e2 g8e7:g f4c1 e7f5:g b1a3
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t b1d2 h7h5:g f1a6 g7g5:g a6d3 c8h3:g
+b d2d4 e7e5:x d4e5 d7d6:t b1d2 c8d7:g e5e6 f7e6:g d2e4 b8c6:g c2c3 d8g5:g c3c4
+w e2e4:t e7e5 f2f4:g c7c6 c2c4:g f8a3 f4e5:g a3b4 d1g4:g f7f6
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g c6a5 f3g5:g g7g6 c2c4:g c7c5
+w e2e4:t e7e5 f1a6:g f8a3 c2c3:g b7a6 g1f3:g a3c5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t g2g4 c6e7:g f3e5 f6d5:g c4f1 e7c6:g f1e2
+w d2d4:t g8f6 a2a3:g b8c6 c1d2:g h8g8
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 c7c6:g e1f1 h7h5:g d1h5 f6d7:g d3g6 d7f6:g
+w d2d4:t e7e5 e2e4:g b8a6 c1h6:g a6c5 d4c5:g g7g6 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c4:g b7b5 a2a3:g f8d6 g2g4:g g7g5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g d8g5 d1g4:g g5d8 f2f3:g d8e7 g4h3:g g7g5 h3c8:g e7d8 b1d2:g
+b d2d4 f7f5:g b2b3 b8a6:g c1a3 a6b4:g a3b4 a7a5:g b4c3 b7b6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 d7d5:g b5a4 d8g5:g b1a3 f8e7:g a1b1
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 g7g5:g f3g5 c7c6:g b1c3
+w e2e4:t e7e5 g1f3:t d8f6 g2g4:g f6g5 f3h4:g g5g6 d2d4:g g6g4 b1c3:g g4e4 e1d2:g
+w e2e4:t g7g6 f1b5:g a7a5 e4e5:g b7b6 g2g4:g c8a6
+w e2e4:t e7e6 f1d3:g g8h6 d1e2:g b8c6
+b d2d4 f7f5:g g1h3 e7e5:g h3g1 a7a5:g d4e5 h7h6:g h2h3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t d7d5 b2b4:g d8d7 g2g4:g
+w d2d4:t d7d5 e2e4:x d5e4 c2c4:g g8f6 b2b3:g h8g8 h2h3:g f6g4 h3g4:g g8h8
+b d2d4 g8f6:t h2h4 h7h6:g h1h2 h8g8:g e2e3 b8c6:g b1a3
+w e2e4:t c7c5 b2b4:g h7h5 d2d3:g c5b4 b1c3:g g7g5
+b e2e4 e7e5:t f2f3 d8f6:g f3f4 e8d8:g g1h3 b7b6:g f4e5 f8c5:g f1c4
+b d2d4 g8f6:t d4d5 g7g5:g c1d2 a7a5:g e2e3 b7b5:g d2c1 f6e4:g f1c4 f7f6:g c4d3
+w e2e4:t e7e5 d2d4:t g8e7 f2f3:g c7c6 d4e5:g d7d5 h2h4:g c8d7 e1f2:g d5d4 b1d2:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1a6 f7f5:g c1e3 b8a6:g b1c3 d8b6:g
+b d2d4 d7d5:t c1e3 e8d7:g h2h4 g8f6:g
+b e2e4 e7e5:t f1c4 f7f6:g b1c3 h7h5:g c3b1 f8b4:g c4f7
+w e2e4:t c7c5 d2d4:t b8c6 d1f3:g g8f6 f1b5:g c6d4 f3a3:g g7g5 c2c3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 b1d2:g d7d6 d1e2:g c6b8 e2e3:g c7c6
+b e2e4 e7e5:t g1f3 g8f6:t f3e5 f6d5:g h1g1 b7b5:g f1b5 c8a6:g e5c4 f8a3:g e4d5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1g5 e7e5:g f3d4 e5f5:g g2g4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c5 d1d4:g d8b6 a2a4:g g8e7 c4f7:g e8f7 d4d5:g f7f6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b2b3 d8h4:g e1e2 g7g5:g c2c4 g8h6:g b1c3 h4h2:g c3e4 b7b5:g e4d6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 b2b4:g f8d6 g1f3:g c7c5 f3g1:g d6e5 b1a3:g e8e7 b4c5:g
+w e2e4:t a7a6 c2c4:g f7f5 e1e2:g a8a7 d2d4:g
+w e2e4:t e7e5 f1d3:g b8a6 c2c4:g f8d6 f2f4:g h7h5 g1h3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 b2b3:g g8e7 c4e6:g d4e6
+b e2e4 c7c5:t g1f3 d7d6:t e4e5 c8h3:g g2h3 h7h6:g b1a3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1a6 b7a6:g b1c3 f7f5:g c3e2 e4e3:g g2g3 c8d7:g f3g1 e3f2:g
+b e2e4 e7e5:t f1d3 d7d6:g d3c4 f7f5:g d1e2 f8e7:g f2f4 f5e4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t a7a5 d1d4:g g8h6 d4d7:g d8d7 f1d3:g e7e6 c1h6:g
+b e2e4 c7c5:t g1h3 b7b5:g f1c4 f7f6:g b1a3 d8a5:g d1g4 d7d5:g a3b5 g7g5:g
+b d2d4 e7e5:x d4e5 d7d6:t d1d2 c7c5:g d2h6 d8a5:g h6d2 h7h5:g b1c3 d6e5:g a1b1 a7a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t c2c4 g7g5:g d2d4 f7f5:g h2h3 f8a3:g f3e5
+w d2d4:t d7d5 c2c4:t c7c6 d1a4:g c8f5 g1h3:g f5g6 a4c6:g b7c6 c1f4:g g6e4 g2g4:g f7f6
+b e2e4 e7e5:t f1a6 d8e7:g d2d4 e7f6:g c2c3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8f6 a3b4:g f6e4 a1a3:g e7e5 g2g3:g g7g5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4e6:g f8b4 e6d7:g e8d7 b1c3:g f6e8 f3e5:g c6e5
+w e2e4:t g8f6 d1h5:g e7e6 a2a3:g f6h5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t f7f5 g2g4:g e8f7 d1f3:g h7h6 c3b1:g e7e5
+b e2e4 c7c5:t b2b4 b7b5:g h2h4 c5b4:g g1f3 h7h5:g f1d3 d7d5:g d3b5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 f3h4:g h7h5 d2d4:g c6a5 c4e6:g f7e6
+w e2e4:t e7e5 g1f3:t c7c6 d1e2:g f8c5 h2h3:g g8f6 e2e3:g f6e4 e3e4:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d4 g7g6:g f3e5 b8c6:g a2a4 g8h6:g c1f4
+w d2d4:t d7d5 c2c4:t c8f5 e1d2:g f5e4 b1c3:g e8d7 g2g4:g e4h1 c4c5:g
+b e2e4 e7e5:t f1e2 f8b4:g e2g4 b7b5:g g4e6 h7h6:g e6f7 e8e7:g c2c3 b4c5:g h2h3
+w e2e4:t e7e5 d1e2:g b7b5 e2d3:g c8a6 g2g4:g e8e7 h2h3:g g7g6 d3d7:g
+w e2e4:t c7c5 b2b3:g h7h5 c1a3:g g7g6 b1c3:g f8g7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d7d6 e4e5:g c8h3 c1e3:g
+w e2e4:t e7e5 b2b4:g f8d6 f2f4:g g8f6 f1b5:g d6b4 c2c4:g b8c6
+b e2e4 e7e5:t c2c3 a7a6:g f1a6 d8e7:g f2f4 e7h4:g g2g3 h7h5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 b1c3:g a8b8 e1e2:g c8h3 e2e3:g h7h5 f3d4:g d8g5
+b e2e4 e7e5:t g2g3 h7h5:g e1e2 h8h6:g c2c3 h6b6:g g1f3 b6b4:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8a3 c1h6:g a3e7 h6c1:g c7c5 b2b4:g d8c7 c1h6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 a7a5:g d1d4 c7c5:g g1f3 c8f5:g f3g1 f5e4:g
+b d2d4 g8f6:t b2b4 g7g5:g c2c3 c7c5:g c1g5 b8a6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t a7a5 d1d3:g c6b8 g2g4:g c7c6
+b e2e4 c7c5:t f1a6 b7a6:g d1g4 d7d5:g e1f1 f7f5:g
+b e2e4 c7c5:t c2c4 b8c6:g g2g4 b7b5:g e4e5 g7g5:g a2a4 g8f6:g d2d3 a7a5:g c1g5
+w e2e4:t e7e5 f1e2:g g7g6 c2c3:g c7c5 b2b4:g c5c4 c1a3:g
+b e2e4 e7e5:t g1f3 b8c6:t g2g3 h7h5:g f3g5 f8e7:g c2c4
+b e2e4 e7e5:t g1e2 d8f6:g h2h4 f6a6:g a2a4 c7c5:g e2f4 c5c4:g c2c3 e5f4:g
+w e2e4:t e7e5 g1f3:t f8a3 f3e5:g e8e7 b2a3:g a7a6 d2d3:g a6a5 e5c6:g b8c6 d3d4:g c6d4
+w e2e4:t c7c5 b2b4:g e7e6 b4b5:g d8g5 g1h3:g h7h6 g2g3:g
+w d2d4:t g7g5 a2a4:g d7d5 b2b4:g c7c6 b4b5:g f7f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b6 c3d4:g d7d6 b2b4:g c8d7 f1a6:g f7f6
+b e2e4 e7e5:t d2d4 f8e7:g e1e2 e5d4:g c1e3 d4e3:g e2f3 g7g6:g g2g4 d7d5:g d1d3
+w e2e4:t b7b5 b2b3:g d7d6 f2f4:g c8e6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e6e5 d1a4:g c8d7 c4d5:g f8c5 a4d7:g d8d7 c3e4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 h2h4:g f7f6 f3d4:g e5d4 d1h5:g e7g6 c4b5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4g8:g c6d4 g8d5:g d4c6 a2a4:g f5f4 h1g1:g e8e7 f3h4:g e7e8
+b e2e4 e7e5:t b2b4 g7g5:g f1d3 c7c5:g d1f3 b8a6:g g1e2
+b e2e4 d7d5:g f1e2 g8f6:g g1h3 c8f5:g e1g1 g7g6:g
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 d7d6:g f3h4 f6d5:g a6c4
+w d2d4:t d7d5 c2c4:t c8f5 d1b3:g f5e6 c1h6:g d5c4
+w e2e4:t c7c6 c2c4:g e7e5 c4c5:g d7d6 b2b3:g d6c5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8e6 f2f3:g d8d5 c3b1:g d5a2 b2b3:g g8h6 d4d5:g
+b d2d4 g8f6:t e2e4 h7h5:g d4d5 g7g5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8h6 e1e2:g c7c5 d2d3:g b8a6 c2c3:g d8f6 f3e5:g f6d8
+b d2d4 e7e5:x d4e5 d7d6:t g1f3 b8c6:g c1e3 g8h6:g d1d4 h6g8:g d4f4 d6e5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t f6g8 c4d5:g c6b8 h2h4:g g8h6 c1h6:g f8b4 d5c4:g b4a5
+w e2e4:t e7e5 d2d4:t d8f6 d1e2:g f8d6 g2g4:g f6d8 a2a4:g
+b e2e4 e7e5:t g1f3 g8h6:g f1c4 d8g5:g c4d3 b8c6:g f3h4 g5d2:g
+w e2e4:t e7e5 g1f3:t d8f6 h2h3:g f6f4 a2a4:g g7g6 f1c4:g f8d6 d1e2:g f4h2 e2d3:g
+w e2e4:t c7c5 d1g4:g g8h6 e1e2:g b7b6 g4g5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t b7b6 d1d7:g b8d7 f2f4:g d7c5 b2b4:g h7h5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t h7h5 f2f4:g g7g5 a2a4:g a7a5
+b e2e4 e7e5:t d1h5 a7a5:g f2f4 f8b4:g f1b5 b4d2:g c1d2 d8h4:g h5h4 b7b6:g
+b e2e4 e7e5:t f1e2 b7b5:g e2h5 c7c5:g d1e2 c8b7:g
+b e2e4 e7e5:t g1f3 b8c6:t f3g5 f7f5:g e4f5 b7b6:g b1a3 f8b4:g g5f7 e5e4:g f5f6 g7f6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8a3 b2c3:g a3b2 d1c2:g h7h5 b1a3:g b2a1 c4e6:g a1c3
+w e2e4:t e7e5 g1f3:t d8f6 h2h4:g f6h4 b2b4:g h4h1 f3h2:g
+b e2e4 c7c5:t e1e2 e7e6:g b1c3 g8f6:g a2a4
+w e2e4:t e7e5 d2d4:t f8a3 h2h3:g f7f5 f2f4:g
+w e2e4:t f7f5 g2g4:g c7c5 f2f4:g a7a6 g1f3:g c5c4 e4f5:g c4c3
+w e2e4:t e7e6 f2f4:g f8c5 g1h3:g d8h4 h3f2:g e8d8 f1b5:g h4f6 b5c6:g f6b2
+w e2e4:t e7e5 f2f4:g g7g5 b2b4:g f8e7 g2g3:g e8f8 f1d3:g d7d6 h2h3:g b8a6 c1a3:g a6b4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d7d5 d1d5:g c8h3 d5f5:g
+w e2e4:t h7h5 e4e5:g a7a6 b2b4:g c7c5 d2d4:g a8a7 f1a6:g
+w e2e4:t c7c5 g1f3:g g7g5 f1d3:g a7a6 c2c4:g f7f5
+b e2e4 e7e5:t g2g4 e8e7:g f1d3 f7f5:g d3e2 f5g4:g
+w e2e4:t a7a6 f1a6:g b8a6 e1f1:g f7f5 f2f4:g c7c6 d1e1:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1c3 g4e5:g b2b4 e5f3:g e2f3 b8c6:g f1e2
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 h7h6:g d3b5 c6d4:g f3e5 f8c5:g b5a6 c7c6:g b1c3 f7f6:g e5f7
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1f3 e4f3:g f1a6 e8e7:g g1f3 b8a6:g f3e5 a6b8:g
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g a7a6 b1c3:g f7f5 g4f5:g g8f6 f1c4:g
+b e2e4 e7e5:t d1f3 f7f5:g h2h4 c7c6:g g1e2 g8f6:g d2d3 d7d6:g
+w e2e4:t e7e5 b1c3:t b8c6 d2d4:g c6e7 f2f4:g e5f4 h2h4:g c7c6 h4h5:g e7g6 a2a4:g g6e7
+b d2d4 d7d5:t h2h3 d8d7:g b1d2 e7e5:g e2e3 e5e4:g f1b5 c7c5:g
+b d2d4 e7e5:x b1a3 e5d4:g d1d4 d8e7:g c1f4 a7a5:g b2b4
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8c6 b2b4:g c6e5 d1d2:g e5d3 d2d3:g g8f6 c1b2:g
+w e2e4:t h7h6 f2f4:g g7g5 h2h4:g g8f6 e1e2:g h8h7 h1h2:g
+w e2e4:t e7e5 g1f3:t f8c5 g2g3:g e8e7 d2d4:g h7h5 f3g1:g f7f5 d4d5:g c5e3
+b e2e4 c7c5:t d2d4 c5d4:t a2a4 a7a6:g c1f4 g7g5:g d1d2 a8a7:g f4g5
+b e2e4 e7e5:t b1c3 d8e7:g g1f3 e7c5:g d2d3 h7h6:g c3b5
+b e2e4 e7e5:t d2d4 e5d4:g g1f3 g7g5:g e1d2 g5g4:g b2b3 h7h5:g
+b d2d4 d7d5:t b1a3 e7e6:g a1b1 g8e7:g e1d2 e7g8:g d2c3 g7g5:g b2b3
+b d2d4 d7d5:t c2c4 e7e5:g b2b3 f8b4:g b1d2 c7c5:g g1h3 d5c4:g
+w e2e4:t c7c6 e1e2:g g7g6 b2b3:g e7e6 h2h3:g f8h6 h3h4:g
+w e2e4:t e7e5 d2d4:t b8c6 h2h3:g f8c5 d1d3:g g7g5 g2g3:g c6a5 c1g5:g c5e7 d3f3:g
+b e2e4 d7d5:g d2d3 g7g5:g g1h3 h7h5:g b1c3 a7a6:g e4e5
+b d2d4 f7f5:g b2b3 c7c6:g c2c3 e7e6:g d1d3
+w d2d4:t d7d5 c2c4:t a7a5 d1a4:g b8c6 g1h3:g h7h5 h3g5:g
+b d2d4 d7d5:t c2c4 e7e5:g c1d2 c8d7:g d2e3 f7f5:g c4d5 d8g5:g d4e5 d7e6:g
+w e2e4:t e7e5 g1f3:t a7a5 f1e2:g g8f6 g2g4:g c7c6 f3e5:g h7h5 e2a6:g f8c5 a6d3:g c5f2
+b e2e4 e7e5:t g1h3 f7f5:g f1e2 c7c5:g e2h5 e8e7:g h3g1 f5e4:g h5e2
+w e2e4:t e7e5 g1f3:t h7h6 h1g1:g b8c6 b2b4:g a8b8 g1h1:g g8f6 b4b5:g c6e7 c1a3:g
+b e2e4 e7e5:t f2f4 d7d5:g d2d4 f7f5:g e1e2 f5e4:g b2b3 e8f7:g d4e5 b7b5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 c3b1:g d8d5 f2f4:g d5e5 f1b5:g c7c6 b2b3:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f4 f6d5:g b2b3 d5f4:g b1a3 b8c6:g c4c5 d8d2:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 f8c5:g f3g1 b7b5:g g1e2 c5a3:g b2b4 d7d6:g c1f4
+b e2e4 e7e5:t g1f3 d7d5:g f3e5 f8d6:g b1a3 d6a3:g d1f3 a7a5:g c2c3
+b e2e4 e7e5:t f1d3 f8e7:g c2c4 f7f5:g d1b3 d7d6:g
+w e2e4:t e7e6 d1f3:g d8g5 f3f6:g f8d6 g2g4:g g5c5
+b e2e4 e7e5:t b1c3 g8h6:g b2b3 h6g4:g a2a4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t c2c4 d7d5:g b1a3 d5c4:g a3c2
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t e1d2 d8a5:g b1c3 a5a2:g e2e4
+b d2d4 d7d5:t c1e3 b7b5:g c2c4 c8h3:g g2h3 d8d7:g e3d2 e7e5:g e2e3 d7d6:g
+b e2e4 e7e5:t d1f3 g8e7:g f3b3 e7d5:g b3b7 c7c5:g
+b e2e4 e7e5:t e1e2 d8h4:g h2h3 h4g4:g h3g4 d7d6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t h7h5 g1f3:g d8b6 f3d4:g c8e6
+b e2e4 e7e5:t g1f3 g8f6:t f1c4 f8e7:g c4a6 b7a6:g b2b4 h7h5:g c1b2
+b e2e4 e7e5:t b1c3 e8e7:g d1e2 c7c5:g a2a3 d7d5:g c3b5 g8h6:g g1f3
+w e2e4:t e7e5 g1f3:t b7b5 c2c4:g g8h6 f3e5:g h6g8 h2h4:g g7g6 d2d4:g f8h6 e5c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g g8e7 c4e2:g e8g8 c2c4:g f7f6 f3g5:g c6d4 h2h4:g d4b3
+b d2d4 d7d5:t c2c4 b8c6:g c4d5 h7h6:g h2h3 a7a5:g d5d6 a8b8:g d6d7
+b e2e4 e7e5:t e1e2 b8c6:g g2g4 g8e7:g a2a4 f7f6:g c2c3 h7h5:g
+w d2d4:t b8a6 f2f4:g a8b8 g1h3:g e7e5
+b e2e4 e7e5:t f1b5 f8b4:g f2f3 c7c6:g c2c4 a7a5:g e1f1 b4c5:g d1e2
+b d2d4 f7f5:g e2e4 f5e4:t c2c3 e7e6:g h2h3 f8e7:g f1e2 e7d6:g e2d3 g8e7:g e1e2 d6g3:g
+w e2e4:t f7f6 d1h5:g g7g6 h5c5:g a7a5 c5c3:g c7c5 f1a6:g b8a6 c3c4:g f6f5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1g4 g7g6:g d5e6 b8c6:g e1e2 h8g8:g g1h3
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t f6d7 d1d2:g f8a3 f2f3:g a3f8 g5d8:g e8d8
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g a7a6 d1e2:g e8e7 e4e5:g c3b2 e2g4:g e7e8
+b e2e4 e7e5:t h2h4 g8h6:g d2d3 f7f5:g f2f3 b7b5:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g a8b8 f1d3:g d8g5 a2a4:g d7d6 f3g5:g h7h6
+w e2e4:t e7e5 h2h3:g d8h4 b2b4:g e8d8 b1a3:g b8c6 d2d4:g h4e4 d1e2:g
+w e2e4:t e7e5 g1f3:t f8b4 g2g4:g g7g6 e1e2:g e8e7 d2d4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8c6 e1d2:g c6a5 d2e2:g b7b5 c3e4:g b5b4 c1f4:g
+w e2e4:t c7c5 b2b4:g h7h6 f1b5:g b7b6 b5d7:g b8d7 b4b5:g e7e5 d2d3:g c5c4 c1h6:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d3 b7b5:g c3b5 f6g8:g g2g3 d7d6:g d3d4
+b e2e4 e7e5:t b2b4 g8f6:g f2f4 f8b4:g f4e5 a7a5:g g2g4 b4e7:g g1f3 b7b5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b1a3 d6e5:g c1f4 d8f6:g
+b e2e4 e7e5:t b1c3 g8f6:t c3a4 a7a5:g a4c5 a8a6:g c2c4 c7c6:g d2d4 f8c5:g d1g4
+b d2d4 e7e5:x f2f4 e5f4:g d1d3 b8c6:g c1e3 f7f5:g d3c3
+w e2e4:t e7e5 c2c3:g a7a6 b2b4:g f8e7 g1f3:g g8h6 h1g1:g e8f8 f1b5:g h6g4
+w e2e4:t c7c5 d1f3:g f7f6 h2h3:g b8a6 d2d4:g c5d4 g2g4:g e8f7 f1a6:g d4d3
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 g8h6:g g2g4 f7f6:g a2a3
+w e2e4:t c7c6 c2c3:g d8a5 f1a6:g a5a4
+b d2d4 f7f5:g e1d2 c7c5:g g1f3 d8c7:g b2b4 e7e6:g
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 d5d4:g e1e2 f7f5:g b1c3 a7a6:g e2f3 g7g5:g
+w e2e4:t b8c6 e4e5:g e7e6 f1c4:g b7b6
+b e2e4 d7d5:g f1b5 d8d7:g g1f3 d5e4:g e1f1 e8d8:g f3h4 d7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1a3 b8a6:g f2f3 a6c5:g c1h6 b7b6:g d1d4
+b d2d4 g8f6:t c2c4 c7c5:g b1d2 d8c7:g g2g4 a7a5:g e2e4 f6g4:g a1b1 e7e5:g d2f3 c7c6:g
+b e2e4 c7c5:t f1d3 g7g5:g d3b5 e7e6:g b2b4 c5b4:g b5d7 e8d7:g f2f4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1h6 g8h6:g e1d2 f8b4:g d2c1 f7f6:g c1c2
+b d2d4 d7d5:t b2b4 h7h5:g b1d2 c8h3:g g2g4 e7e6:g d2e4
+w e2e4:t c7c5 d2d4:t c5d4 b2b4:g g8h6 f1b5:g b8a6 b5d7:g c8d7 b1c3:g a6b8
+w e2e4:t c7c5 f1e2:g d8a5 g1h3:g b8a6 f2f4:g a5a3 b2b4:g a3c1 e4e5:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g h2h3 e7b4:g c1d2 f7f5:g b1c3 b4f4:g d2c1 f4d4:g c3b1 d7d5:g
+w e2e4:t e7e5 g1f3:t f8a3 e1e2:g c7c5 b1c3:g g8f6 b2a3:g d8c7 e2d3:g f6d5 e4d5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t h2h4 h7h6:g f1a6 g7g5:g a6f1 a7a6:g c3a4 f6h5:g f3g1 d7d5:g
+b d2d4 f7f5:g e2e4 f5e4:t e1e2 b8a6:g c2c4 g7g5:g d4d5 g8f6:g b1d2 a6b8:g d2b3
+b e2e4 c7c5:t f1e2 g7g5:g g1h3 d8a5:g e4e5 g8h6:g a2a4 a5d2:g c1d2
+w e2e4:t e7e5 g1f3:t f7f6 b1c3:g f8a3 d2d4:g a3b2 d4e5:g b2c3 f3d2:g g8h6 d1h5:g
+w e2e4:t e7e5 f2f4:g c7c5 f1c4:g g8f6 d2d3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g b1c3 d8d6:g a1b1 c8g4:g c3b5 d6f6:g
+w e2e4:t c7c5 d2d4:t a7a5 f1a6:g d7d5 d4c5:g e7e5 d1g4:g g8h6 a6f1:g b8d7 c5c6:g d5e4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 h2h4:g c6d4 f3d4:g e8e7 c4f1:g c7c6
+b e2e4 e7e5:t g1f3 c7c5:g f3g1 a7a5:g f1a6 b7a6:g b2b3 g8e7:g d1e2 d7d5:g d2d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 b1a3:g e7f5 c4f7:g e8f7 a1b1:g h8g8 f3g5:g f7e8 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t g8f6 d3d4:g c6d4 b2b4:g f6e4 g2g3:g d4c2 e1e2:g d8h4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b4b3 c2c4:g d8d6 c1b2:g f7f6 d2d4:g a7a5 a3a4:g d6g3
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f4 d8d5:g g2g4 d5e4:g f1e2 f6h5:g d1a4 c7c6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 h2h3:g d7d6 f1b5:g c8d7
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t f2f3 b8a6:g h2h3 e8e7:g d1d6 d8d6:g b1c3 e7d7:g a2a3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1c4 c8h3:g c2c3 a7a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 d8h4:g f3d4 h4h3:g h1f1 h3h2:g d4c6
+b e2e4 e7e5:t c2c4 d8h4:g g2g3 b7b5:g e1e2 f8d6:g f2f3 c7c6:g a2a3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 d8d5:g d1f3 f8b4:g
+w d2d4:t b8c6 c1d2:g c6d4 g2g3:g d7d5 d2c1:g e7e5 b2b4:g
+b e2e4 c7c5:t a2a3 c5c4:g f1c4 g8f6:g e1e2 g7g5:g a1a2
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8e7 c1h6:g a7a6 h6g5:g f7f6 g5f6:g c6d4 d1d4:g e7f5
+w e2e4:t e7e5 g1f3:t g8e7 f3h4:g a7a5 c2c4:g h7h6 d1a4:g a8a6 d2d3:g a6a7
+b e2e4 e7e5:t f2f4 d7d5:g b1c3 f8a3:g c3d5 c8e6:g h2h4 b8c6:g g1f3 a3f8:g h1h3
+w e2e4:t b8a6 d1e2:g f7f6 e2a6:g h7h5
+w e2e4:t e7e5 g1f3:t f8c5 g2g3:g e8f8 a2a4:g c5e7 b2b3:g f7f6
+w e2e4:t e7e5 f2f4:x d7d6 f1d3:g g8h6 g1h3:g h6g4 d3e2:g d8e7
+w e2e4:t e7e5 f2f4:x e5f4 a2a3:g d8h4 g2g3:g f8c5 e4e5:g f4f3 f1b5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1e2:g d6d5 h2h3:g c8h3 e2c4:g e8d7 c4b5:g
+b d2d4 g8f6:t c2c4 e7e5:g c1f4 a7a5:g f4g5 g7g6:g d1d2 b7b6:g g1f3 d7d6:g
+b e2e4 d7d5:g h2h3 d5d4:g g1f3 a7a5:g f3e5 d4d3:g e5f7 d8d6:g a2a4 c8e6:g b1a3
+w e2e4:t e7e5 c2c4:g f7f5 d2d4:g e8f7 d4e5:g f8e7 e4f5:g d7d6 g1f3:g
+w e2e4:t c7c5 e1e2:g g8h6 e4e5:g g7g6 g2g4:g e7e6 d2d4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1a3 e7e5:g a3c4 d8h4:g c4b6 f8d6:g
+w e2e4:t c7c5 b2b4:g c5b4 g2g4:g h7h6 d2d4:g b4b3 c2c3:g
+w e2e4:t e7e5 g1f3:t g8e7 f3g5:g a7a5 d1h5:g h8g8 f1d3:g a8a6 d3a6:g a5a4 a6b5:g
+b d2d4 e7e5:x d4e5 f8c5:g d1d6 c5b4:g b1c3 g7g5:g f2f3 c7d6:g
+w d2d4:t d7d5 c2c4:t g8f6 c4d5:g h8g8 e2e3:g f6g4 b2b4:g g4f2 h2h4:g a7a6 f1a6:g d8d6
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 f7f6:g f4e3 d8a5:g
+b d2d4 e7e5:x d4e5 b8c6:t e5e6 f7e6:g d1d7 e8d7:g f2f4 g7g6:g e1d1 d7e8:g c1d2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1c2 f8a3:g c3d5 a3e7:g c2b1 f6d5:g f2f3 e7d6:g c1f4 d8h4:g
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 a7a5:g c2c4 h7h5:g c1e3 e7e5:g d1c1 d4d3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1c4 d5c3:g c1d2 b7b5:g
+b e2e4 c7c5:t g1f3 e7e5:g a2a4 h7h6:g f3g5 d7d5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1b5 a7a6:g e4e5 e7e6:g b5d7
+b d2d4 d7d5:t c2c4 b8c6:g c1d2 a7a5:g b2b4 d5c4:g a2a4 g7g5:g b4a5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 b7b5:g f1b5 c8a6:g h1f1 h7h5:g c2c4 f6e4:g d1d2 g7g6:g d2a5
+w e2e4:t b8c6 h2h3:g d7d6 d2d3:g c8h3 g1f3:g
+b e2e4 e7e5:t f1a6 f7f5:g d1f3 c7c5:g f3a3 d8h4:g
+b d2d4 f7f5:g g1h3 g7g5:g e2e3 e7e5:g f1e2 f5f4:g e3e4
+b e2e4 e7e5:t b1c3 g8f6:t g2g4 d8e7:g g1f3 c7c5:g
+b d2d4 f7f5:g e2e4 f5e4:t c2c3 g8f6:g f2f4 g7g6:g b1d2 h7h6:g d2e4 d7d6:g f1b5
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 d8a5:g c1d2 h7h5:g e2c4 a5d5:g f2f3 e7e5:g
+b d2d4 d7d5:t c2c4 e7e6:t g2g4 d8f6:g e2e3 h7h6:g d1f3 h6h5:g f3d1
+w e2e4:t h7h5 f1d3:g b7b6 e4e5:g a7a5 f2f3:g f7f6
+b e2e4 e7e5:t g2g4 f7f6:g d1f3 h7h5:g f1c4 a7a6:g
+w e2e4:t c7c5 d1f3:g b8c6 d2d4:g b7b5 d4d5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t h7h5 e4e5:g d7d5 e1f2:g d8d6 c2c3:g a7a5
+w e2e4:t e7e6 f1d3:g d7d6 h2h4:g c7c5 h4h5:g b8d7 d1f3:g g8f6 f3f5:g
+w e2e4:t e7e5 h2h4:g g8h6 f1b5:g f7f6 e1f1:g f8e7 a2a4:g
+b e2e4 c7c5:t e4e5 d7d5:g f2f4 g7g5:g h2h3 c8e6:g f4g5 c5c4:g b2b4 d8c8:g d1e2
+b d2d4 f7f5:g a2a3 c7c6:g e2e3 g7g5:g b2b3 f5f4:g g2g3 f8g7:g
+w e2e4:t c7c5 b2b4:g d7d6 h2h3:g b8d7 d1h5:g d8b6 b4c5:g d7b8 c5b6:g g8h6 f1b5:g
+b d2d4 g8f6:t c2c4 e7e5:g c4c5 g7g5:g g1f3 f8e7:g d4d5 d7d6:g e2e4 h7h5:g e1e2 a7a6:g
+w e2e4:t c7c5 d2d4:t f7f6 g1e2:g a7a5 c1e3:g d7d6 f2f4:g a8a7 b1a3:g h7h6 b2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 b2b4:g g8h6 c1g5:g c7c6 f3e5:g f7f5 d1d3:g
+b d2d4 d7d5:t d1d2 h7h5:g d2a5 f7f5:g a5b4 c7c5:g b4b6 a7b6:g
+b e2e4 d7d5:g d2d3 b8c6:g g1h3 f7f6:g b1a3
+w e2e4:t a7a6 d2d4:g b7b5 h2h4:g c7c6 d1d3:g c6c5 d3b5:g e7e5 g2g4:g g7g5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t e7e5 h2h4:g g7g5 d1g4:g d8e7 g1f3:g c8g4 h4g5:g
+w e2e4:t e7e5 g1f3:t d7d6 e1e2:g e8e7 f3e5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 f2f4:g b8c6 f1d3:g
+b d2d4 d7d5:t c2c4 e7e6:t g1f3 d8e7:g d1a4 b8c6:g c1e3
+w e2e4:t e7e5 g1f3:t a7a6 d1e2:g d8f6 f3g1:g f6h6 e2g4:g
+b e2e4 e7e5:t d2d3 f8b4:g d1d2 e8f8:g h2h4 g8f6:g c2c4 b7b6:g g1h3
+w e2e4:t e7e5 f2f4:g g8e7 f4e5:g e7d5 e4d5:g a7a6 c2c4:g h7h5 b2b4:g a8a7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 h7h5:g g2g3 a7a6:g e1d2 f8d6:g d1b3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5c4 b7b5:g d2d4 b5c4:g d1d2 a8a7:g e1d1 f7f6:g d2b4 d7d5:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t h2h4 h7h6:g f3e5 f6h7:g f2f3 d7d5:g f1c4 c6e5:g h1h3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6e7 f1c4:g d7d6 e1d2:g e7g6 c4f7:g e8d7 f3g1:g c7c5 f7e6:g
+w d2d4:t d7d5 c2c4:t b8d7 d1b3:g a7a6 g2g4:g d7e5 c4d5:g a6a5 c1h6:g c8e6 b3b5:g e6d7
+w e2e4:t e7e5 g1f3:t c7c6 d2d4:g e5d4 f3h4:g f7f6 f1a6:g f8c5
+b d2d4 d7d5:t c2c4 e7e6:t b1d2 f7f5:g b2b4 c7c6:g g2g3 f8b4:g d1c2 e8f7:g a1b1
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 b7b5:g f3g1 b5c4:g d1f3
+b d2d4 e7e5:x d4e5 b8c6:t d1d5 a7a5:g c1h6 g7g6:g d5c6
+w e2e4:t c7c5 d2d4:t d8a5 b2b4:g d7d5 c2c3:g e7e6 h2h4:g d5e4 a2a3:g g8e7 b4b5:g
+w e2e4:t b7b5 c2c3:g h7h6 f1b5:g g7g6 g1h3:g g8f6 g2g4:g e7e5 b5c4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5d3 f8d6:g d3b5 a8b8:g e1f1 c6d4:g f1g1 d4b5:g b1a3
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g c7c6 b2b4:g f6d5 f3g1:g a7a5 c2c4:g d8f6
+b e2e4 e7e5:t g1f3 d7d5:g f3h4 f8c5:g f1b5 c7c6:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 a7a6:g g2g3 d8g5:g h1g1 f8c5:g f1c4 g8h6:g c4d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6b8 e4f5:g f8d6 c4g8:g
+w e2e4:t e7e5 g1f3:t d8f6 f3d4:g b8c6 d1h5:g h7h6 h5g6:g f6f4
+w e2e4:t c7c6 a2a4:g a7a5 f1d3:g a8a6
+b e2e4 e7e5:t g1f3 g8e7:g b1c3 h8g8:g c3d5 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 d2d3:g d7d6 c1h6:g g7h6 h2h3:g
+w e2e4:t e7e5 d2d4:t g8h6 b1c3:g f7f6 c1e3:g g7g6 d4e5:g b8c6 d1d7:g d8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t e1e2 d7d6:g g2g3 f8e7:g f3h4
+w e2e4:t b8a6 d1e2:g h7h5 e2c4:g a8b8 c4f7:g e8f7 f1a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 a7a5:g f3h4 g7g5:g h4f5 g8e7:g f5g7 f8g7:g d3f1 c6d4:g b2b4
+w e2e4:t e7e5 g1f3:t d7d5 g2g4:g c8g4 e4d5:g
+w e2e4:t e7e5 f2f4:g e5f4 f1d3:g g7g5 b1c3:g g8h6 g1h3:g f8a3
+w e2e4:t e7e5 g1f3:t b8c6 h1g1:g d7d5 c2c4:g f8b4 c4c5:g c6e7 d1c2:g b4c5
+w e2e4:t e7e5 g1f3:t f8b4 f3e5:g b4d2 d1d2:g f7f6 e5c6:g g8h6 d2b4:g b7c6
+b e2e4 d7d5:g h2h4 b8c6:g f1d3 d5e4:g h1h3 e4d3:g
+b e2e4 d7d5:g d1e2 h7h6:g e2d1 a7a5:g b1c3 b7b5:g
+b e2e4 e7e5:t f2f4 g8f6:g e1f2 h7h6:g f1c4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t f3g5 b7b6:g h1g1 c6b8:g d1e2 d7d5:g
+b e2e4 e7e5:t a2a3 b7b6:g g1h3 c7c5:g h3g1 b8c6:g c2c3 d8h4:g g1f3
+w e2e4:t e7e5 g1f3:t d7d6 a2a4:g a7a5 f1c4:g g7g5 f3e5:g d6e5 e1g1:g g8e7 f2f3:g d8d4
+w e2e4:t h7h5 b2b3:g b7b5 f1d3:g g8h6 d1h5:g a7a6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t a7a6 g1f3:g d7d5 h2h4:g
+b e2e4 e7e5:t c2c3 d7d6:g h2h4 g8h6:g d1b3 d8h4:g g2g4 d6d5:g h1h2
+w e2e4:t f7f6 f1d3:g e7e5 e1f1:g g8e7
+w e2e4:t b8c6 c2c3:g e7e6 f2f3:g b7b6 d2d3:g c6d4 c3d4:g f7f5 d4d5:g a8b8
+w e2e4:t c7c5 b2b4:g e7e6 b4c5:g a7a5 e1e2:g d7d6
+w e2e4:t e7e5 d2d4:t b7b5 c2c4:g f8d6 g2g4:g
+w e2e4:t e7e5 f1a6:g g8f6 g1f3:g h7h5 b2b4:g b8c6 h2h3:g d7d5 f3e5:g f6g4
+b e2e4 d7d5:g e4d5 g8f6:t d1f3 c7c6:g g2g4 c6d5:g b1c3 d5d4:g g4g5 a7a5:g f3d3
+b e2e4 e7e5:t b1c3 b7b5:g h2h4 c8b7:g c3d5
+w d2d4:t f7f5 d4d5:g e7e5 g2g4:g g8h6 c1h6:g g7g5 d5d6:g f5f4
+w e2e4:t c7c5 b2b4:g b7b6 g2g4:g g8f6 b1a3:g c5b4
+w e2e4:t e7e6 g1f3:g g7g5 f3g5:g g8f6 g5e6:g f6e4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t a7a5 c4d3:g f8e7 d3e2:g e8d7 e2b5:g d7e6 f3h4:g
+w e2e4:t g7g6 e4e5:g b7b6 f1d3:g c7c6 b2b4:g c8b7 c2c3:g g8f6
+b e2e4 c7c5:t g1e2 h7h5:g e2g1 h5h4:g h2h3 c5c4:g g2g4 d7d6:g f1g2 f7f5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d5 h7h6:g d5c4 a7a6:g b1d2 d8b6:g f2f4 g8f6:g c4a6 h8h7:g a6a3
+w d2d4:t b8c6 b2b4:g e7e6 e2e4:g b7b6 g2g4:g g7g6 c2c3:g c6d4 a2a3:g e6e5
+w d2d4:t g7g5 b1c3:g f7f5 g1h3:g f8g7 d4d5:g c7c6 d5c6:g d8b6 h3g5:g
+w d2d4:t d7d5 c2c4:t a7a5 a2a3:g b8a6 h2h3:g c7c6 g1f3:g a6c5
+w d2d4:t d7d5 c2c4:t d5c4 g2g4:g f7f6 f1h3:g d8d5 e2e3:g d5h5 d1f3:g g7g5 d4d5:g
+w e2e4:t e7e5 d2d4:t a7a5 c1f4:g b8a6 d1d2:g e5f4 c2c3:g f7f5 f1e2:g f8b4 c3b4:g
+w e2e4:t c7c5 b2b4:g e7e5 h2h3:g f8d6 g2g4:g g8f6 b4c5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a6 f3d4:g e5d4 c4f7:g e8e7 b1c3:g g8f6 d2d3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 b1a3:g d4d3 g2g4:g f6g4 b2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 d1e2:g f8c5 c2c4:g g7g6 f3e5:g c6e5
+b e2e4 c7c5:t f2f3 d7d5:g f1d3 a7a5:g g1e2 d8b6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t h7h5 h2h4:g a8b8 c4f7:g e8e7 c3d5:g f6d5 c1g5:g e7f7 d1h5:g
+w e2e4:t f7f5 c2c4:g b8c6 h2h3:g h7h5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3b1 e7e5:g a2a4 a7a5:g a1a3 e5d4:g a3a2 f6g4:g
+w e2e4:t c7c5 b2b4:g g8h6 f2f4:g b8c6 g1e2:g c6b4 g2g3:g b4a2 d2d4:g
+b d2d4 g8f6:t d1d2 b7b6:g d2a5 d7d5:g e2e4 b8c6:g a5a7 c8a6:g f1d3
+b e2e4 e7e5:t f1c4 d8h4:g c4e6 h4h6:g g1h3 g7g5:g e6f5 c7c6:g f2f3 d7d5:g
+b d2d4 d7d5:t f2f4 b7b5:g c1d2 f7f5:g g2g3 e7e6:g g1h3 e8f7:g
+w e2e4:t f7f6 f1c4:g d7d5 e1e2:g d8d6 b2b4:g a7a5 f2f4:g d6b4 e4d5:g
+b d2d4 g8f6:t h2h3 f6h5:g c1h6 g7g5:g f2f3 a7a5:g b1d2 h5f4:g e2e4 f7f5:g
+b e2e4 e7e5:t b2b4 d7d5:g b1c3 f7f6:g d1h5 e8e7:g f1a6 b7a6:g
+b d2d4 d7d5:t c2c4 e7e5:g d1d3 c8f5:g g1h3 c7c5:g b1c3
+w e2e4:t e7e5 b1c3:t d8e7 g2g3:g c7c5 f1g2:g a7a5 c3b1:g d7d5 g2f3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 f3d4:g e7f8 d4c6:g g8h6 c4f7:g e8f7
+w e2e4:t e7e5 d2d4:t a7a5 d1g4:g f8e7 b2b3:g a5a4 g4d7:g d8d7
+b d2d4 d7d5:t c2c4 e7e5:g f2f4 h7h6:g f4f5 e5e4:g c1e3 h8h7:g f5f6
+w d2d4:t d7d6 a2a4:g h7h5 g2g4:g c8e6 c1d2:g e6f5 c2c4:g h5g4 f2f4:g f5d3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t c8f5 a4a5:g b7b5 e1e2:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e5e6 f7f5:g e2e3 f5f4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c2c4 e8d7:g c1f4 a7a6:g d1b3 f7f5:g b3a4 b7b5:g a4a6 g8f6:g
+b e2e4 e7e5:t d1h5 f8d6:g g1f3 g8h6:g h5f7 e8f7:g c2c3 d6b4:g f1c4
+b d2d4 e7e5:x e1d2 f8c5:g d4c5 d7d5:g g1f3 d5d4:g f3g5 e8e7:g g5e6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 c2c3:g b4a3 f3g1:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 b2b4:g c8e6 c3e4:g f6e4
+b d2d4 g8f6:t e1d2 d7d5:g d2e3 a7a5:g c1d2 h8g8:g c2c4 d8d7:g f2f4 d5c4:g
+b d2d4 f7f5:g c1e3 e7e5:g b1c3 d7d6:g e3c1 e8e7:g c1g5 e7e6:g d4d5 e6f7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 a7a5:g c6d7 f6d7:g c2c3
+w e2e4:t e7e5 g1f3:t d7d5 f3d4:g a7a5 d1g4:g f8d6 g4c8:g b8c6
+b e2e4 e7e5:t f1c4 g8f6:g c4f7 e8f7:g
+w e2e4:t b7b5 d1f3:g a7a6 b2b4:g c7c6 f3b3:g d8a5 b3d5:g c6d5 e4e5:g f7f6
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1c2 c7c5:g c2f5 b8c6:g c1d2 f8d6:g f5d7 e8f8:g d7d6 c6e7:g
+w e2e4:t e7e6 a2a4:g d8h4 b1c3:g f8e7 b2b4:g h4f2 e1f2:g
+b e2e4 c7c5:t a2a3 f7f5:g e4f5 c5c4:g b2b3 e7e5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 d1c2:g e8f7 e4f5:g f7e8 c3c4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1f3 d7d6:g f1b5 d8d7:g c1f4 e7e5:g g1e2 d6d5:g f4h6 g7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f8e7 d1d4:g d7d5 d4c5:g d5d4 c1d2:g a7a6 c5c6:g c8d7
+b e2e4 e7e5:t g1f3 g7g5:g f1b5 a7a6:g d2d3 c7c5:g
+w e2e4:t g7g5 d1h5:g b8a6 h2h4:g e7e5 h5e2:g f8d6 g2g4:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 c6a5:g g2g4 e8e7:g f1d3 a8b8:g b4a5
+b d2d4 d7d5:t b1c3 d8d6:g h2h3 c8e6:g b2b4 d6b4:g c1d2 b4a3:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c2c3 f7f6:g d1d4 d7d6:g
+b e2e4 e7e5:t a2a4 f8c5:g g1f3 c7c6:g a1a2
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 d7d5:g d2d3 e8e7:g c2c4 e7e6:g f3g1 g8f6:g c4d5
+b d2d4 d7d5:t c2c4 e7e6:t c4c5 g8e7:g g2g3 f7f5:g c1e3 h7h6:g d1d3 e6e5:g f1h3 b8d7:g
+b e2e4 c7c5:t d1e2 b7b6:g g1f3 a7a5:g e2d1 a8a6:g f1c4 c8b7:g c4a6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8g4 d1f3:g b8a6 f3f7:g
+w e2e4:t e7e5 g1f3:t a7a6 a2a4:g g8f6 d2d3:g f6g4 h2h3:g b8c6 f3g1:g c6a7 g2g3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 g7g5:g b1c3 f8b4:g d5d6
+w e2e4:t b8c6 a2a4:g h7h6 f1d3:g a7a6 h2h4:g d7d6
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1f4 g8h6:g f4c1 c8e6:g
+b d2d4 d7d5:t c2c4 e7e6:t f2f3 f8b4:g c1d2 b7b5:g c4b5 g8f6:g d1c2 h7h5:g c2h7 d8d7:g
+w e2e4:t e7e5 g1f3:t d8e7 f1c4:g c7c6 c4d3:g f7f6 f3e5:g e8d8 e5d7:g e7e8 d7f8:g e8d7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8h6 d1d7:g e8d7 a2a4:g h6g8 c3e2:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g b2b3 f6e4:g a2a4 a7a6:g c4c5 g7g6:g b3b4
+b d2d4 d7d5:t g2g4 h7h6:g c1f4 b8c6:g g1f3 c8g4:g f4c7 d8c8:g c7a5
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 h7h5:g f3d4 c6e7:g h1g1 e5d4:g a2a3 g7g5:g d1h5 h8h7:g
+b d2d4 e7e5:x c1d2 d7d5:g c2c4 f7f5:g d2e3 b8a6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 f3e5:g h7h6 d1e2:g g8e7 g2g4:g f6e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t g8e7 c4e6:g b7b5 f3g5:g d7e6 g5f7:g c6b8
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 b8a6:g b1d2 d7d5:g e2e3 d5d4:g
+w e2e4:t e7e5 g1f3:t f8a3 b2b3:g g8h6 f3d4:g d8f6 d4e6:g f6f5 e6c7:g e8d8
+b e2e4 d7d5:g g1f3 d5e4:g f1b5 c8d7:g e1f1 d7b5:g f1g1 a7a6:g b1a3
+b e2e4 c7c5:t d2d4 c5d4:t c1h6 d4d3:g h2h3 d7d5:g h6e3
+b d2d4 g8f6:t b1d2 e7e5:g d2b3 f8b4:g c2c3 b4c3:g c1d2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g5 d2d3:g f8g7 a3b4:g g8h6 c2c4:g g7c3 b1c3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1c4 c8d7:g a2a3 e4e3:g c4a6 e3d2:g e1d2 d7g4:g c2c3 b7a6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 e4f5:g a7a6 f5f6:g g8f6 c2c3:g c6a7 g2g4:g f6h5 c4a6:g
+b e2e4 e7e5:t g1f3 g8f6:t b1a3 h8g8:g f1b5 f8a3:g b5a6 a3b2:g
+b e2e4 e7e5:t d1h5 c7c6:g f2f4 e5f4:g b2b4 d8h4:g g2g3 f4g3:g
+w e2e4:t e7e5 d2d4:g h7h6 b2b4:g g8f6 b1d2:g f6e4 d4e5:g e4g5 d1f3:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 b2b3:g a7a5 h2h4:g c6b8
+b e2e4 e7e5:t b1c3 d8f6:g d1g4 f8b4:g c3d1 b8a6:g g1e2 f6g6:g e2c3
+b e2e4 e7e5:t g1e2 d7d6:g d2d4 f8e7:g a2a4 c7c5:g
+b e2e4 d7d5:g e4d5 b8c6:g g2g3 d8d5:g d2d3 d5e5:g f1e2 e5e2:g g1e2
+b d2d4 g8f6:t c2c4 e7e5:g g2g3 e5e4:g e1d2 b7b5:g f1h3 e4e3:g
+w e2e4:t b8c6 f2f4:g b7b6 e4e5:g c6b4 c2c4:g d7d6 d2d4:g c7c6
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 d7d6:g h1g1 d8h4:g d1e2 h4h2:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 d7d6:g h2h3 g7g5:g f3h4 c8h3:g b1c3 h3g2:g f1b5
+b e2e4 c7c5:t f1a6 b8a6:g b1a3 e7e5:g e1e2 c5c4:g b2b3 d7d6:g
+b e2e4 d7d5:g e4d5 g8f6:t e1e2 e7e6:g g2g4 c7c5:g f1h3 d8d6:g g4g5
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 g8h6:g h2h3 h6g4:g f3d4 c6d4:g d1f3
+w e2e4:t h7h5 b2b4:g g8h6 c2c4:g h6g8 b4b5:g c7c6 c1a3:g h8h6 b5c6:g
+b d2d4 g8f6:t c2c4 f6d5:g b1c3 b8c6:g g1h3 e7e5:g c3e4 d5f4:g h3g1 f4g2:g f1g2
+b e2e4 e7e5:t f2f3 d7d5:g f1b5 c7c6:g b5c6
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 g8h6:g e5g4 f7f5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8a6 e1e2:g f7f6 c3d4:g d7d6
+b e2e4 e7e5:t f2f3 d8h4:g e1e2 h4f2:g e2d3 e8d8:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8e7 f1a6:g d7d5 a6b7:g c8f5
+b d2d4 d7d5:t c2c4 e7e6:t h2h3 g8e7:g b1a3 c7c5:g c1h6 g7g5:g d1d2 d5c4:g d2d3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d8f6 f3e5:g c6e5 g2g4:g e5f3 d1f3:g f6c3 f1h3:g
+b e2e4 e7e5:t b1c3 g8e7:g c3d5 h8g8:g d5e3 h7h5:g
+b d2d4 d7d5:t e2e3 e7e6:g b1a3 h7h6:g f1d3 f8b4:g
+b e2e4 d7d5:g e4d5 g7g5:g f1c4 d8d5:g c2c3 c8f5:g d1f3 d5c5:g
+w e2e4:t c7c5 d1h5:g d8a5 h2h4:g e7e6 f1e2:g
+w e2e4:t a7a6 f1c4:g g7g5 a2a3:g b8c6 d1g4:g f8g7 g1f3:g g7e5 h2h4:g g5h4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8a3 c4e6:g a8b8 d1d3:g f6e4 b2a3:g
+w d2d4:t g8f6 a2a4:g c7c6 c2c4:g b8a6 c1f4:g d7d6 d4d5:g a8b8 g2g3:g c8d7
+w e2e4:t e7e5 g1f3:t d8h4 g2g4:g d7d6 c2c3:g b8d7 d1c2:g a7a5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 a7a5:g h2h4 b7b5:g d1d7 e8d7:g
+w e2e4:t h7h6 g2g3:g h8h7 c2c4:g c7c6
+w e2e4:t e7e5 f2f4:g g8f6 h2h3:g c7c6 c2c4:g b8a6 f1d3:g e5f4 d1f3:g a6c5
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 e5d4:g b2b3 f8b4:g c1d2 b4d2:g
+b e2e4 e7e5:t b1a3 g8f6:g a3b5 d7d5:g e1e2 b7b6:g b5d4 c8f5:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 d1d2:g g8e7 a2a3:g d5c4 a3b4:g f7f6 d2d7:g b8d7
+w d2d4:t h7h6 c1e3:g a7a5 e3f4:g a8a6 g2g3:g a5a4 f4c7:g a6g6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1e2 b7b5:g e2c3 f6h5:g d1h5 b5c4:g c3a4 h8g8:g b1c3 d8d6:g
+b e2e4 e7e5:t g1f3 b8a6:g b1a3 d7d5:g f1d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 c4b3:g d8g5 c2c4:g c6b4
+b e2e4 e7e5:t g1e2 a7a5:g e2g1 b7b5:g g2g4 g7g5:g f1g2
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t g7g5 f1b5:g b8c6 h2h4:g
+b d2d4 g8f6:t f2f4 c7c5:g d4d5 a7a5:g e1f2 e7e6:g g1f3 h7h5:g f3h4
+b e2e4 e7e5:t f1c4 g8h6:g g1h3 b7b5:g d1e2 h6g8:g b2b3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8d7 f3h4:g d7c6 c4b5:g
+w e2e4:t b8c6 b2b3:g h7h5 e1e2:g d7d6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c1h6 g7h6:g h1g1 f6d5:g b1c3 d5e7:g f3d4 d7d6:g
+b d2d4 d7d5:t e2e3 e7e5:g e1e2 e5d4:g d1d3 b8d7:g e3e4 d5e4:g d3a3 d7b8:g
+b e2e4 c7c5:t g1f3 d7d6:t g2g3 g8f6:g b1c3 d8c7:g f1b5 f6d7:g f3g1 g7g5:g d1h5 b8c6:g b5a6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8c5 d2d4:g c5e7 f3e5:g e7f6
+w d2d4:t f7f5 b1c3:g a7a5 c1g5:g d7d6 c3d5:g e8f7 c2c3:g
+w e2e4:t e7e5 a2a3:g b8c6 f1a6:g e8e7 f2f3:g e7f6 b2b4:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g e8e7 f3g5:g a7a5 g5f7:g b7b5 h2h4:g
+b e2e4 d7d5:g f1c4 a7a6:g c4d3 e7e6:g f2f4 g8h6:g
+b e2e4 e7e5:t d1g4 g8f6:g g4g7 d7d5:g g1h3 f8e7:g
+b e2e4 e7e5:t g1f3 b8c6:t f3g5 f8c5:g g5e6 a8b8:g e6c7
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8e6 c1f4:g d8d5 f4d2:g d5d4 f2f4:g g8f6
+w e2e4:t h7h5 d1h5:g e7e6 c2c4:g g8f6 f1d3:g a7a6 h5h3:g b7b5 e1d1:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f1e2:g c7c6 f3e5:g f8g7 e5d7:g g8f6 d7b6:g c8e6
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d2 f7f5:g d2d6 f5f4:g c2c4 a7a5:g d6c6 e8e7:g
+w d2d4:t d7d5 c2c4:t f7f6 f2f4:g e7e6 c1e3:g g7g5 d1a4:g b8d7 g2g3:g a8b8 a4b4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f7f6 e1f1:g a7a6 c4g8:g c8d7 f1g1:g d7b5 g2g4:g h7h6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f6 e1d2:g e7e6 d1f3:g c8d7 f3f5:g d7c6 f5d5:g c6a4 a1b1:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g1e2 f6g4:g a2a3 g4h2:g c1h6 h2f1:g d1c1 b7b5:g c1d1 c7c5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1e3 b7b5:g a2a4 c7c6:g
+w e2e4:t e7e6 a2a4:g g8h6 d2d3:g d8f6 e4e5:g f8c5 c1e3:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1d2 d4d3:g d2g5 c8h3:g b2b3
+w d2d4:t d7d5 c2c4:t g8f6 c1f4:g f6e4 f2f3:g b7b5 c4c5:g a7a6 b1c3:g
+w e2e4:t g7g6 a2a4:g b7b6 d1h5:g a7a6
+b e2e4 d7d5:g e4d5 c8f5:g f1d3 b8c6:g d3a6 f5d3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6b4 a2a4:g c7c5 b1c3:g b4c2 e1f1:g f5f4 c4a2:g c5c4
+b e2e4 c7c5:t f1d3 d7d5:g d3c4 f7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 h2h4:g h6f5 c4a6:g c6d4 b2b4:g d4c6 d2d4:g f5g3 h4h5:g
+b e2e4 e7e5:t g1f3 g7g5:g f1a6 c7c5:g f3e5 f8h6:g e5c4 h6f8:g d1f3
+b d2d4 e7e5:x c1h6 g7h6:g f2f3 b7b5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c6 g5f6:g f8b4 a2a4:g d8f6 d1d2:g f6e5
+b e2e4 c7c5:t g1e2 b8c6:g e2d4 g8f6:g h2h4 a8b8:g f2f3 c5c4:g h1h2 g7g5:g
+w e2e4:t e7e5 g1f3:t f7f5 a2a4:g f8b4 c2c3:g g8h6 f3e5:g b4e7
+w e2e4:t e7e5 g1f3:t d8h4 c2c4:g d7d5 f1d3:g f8a3 h1g1:g c7c6 e4d5:g c8f5
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 g8h6:g d2d3 d8f6:g a2a3 c6d4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g2g3 f8d6:g d1a4 b8d7:g a4d7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t b1a3 f6e4:g f3e5 d7d6:g a3b1 e4f6:g e5d7 f6d7:g c4d3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8b4 c3b4:g d8e7 a4a5:g e7b4 g2g4:g b4a5 a2a3:g g8f6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g h2h4 h7h5:g c2c3 d8e7:g d1c2 e7d6:g f1d3 a7a5:g b2b4
+w e2e4:t e7e5 g1f3:t f8c5 b2b3:g c5d4 f3d4:g e5d4 f2f4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g c7c6 c2c3:g c6b5 d1b3:g g7g5 b3d5:g
+b e2e4 d7d5:g d1h5 c7c5:g h5d1 b8c6:g a2a3 g8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4f7:g e8f7 h2h4:g f7g6 b1c3:g f8b4 c3d5:g b4a3
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 d7d5:g f1c4 c6d4:g c4b3 c7c6:g c2c3 d5e4:g b3c2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8f6 f2f4:g d7d5 h2h4:g
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 g7g6:g c2c4 h7h5:g b2b4 f8c5:g b4c5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4d3 f6e4:g f3g1 a8b8:g g2g3 e4g3:g d1g4 g3f5:g e1e2 d8f6:g
+w d2d4:t c7c6 c1g5:g e7e5 b2b3:g f8b4 c2c3:g b4a3
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b8c6 f1c4:g e8e7 c4f7:g h7h5 a2a4:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 c2c3:g e7f5 d2d4:g e8e7 c1f4:g c6a5 e1e2:g e5f4
+b d2d4 d7d5:t e2e3 g8h6:g d1f3 h6g8:g f1a6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f7f5 c4d3:g g8h6 h2h3:g
+w e2e4:t b7b5 f2f3:g g8f6 d2d4:g f6d5 g1e2:g c8a6 e2g3:g h7h5 g3e2:g
+b e2e4 e7e5:t f1d3 f7f5:g g2g3 f5e4:g c2c3 b7b5:g c3c4 d7d6:g d1h5 e8d7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 h7h6:g c3e4 e8e7:g c1h6 e7d7:g h6c1 f7f5:g f2f3 a7a5:g
+b e2e4 e7e5:t g1f3 d7d5:g f1b5 e8e7:g e1f1 d5d4:g h2h3 g7g5:g b1c3
+w e2e4:t e7e5 g1f3:t h7h6 f3d4:g a7a6 d1e2:g b8c6 b2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 c4e2:g f6d8 e1f1:g c6b8 f3d4:g a7a5 d1e1:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t f2f3 d8h4:g g2g3 c7c6:g e2e4 c8d7:g
+w d2d4:t g8f6 d1d2:g d7d5 f2f4:g f6g8 e2e3:g e8d7 h2h4:g b8a6 f1e2:g
+w e2e4:t f7f6 c2c4:g d7d6 d1a4:g e8f7 a4d7:g b8d7 e4e5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b8c6 d1e2:g a7a6 f3g5:g
+b e2e4 c7c5:t g1e2 h7h6:g e2c3 d8b6:g f1c4 d7d5:g f2f3
+b e2e4 c7c5:t g2g3 b7b5:g f2f4 f7f5:g
+b d2d4 f7f5:g c1g5 d7d5:g b1d2 b7b5:g c2c4 b8d7:g
+b d2d4 g8f6:t b2b4 e7e5:g c1f4 b8a6:g g1f3 h7h5:g
+b e2e4 e7e5:t d2d3 d8e7:g c1f4 d7d6:g d1h5 e8d7:g c2c4 e5f4:g e1e2 f4f3:g
+b d2d4 f7f5:g e2e4 e7e5:g g1h3 f5e4:g d4e5 h7h6:g f1e2 f8b4:g c2c3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c4c5 a7a5:g a2a3 d8h4:g b1c3 g4f6:g c3b1 f8d6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t f7f6 e1d2:g c7c6 g1f3:g d8d7 d2e3:g d7d4 d1d4:g f6f5 d4d2:g
+w e2e4:t e7e5 g1f3:t b8a6 d2d4:g c7c6 a2a3:g d8e7 f3g5:g b7b6
+w e2e4:t g8h6 c2c3:g h6g8 a2a4:g e7e6
+w e2e4:t e7e5 g1f3:t h7h6 h2h3:g c7c6 f3e5:g d7d5
+b e2e4 d7d5:g d1h5 c8h3:g f1d3 h3f5:g f2f3 d5e4:g
+w e2e4:t f7f5 f2f4:g g8f6 e1e2:g e7e6 b2b4:g
+w e2e4:t e7e5 g1f3:t b8a6 f3e5:g f8b4 d1h5:g b4e7
+w e2e4:t e7e5 g1f3:t d7d6 g2g4:g a7a5 f1g2:g f7f6 c2c4:g b7b5
+w e2e4:t e7e5 g1f3:t b8c6 h2h3:g g8e7 a2a3:g e7d5 f3e5:g f8a3 c2c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f6 c4b5:g e8f7 d2d3:g a8b8 a2a3:g f8d6 b5c4:g f7f8
+b e2e4 e7e5:t c2c3 e8e7:g b1a3 g8f6:g g1e2 h8g8:g a3c2 c7c6:g h2h3
+w e2e4:t e7e5 g1f3:t f8d6 g2g3:g f7f6 f1c4:g g7g6 c2c3:g d6b4 c4a6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t a7a6 c2c3:g g7g6 a3b4:g f8h6 a1a6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g f7f5 c4a6:g c6e7 d2d4:g f5e4 b1c3:g b7b6 b4c5:g e4e3 a6f1:g
+w d2d4:t d7d5 c2c4:t g8f6 d1a4:g c7c6 a4a7:g b8a6 e2e4:g a6c5 a7a8:g f6e4
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g e1e2 g7g5:g b1a3 c8g4:g g1f3 f8c5:g f4g5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g h1g1 c6d4:g f3d4 h7h6:g c1h6 h8h6:g h2h3 h6h3:g f2f4 e7h4:g
+b d2d4 g8f6:t c2c4 e7e5:g c1g5 d7d6:g b1c3 b8a6:g f2f3
+w e2e4:t d7d6 e4e5:g g8f6 h2h3:g c8f5 e5e6:g f5d3 b2b4:g
+b e2e4 c7c5:t b1c3 g7g5:g e4e5 d7d6:g g1e2 d6d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t e1g1 d8e7:g b5e2 h7h5:g e2c4 h8h6:g c4a6 e7d6:g f3g5 b7a6:g g2g4
+w e2e4:t e7e5 b1c3:g f8c5 f1d3:g c5d4 h2h4:g d4b6 e1f1:g b6f2 d1e1:g
+b e2e4 c7c5:t g1f3 d7d6:t e4e5 c8e6:g g2g4 b8c6:g f1e2 a7a5:g e5d6
+b e2e4 c7c5:t d2d4 c5d4:t g2g4 g8f6:g a2a3 e7e6:g
+w e2e4:t b7b6 g2g3:g h7h6 a2a4:g c7c5 c2c4:g h6h5 d1h5:g
+b e2e4 e7e5:t d1h5 d8f6:g d2d3 f6d8:g c1d2 b8c6:g d3d4 g8h6:g f1c4 c6a5:g
+w d2d4:t d7d5 c2c4:g g8h6 g2g3:g d8d6
+w e2e4:t e7e5 g1f3:t g8e7 d2d3:g b8a6 c2c3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t g8e7 e1g1:g c8f5 f3e5:g e7g6 c4b5:g f5d7
+w d2d4:t d7d5 c2c4:t g7g6 c1h6:g c8g4 d1b3:g
+b e2e4 e7e5:t g1f3 d8f6:g h1g1 f6f3:g f1e2 f7f5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t d8a5 a2a4:g g7g5 d1f3:g a5a4 a1a2:g a4e4
+b e2e4 e7e5:t g1f3 g8f6:t f1d3 b8c6:g b1c3 h7h5:g e1e2 c6d4:g e2e3 d4b5:g g2g3
+b d2d4 f7f5:g e2e4 f5e4:t d1h5 g7g6:g h5h7 b8c6:g f2f3 e7e5:g c1d2 e4e3:g h7h8 e3d2:g e1e2
+b e2e4 c7c5:t g1e2 c5c4:g e2c3 g7g5:g c3d5 h7h5:g d5f6 e7f6:g
+b e2e4 e7e5:t d1f3 h7h5:g b1c3 g7g5:g f3f7
+b d2d4 g8f6:t c1f4 e7e6:g f4d2 f8c5:g h2h4 e6e5:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 d7d5:g e5d7 e8d7:g d1g4 f7f5:g d2d4 d8f6:g g4g3 d7e7:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 g7g5:g f2f3 f7f5:g f1c4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d5c4 f2f4:g f8c5 g1f3:g
+w e2e4:t e7e5 h2h4:g f8c5 f2f4:g c5g1 f1d3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 b8c6:g b2b3 f7f6:g e2e3 f8d6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t e7e6 b2b4:g g7g6 e1d2:g d8h4
+b e2e4 e7e5:t g1f3 d7d5:g f1d3 f7f6:g d3c4 f8d6:g a2a4 b8d7:g g2g3 h7h6:g d2d3 f6f5:g
+b e2e4 e7e5:t g1f3 d7d5:g f1b5 c8d7:g b5c4 h7h6:g h2h4 a7a6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t b8a6 e4e5:g g8f6 h1g1:g a6c5 b1a3:g f6g4 e1e2:g d8e7 h2h4:g
+w e2e4:t e7e5 g1f3:t b7b6 d2d3:g a7a5 f3h4:g g8e7
+w d2d4:t d7d5 c2c4:t b7b6 g2g3:g e7e5 h2h4:g g8e7 c1e3:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t f8c5 b1a3:g g8e7 f3d4:g c6e5 d1e2:g h7h5
+w e2e4:t e7e5 g1f3:t d8e7 d2d4:g a7a5 f3e5:g c7c6 h2h4:g f7f5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 f1e2:g b7b6 c3d4:g g7g5 c1e3:g c6d4 d1c2:g h7h5 a2a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 c4f7:g e8e7 d2d4:g e7f7 f3e5:g f7e6
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 f7f6:g c2c4 g8h6:g h2h3 b7b6:g f3e5 f8c5:g d1f3
+b d2d4 g8f6:t c1d2 b8c6:g b1c3 c6e5:g f2f4
+w d2d4:t d7d5 c2c4:t b8c6 a2a4:g d8d7 e1d2:g
+w d2d4:t g7g6 a2a4:g e7e6 c1f4:g f8h6
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 b7b5:g f1b5 b8c6:g h1f1 g8h6:g c3b1 h6g4:g f3g1 c8e6:g g1f3
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 a7a5:g a2a3 d8d7:g a3a4 d7a4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h6 d1e2:g e7e6 d4d5:g e8d7 d5d6:g d8h4 d6c7:g h4h3 b2b4:g b8c6
+w e2e4:t b8c6 g1f3:g b7b5 f1b5:g f7f6 b2b3:g c6e5
+b e2e4 e7e5:t b2b3 f7f6:g d1h5 e8e7:g f2f3
+b e2e4 c7c5:t f1d3 d7d6:g d1e2 g7g5:g
+w e2e4:t b7b5 f2f4:g e7e5 g1h3:g f7f5 b2b4:g b8c6 f4e5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1e2 f7f6:g h2h3 g7g5:g b1d2 h7h5:g
+b e2e4 c7c5:t b1c3 g7g5:g c3d5 h7h6:g d5b4
+b e2e4 e7e5:t b1c3 b7b5:g c3e2 c7c6:g d2d4 d8e7:g c1g5 e7g5:g d1c1 g8f6:g
+w d2d4:t d7d5 c2c4:t e7e6 e2e4:g f7f5 d1h5:g
+b e2e4 e7e5:t b2b3 e8e7:g d2d4 a7a5:g c1e3 e7f6:g b1a3 a8a6:g f1a6 h7h5:g a1c1
+w e2e4:t c7c5 d2d3:g b8c6 e4e5:g a8b8 d1d2:g a7a5 d3d4:g c6d4 d2d4:g
+w e2e4:t c7c5 b2b4:g b8c6 b4c5:g c6b4 e1e2:g a7a5 g2g4:g b4a2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8b4 b1c3:g f6e4 e1g1:g b4a5 c4f7:g e8e7 c3e4:g e7f8
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b7b5 d1b1:g b5c4 h2h3:g e8e7 c3b5:g b8c6 b1f5:g c6e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3e5:g f8c5 b2b4:g c6b8 e5d7:g f6d5 d7f8:g c7c6 c4d5:g c5d6
+w e2e4:t e7e5 g1f3:g f8d6 b1a3:g d6c5
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 b8a6:g e4d5 c8g4:g d1g4 d8h4:g e1d1
+b e2e4 e7e5:t f1b5 d8h4:g e1e2 h4f2:g e2f2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1h6 g7h6:g c4c5 f6h5:g f2f3 h5f4:g c3d5
+b e2e4 e7e5:t d1f3 g8f6:g f1b5 f8c5:g b5d3
+b d2d4 g8f6:t c2c4 e7e5:g d1c2 f8b4:g c2c3 b4c3:g b2c3 g7g5:g b1a3
+w e2e4:t e7e5 f2f4:x d8h4 g2g3:g b8c6 d1f3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t e8d7 g1f3:g d8c7 f1b5:g d7d8 c2c4:g h7h5 a1a2:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g b1a3 f6d7:g d1h5 e8e7:g a3b1 c7c6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 b2b4:g d8h4 c1f4:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 e1e2:g g8e7 c2c3:g c6d4
+w e2e4:t e7e5 b2b4:g g7g5 c2c4:g h7h6 g1f3:g d8f6 h2h4:g b7b5 d1a4:g
+w e2e4:t c7c5 b2b4:g e7e5 f1d3:g g8h6
+w e2e4:t e7e5 g1f3:g f7f6 h2h4:g f6f5 e1e2:g f8c5 e4f5:g
+w e2e4:t a7a5 d1g4:g a5a4 g4g7:g e7e6
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 a7a5:g h5f7 e8f7:g f1c4 f7e8:g c1e3 g8f6:g c4f7 e8f7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8c5 d2d3:g d8g5 c1d2:g g5h4 f3h4:g c5d4 c2c3:g d7d5 e4d5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b8c6 d1h5:g a7a5 g1h3:g c6d4
+b e2e4 c7c5:t f1b5 e7e5:g d1f3 f7f5:g b5a6 f8d6:g f3d1 d6c7:g a2a4
+w e2e4:t e7e5 f2f4:x a7a6 g2g4:g f8d6 f1h3:g d8h4 e1f1:g
+b e2e4 e7e5:t f1c4 b8a6:g d2d4 f8b4:g c2c3 a6c5:g c4b3 b7b5:g d1e2 e5d4:g
+b d2d4 d7d5:t c2c4 e7e5:g f2f4 e5d4:g c4d5 d8h4:g e1d2 h4g3:g h2h3 h7h5:g d1a4 c8d7:g a4a3
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8g4 f2f4:g c4c3 b2c3:g b8c6 g1f3:g c6d4 f1b5:g d4b5 f3d4:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t e2e3 c7c5:g f2f4 c8h3:g g1e2 d8f6:g e2g1 f6f4:g
+b d2d4 g8f6:t c2c4 c7c5:g g1f3 f6g8:g f3e5 a7a5:g e5d3 a8a6:g
+w e2e4:t e7e5 f2f4:g a7a6 c2c4:g f8c5 d2d4:g e8e7 c1d2:g f7f6 b1a3:g c5d6
+b e2e4 e7e5:t g1f3 d8g5:g f3h4 g5e3:g f1e2 h7h6:g b2b3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b5a4 d7d6:g f3g5 h7h5:g h1g1 d8e7:g d1h5 e8d7:g h2h3 d7d8:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g b8a6 g2g4:g a6c5 b2b4:g c5e6 c4e6:g c7c6 d1a4:g f8e7 e6f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 b7c6:g f3g1 f6g8:g f2f4 e8e7:g e1e2 a7a5:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 g7g5:g e5c6 d7d5:g f1e2 d8d6:g c2c3
+b d2d4 d7d5:t g2g4 g8h6:g f2f3 b8c6:g h2h4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f8e7:g d1d3 e7c5:g c4d5 c7c6:g h2h3 c5f2:g e1f2 c8f5:g e5e6
+b d2d4 d7d5:t c1d2 c7c6:g d2g5 c6c5:g g5f6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d7d6 c4b5:g c7c6 b2b4:g d8c7 b1a3:g a7a5
+w e2e4:t c7c5 a2a4:g g7g6 c2c4:g e7e6 h2h3:g g6g5 b2b4:g a7a5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d1f3 b8c6:g d5c6 d8h4:g g2g3 h4g3:g e1e2
+b d2d4 d7d5:t c1g5 g8h6:g g5f6 a7a5:g b1c3 h6g4:g c3d5 e7e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 f3e5:g d8h4 b2b4:g h4h5
+w e2e4:t c7c5 d2d4:g g8f6 d1h5:g f6g4 c1e3:g a7a6 f1b5:g a8a7
+b e2e4 c7c5:t f1d3 d8c7:g f2f3 c7c6:g e1e2 e7e6:g
+w e2e4:t e7e5 b1c3:t g8f6 g2g4:g f8b4 c3b5:g b8c6 h2h3:g d7d5 b5c7:g e8f8 f1b5:g b4c3
+w e2e4:t c7c6 b1c3:g b7b6 d1g4:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b5 c4f7:g e8f7 g2g3:g c6d4 c2c3:g f7e7 f3d4:g g8f6
+w d2d4:t d7d5 c2c4:t c7c5 d1a4:g b8c6 b1d2:g g8h6 c4d5:g c8h3
+b e2e4 c7c5:t a2a4 b8a6:g f1b5 a8b8:g d2d4 g8f6:g g1h3 e7e6:g b1a3 g7g5:g
+w e2e4:t c7c6 d1h5:g d7d5 b2b4:g c8g4 d2d3:g
+b d2d4 d7d5:t c2c4 e7e5:g c4c5 e5d4:g c1d2 b8c6:g d1a4 g7g5:g d2g5 g8f6:g
+b d2d4 g8f6:t h2h3 g7g6:g f2f4 g6g5:g
+w e2e4:t e7e5 f2f4:x e8e7 g1f3:g b7b6 c2c4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8h4 d1d7:g e8d7 c4b3:g b8c6 b3e6:g f7e6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d3:g h7h6 b1d2:g c6b4 a1b1:g
+b d2d4 g8f6:t h2h4 f6d5:g b1d2 h7h5:g g1f3 h8h7:g
+w e2e4:t e7e5 g1f3:t a7a6 b2b4:g h7h5 c2c4:g d7d6 g2g4:g c8g4 c1a3:g
+w e2e4:t e7e5 g1f3:t g8e7 c2c4:g g7g5 f3g1:g f8g7 g2g3:g a7a6 g1e2:g f7f5 d1a4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4f7 e8e7:g f7b3 f6g8:g h1f1
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1c4 d7d6:g c3d5 e7e5:g c2c3
+b d2d4 d7d5:t c2c4 e7e6:t g1h3 f7f5:g d1b3 f8e7:g g2g4 e7c5:g b3b7 g8f6:g e2e3
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 f8b4:g h4h5 g7g6:g e4d5 b4c3:g f1b5
+w e2e4:t e7e5 f2f4:g h7h5 a2a3:g e8e7 b1c3:g g8h6 c3d5:g e7e6 d5c7:g
+b e2e4 c7c5:t d2d4 c5d4:t c1f4 h7h5:g d1d2 a7a6:g d2d1 d7d5:g
+w e2e4:t d7d5 h2h4:g b7b6 a2a4:g e7e5
+b e2e4 e7e5:t h2h3 d8h4:g b2b4 f8b4:g c1a3 h4f2:g e1f2 b4c5:g d2d4 f7f6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c2c3 f6e4:g c4e2 h7h5:g f3g5
+b d2d4 e7e5:x d4e5 b8c6:t d1d6 c6d4:g d6f8 e8f8:g
+w e2e4:t c7c6 g1h3:g d8c7 f1e2:g c7f4 e2c4:g f4e3 d2e3:g b8a6 d1d7:g c8d7
+b e2e4 d7d5:g e4d5 g8f6:t b2b3 c8d7:g h2h3 d7g4:g h3g4 h8g8:g d5d6 f6g4:g
+b d2d4 e7e5:x d4e5 d8h4:g d1d5 f8d6:g d5e6 h4e7:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 f2f3:g f7f6 c1a3:g f6f5
+b e2e4 e7e5:t c2c3 f8c5:g c3c4 c5d6:g d2d4 d6a3:g f2f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 c4f7:g e8e7 b2b4:g h6f7 a2a4:g a7a6 e1g1:g e7e6
+w e2e4:t f7f6 d1g4:g d7d6 f2f4:g c8f5 g4g6:g h7g6 f1a6:g d6d5 d2d4:g b7a6
+b d2d4 d7d5:t d1d2 f7f5:g b1c3 g7g5:g e2e4 e7e5:g g1h3 c8d7:g a2a4
+b e2e4 d7d5:g e4d5 g8f6:t g2g3 e7e5:g b1c3 a7a6:g c3a4
+w e2e4:t g8h6 f2f4:g e7e6 a2a4:g b8c6 d1h5:g c6e5 d2d3:g f8b4 c1d2:g
+b e2e4 d7d5:g e4d5 c7c5:g f1d3 f7f5:g d5d6
+b e2e4 c7c5:t g1f3 b8c6:g f1e2 h7h5:g g2g3 c5c4:g b1c3 a8b8:g h1g1 c6e5:g
+b e2e4 e7e5:t g1e2 f8b4:g e2d4 e8f8:g h2h4 b4d2:g
+b e2e4 e7e5:t f1c4 c7c5:g g1f3 f7f6:g b1a3 f6f5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t g7g6 c4e6:g b8c6 g2g3:g
+b e2e4 e7e5:t g2g4 g7g5:g b1c3 f7f5:g f1a6 f8a3:g d1f3 d7d5:g f3f5 a3b2:g
+b d2d4 d7d5:t c2c4 e7e6:t b2b4 d8d7:g e1d2 h7h5:g g1h3 e6e5:g d4e5 d5d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 a2a3:g d8f6 c2c3:g c6e7 c4d5:g
+w e2e4:t e7e5 g1f3:t c7c6 f1a6:g f8c5 a6b7:g g8e7 g2g4:g e7g8 b2b4:g g8h6
+w d2d4:t d7d5 c2c4:t c8f5 c1d2:g d5c4 d1a4:g d8d7 f2f3:g
+w e2e4:t e7e5 b1c3:t g8f6 d1g4:g f6g4 c3d5:g g7g6 d2d3:g c7c5 a2a4:g
+w e2e4:t g8h6 g1f3:g e7e6 d2d3:g d8h4 h2h3:g h4f4 d1d2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g e7e6 c1g5:g f8c5 h2h3:g b7b6 d1d4:g g8e7 d4a4:g e6e5 g1e2:g e7d5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 b1d2:g g7g6 d4d5:g g6g5 a2a3:g b4f8 h2h4:g b7b5
+b d2d4 d7d5:t a2a4 e7e5:g e2e3 d8g5:g f1d3 a7a5:g d3b5 c7c6:g b1a3 g5g3:g
+w e2e4:t c7c5 b2b4:g g8f6 f2f4:g f6e4 h2h4:g e4g3 b1c3:g g3e4
+b e2e4 e7e5:t g1f3 d7d5:g f1e2 d8f6:g h2h4 h7h6:g f3g1 f6h4:g e2f3 c8f5:g f3h5 h4h1:g e4d5
+w d2d4:t d7d5 c2c4:t c7c5 d4c5:g b8c6 d1d3:g d8d6 d3h3:g d6h6 c1g5:g c8h3 g2h3:g c6d8
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d4d3 c4d3:g c6d4 f3h4:g d4f3
+w e2e4:t g7g6 g2g3:g d7d5 d1f3:g e7e5 f3f7:g e8f7
+b d2d4 g8f6:t c2c3 d7d5:g a2a3 e7e6:g g1h3 b7b5:g
+w e2e4:t b7b6 f1d3:g c7c5 h2h4:g g8h6 e1f1:g c8a6
+w e2e4:t e7e5 g1f3:t g8e7 d2d4:g a7a6 c1f4:g e5f4 f1a6:g e7g6 f3e5:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 h7h5:g c1h6 d8h4:g b1d2
+w e2e4:t b8c6 g1f3:g c6e5 f3e5:g f7f6 d1h5:g g7g6 e5d7:g e7e5
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 g7g6:g b1a3 d7d5:g
+w e2e4:t c7c6 d2d4:g d8a5 b2b4:g f7f6 h2h3:g b7b5 f1d3:g a5b4
+b e2e4 c7c5:t e4e5 b7b5:g d2d3 e7e6:g c1e3
+w e2e4:t c7c5 d2d4:g b7b6 c1e3:g d7d5 g1f3:g b8a6 f1b5:g
+w e2e4:t e7e5 g1f3:t g8f6 f3g1:g f6e4 c2c4:g d7d5 b2b4:g c8d7 e1e2:g
+w e2e4:t b7b6 d2d4:g a7a5 e4e5:g g8f6 g1h3:g c8a6 e5f6:g d7d6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t d8d7 b2b4:g d7d6 a2a3:g b7b6 g5f6:g h7h5 c3b1:g c8b7 g2g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 d2d4:g f7f5 f3d2:g f8a3 b1a3:g d8g5
+w e2e4:t e7e5 g1f3:t d8h4 c2c4:g h4g4 h1g1:g g4g3 d2d4:g c7c6 e1d2:g
+w e2e4:t g7g5 h2h4:g e7e5 b2b4:g b7b5 f2f4:g
+b e2e4 d7d5:g f1b5 b8d7:g b1c3 g7g5:g d1f3 d5e4:g
+w e2e4:t c7c5 d2d4:t c5d4 a2a4:g g8h6 b1a3:g h6g8 c1f4:g d7d6 f1c4:g h7h5 f4g3:g e7e6
+w e2e4:t e7e5 c2c3:g g8h6 a2a3:g f8d6 g1e2:g b7b5 g2g3:g d6a3
+b e2e4 e7e5:t f1b5 f8b4:g b5a6 g8f6:g f2f4
+b d2d4 d7d5:t f2f4 c7c6:g c1e3 e8d7:g h2h4 d7e8:g e1f2 c8g4:g
+w d2d4:t d7d5 e2e4:x b8a6 e1d2:g c7c5 f1b5:g c8d7 d1e1:g f7f6 d2e2:g
+b d2d4 g8f6:t c2c4 b7b5:g b2b3 b8c6:g c4c5 c6d4:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t c7c6 d2d4:g d7d6 h2h4:g f8e7 f3e5:g f7f5
+w e2e4:t e7e5 h2h4:g a7a6 g2g3:g f7f5
+w d2d4:t d7d5 c2c4:t c8e6 g1f3:g e6g4 c1d2:g g8h6 h2h3:g g4h5 f3h4:g d8c8 a2a3:g d5c4
+w e2e4:t c7c5 f1d3:g g7g5 d1h5:g c5c4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t h7h6 c1f4:g h6h5 f4h6:g c8f5 e2e3:g d8c8 b2b4:g f5e6 d1c1:g f8b4
+w e2e4:t c7c6 f1e2:g c6c5 c2c4:g a7a6 a2a4:g d7d6 d1c2:g e7e6 c2c3:g d8h4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 c4d5:g g8f6 f3g1:g g7g5 d5f7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8a3 c4g8:g d8h4 f3d2:g g7g6 g8f7:g e8f7
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8d7 f3d4:g g7g6 c4b3:g d8c8 d2d3:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h5 f3g1:g f8b4 c4e6:g d8g5 d1h5:g a7a5 e6f7:g
+b d2d4 g8f6:t g1h3 h8g8:g c1f4 e7e6:g f4d6
+b d2d4 e7e5:x d4e5 d7d6:t f2f4 a7a6:g b2b3 d8e7:g c1e3 c7c6:g e3d4 d6d5:g
+b e2e4 c7c5:t b1c3 c5c4:g g1f3 a7a5:g d2d4
+w e2e4:t h7h6 f2f4:g d7d5 f1b5:g c7c6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 f7f6:g a2a3 b7b5:g h2h4 g4f2:g e5f6 f2d3:g e2d3 c7c5:g f4h6
+b e2e4 e7e5:t d1g4 d8f6:g f2f4 d7d6:g g4g3 f6g5:g g3g5 h7h6:g f1d3
+w e2e4:t e7e5 g1f3:t c7c5 g2g3:g b8a6 a2a4:g a6b4
+w e2e4:t e7e5 g1f3:t f8a3 b1c3:g c7c6 f1e2:g g8e7
+b d2d4 g8f6:t c2c4 c7c5:g e1d2 d8a5:g d2e3 a5a3:g d1b3 a3b3:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 c7c5:g h2h3 h7h5:g e1f1 b8c6:g c2c3 f6d5:g c4d3 d5f4:g d3h7
+b e2e4 e7e5:t d1g4 b8c6:g f1d3 f7f5:g
+w d2d4:t d7d5 e2e4:x a7a5 g2g4:g d5e4 f1b5:g b8c6 b5c6:g
+w e2e4:t e7e5 g1f3:t f7f6 d2d4:g g8e7 d1e2:g e7d5 b2b4:g
+b d2d4 f7f5:g e2e4 f5e4:t c1f4 g7g6:g f4e3 e8f7:g
+b e2e4 e7e5:t h2h4 f8e7:g c2c3 b7b5:g h1h3 g7g5:g d1b3 c7c5:g g1e2 f7f5:g h3e3
+w e2e4:t c7c6 g1f3:g d7d5 h2h4:g c6c5 e4d5:g c8h3 d1e2:g f7f5 c2c4:g
+w e2e4:t c7c5 d2d4:t g7g5 h2h4:g b7b5 h1h3:g b8a6 a2a4:g f7f6 c1g5:g
+b d2d4 g8f6:t c1h6 g7h6:g a2a4 a7a6:g b1d2 c7c5:g d4c5 d7d6:g a1a3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d7d5 h2h4:g g7g5 a2a4:g d5e4 g2g3:g
+b e2e4 c7c5:t d2d4 c5d4:t c1e3 d8a5:g e3d2 g8f6:g c2c4 d7d5:g g1f3 a5d2:g d1d2
+b d2d4 e7e5:x d4e5 b8c6:t c2c4 f7f5:g h2h4 g8f6:g h1h3 f8b4:g d1d2 e8f8:g
+b e2e4 c7c5:t d1h5 b7b6:g e1d1 g7g5:g h5g5 g8f6:g a2a3 d7d5:g b2b3 b6b5:g
+w e2e4:t e7e5 g1f3:t d7d5 a2a4:g b8d7 f3d4:g g7g6 d2d3:g d5e4 c1g5:g e4d3 g5f6:g
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 d8e7:g b1c3 e7e5:g c3d5
+w e2e4:t f7f5 e4f5:g e7e5 c2c4:g h7h6 g2g4:g c7c5 d2d3:g b8a6 c1d2:g
+b e2e4 e7e5:t f1c4 f8b4:g g2g3 a7a5:g d1f3
+b e2e4 e7e5:t d1f3 d7d5:g b2b3 c8f5:g h2h3 d8f6:g c1b2 a7a5:g
+b d2d4 g8f6:t c2c4 c7c5:g c1e3 e7e5:g f2f3 g7g5:g
+b d2d4 d7d5:t h2h3 c8g4:g c1e3 a7a6:g d1d3
+b e2e4 e7e5:t f1b5 f8b4:g b1a3 g7g5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8a3 h2h4:g b8a6 b2a3:g a6c5
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 d7d5:g e4d5 d8d5:g h1g1 g8h6:g e2f1 a7a5:g
+w e2e4:t e7e6 c2c3:g h7h5 b2b4:g b7b6 d2d4:g f7f6 e4e5:g
+w e2e4:t e7e5 g1f3:t d7d6 f3e5:g h7h6 f1c4:g b7b6 c4e6:g
+w e2e4:t c7c6 b1c3:g d7d6 d2d4:g e7e5 c3b1:g g8f6 c2c3:g
+b d2d4 g8f6:t c2c4 e7e5:g e2e4 a7a6:g g1h3 h7h5:g f1d3 d8e7:g c1g5 e7b4:g d1d2 b8c6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t d8d4 f1c4:g d4g1 c4f1:g f6d7 d1d7:g
+b e2e4 c7c5:t f1b5 g8f6:g g1f3 f6g4:g f3g1 b8a6:g b5a6 h8g8:g a2a4 d8c7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3d4 d8g5:g d4f5 c7c6:g f5d4 f7f6:g d1h5 e8d8:g h5g4 g7g6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b5 a2a4:g c8g4 e1d2:g
+b d2d4 g8f6:t c2c4 e7e5:g g1h3 f6h5:g d1d2 e5d4:g f2f4 g7g5:g d2e3 d4e3:g f4g5
+w e2e4:t e7e5 g1f3:t g7g6 h1g1:g g8h6 c2c4:g f7f6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 g2g4:g f6h5 f1c4:g b8d7
+w e2e4:t f7f6 d1h5:g g7g6 h5g6:g h7g6 f1b5:g e7e5 b5c4:g f6f5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 b8a6:g a1b1 b7b5:g f1b5 c7c6:g c1h6 e7e5:g d4e5 g7g6:g b2b4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t c2c3 a7a6:g b1a3 f8d6:g b5c6 d8f6:g f3e5 f6e6:g e1e2 e6e5:g
+w e2e4:t a7a6 d2d4:g d7d5 f1b5:g b8c6 g1h3:g d5e4 h1g1:g d8d4 b5e2:g
+w d2d4:t d7d5 c2c4:t g8f6 c4d5:g c8e6 f2f4:g
+w e2e4:t e7e5 g1f3:t f8c5 h2h4:g d8g5 f3d4:g g5e3 f2e3:g
+w e2e4:t a7a6 b1c3:g b7b5 h2h4:g g8f6 d2d4:g f6d5 d1e2:g d5f4 e2e3:g
+b e2e4 e7e5:t g1h3 f8e7:g f1b5 h7h6:g c2c3 e7f6:g b5c4 a7a5:g c4e2
+w e2e4:t e7e5 g1f3:t d8h4 d2d4:g h4g5 c2c4:g g5h5
+w e2e4:t e7e5 d2d4:t e5d4 b2b4:g f8c5 b1c3:g c5b4 a2a3:g
+b e2e4 c7c5:t f1c4 g8h6:g b1c3 h8g8:g c3a4 g7g5:g a4c3 a7a6:g f2f3
+w e2e4:t e7e5 d2d4:t e5d4 b1c3:g g8h6 e1e2:g f8c5 e4e5:g d8e7
+w e2e4:t e7e5 d1e2:g d7d6 f2f4:g d8d7 g2g4:g
+b d2d4 d7d5:t d1d3 b8a6:g c1h6 f7f6:g g1h3 g7h6:g b1d2 c8d7:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 d1d4:g e7e5 d4d5:g c7b6 d5f7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f5e4 c4f7:g e8f7 f3e5:g f7e7 e5g6:g e7f7 h2h4:g
+w e2e4:t g8h6 b1a3:g h6g4 a3c4:g b7b6 c4d6:g c7d6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g2g3 d7d5:g g1f3 f7f5:g c1g5 e7e5:g
+b e2e4 d7d5:g e4d5 g8f6:t d1e2 g7g5:g e2e7 f8e7:g g1f3
+w d2d4:t b7b6 c2c3:g b6b5 h2h4:g c7c5 c3c4:g b8c6 c1f4:g
+w e2e4:t e7e5 g1f3:t g8h6 c2c4:g b8a6 d2d4:g f8d6 d1e2:g a6c5 f3e5:g e8g8
+b e2e4 e7e5:t b2b4 e8e7:g d1f3 f7f6:g f1a6
+b d2d4 e7e5:x d4e5 d7d6:t c2c4 c8e6:g d1d3 e6c4:g b2b4
+b e2e4 e7e5:t g1f3 b8c6:t f1d3 f7f5:g b2b4 b7b5:g c2c4 c6b4:g f3d4 b5c4:g d4e6 a7a5:g d1h5
+w e2e4:t d7d6 f1c4:g d8d7 g2g4:g g7g5 g1f3:g e7e6 b1c3:g
+w e2e4:t a7a6 g2g3:g g8f6 g1h3:g h8g8 a2a4:g d7d5
+b e2e4 d7d5:g f1e2 d5e4:g e2f3 c7c5:g d1e2 e8d7:g e2c4 d7c6:g c4e6 f7e6:g b1a3
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d5d6 c7d6:g f1c4 h7h5:g f3g5 d8g5:g c4b3 b8c6:g b3a4 g5g2:g d2d3
+w e2e4:t e7e6 h2h4:g d8h4 f1b5:g h4f2 e1f2:g e8d8 b5c6:g a7a6 d1f3:g
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 c7c5:g f3d4 g7g5:g f2f3 b7a6:g e1f1
+w d2d4:t b7b6 a2a4:g e7e6 b2b4:g c7c6 c1b2:g b8a6
+w e2e4:t e7e6 f1d3:g f8e7 g1f3:g d7d6 d3e2:g f7f5 f3g5:g e7g5 c2c4:g g5h6
+b e2e4 c7c5:t g2g4 g7g5:g f2f4 e7e6:g f1e2 g5f4:g b2b4 f7f6:g g1f3 b7b6:g c1a3
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t c3d5 h7h5:g d5e7 c6b4:g h2h3 f6h7:g
+b e2e4 e7e5:t g1f3 g8f6:t f1d3 c7c6:g a2a4 f8d6:g a1a3 d6e7:g a4a5
+w e2e4:t c7c6 d2d4:g e7e6 d1e2:g d8f6
+b e2e4 e7e5:t c2c4 h7h6:g g1e2 g8e7:g g2g4 b7b5:g c4b5 a7a5:g e2g1
+w e2e4:t g7g6 d2d4:g c7c6 f2f4:g g8f6 d1d3:g c6c5 d4c5:g f6d5
+b e2e4 e7e5:t d1f3 g7g5:g a2a3 h7h5:g f3f6 b7b5:g
+w e2e4:t e7e5 g1f3:t f7f6 f1c4:g h7h6 b1c3:g b8c6
+w e2e4:t e7e5 g1f3:t h7h6 c2c3:g d7d6 e1e2:g b8c6 a2a4:g
+b e2e4 c7c5:t d2d4 f7f5:g c1d2 e7e5:g g1f3 g8h6:g f1d3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8d7 d1e2:g d8f6 e1f1:g f6h6 f3g1:g h6g5 g1h3:g a7a6
+w e2e4:t g8h6 f2f4:g d7d6 d1h5:g b8a6 g2g4:g c8g4
+w e2e4:t e7e5 a2a4:g h7h5 d1h5:g b8a6 h5h8:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 f3g5:g c7c5 f1d3:g d7d5
+w d2d4:t d7d6 g1f3:g h7h6 d1d3:g d6d5 d3e4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 g7g5:g f3g5 f8g7:g a2a4 f6g8:g c6d5 a7a5:g e1g1 h7h5:g g5e6
+b d2d4 e7e5:x g2g3 f8c5:g e2e3 g8f6:g f1g2
+b e2e4 e7e5:t h2h3 d8f6:g f2f4 e5f4:g b1c3 c7c6:g d1e2 h7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g c5d4 c4e6:g d8h4 e6f7:g e8e7
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 c4d5:g g8f6 d1e2:g f6d5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6e7 b1d2:g b7b5 a2a3:g a8b8 d4d5:g e7f5 a1a2:g d7d6 f3h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 f3h4:g b7b5 g2g4:g c8a6 c4f7:g e8e7
+w d2d4:t g8f6 b1d2:g g7g5 f2f4:g f6h5 f4g5:g h5f6
+w e2e4:t e7e5 f2f4:x b7b5 f4e5:g a7a6 f1b5:g g8e7 c2c3:g e7g6 d1h5:g d8e7
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t f1c4 c8h3:g b1d2 c7c6:g
+w e2e4:t e7e5 f2f4:g f7f5 g1f3:g f8b4 f3g5:g d8f6 e4f5:g e5f4 f1b5:g f6g6
+b e2e4 e7e5:t d2d3 d7d5:g e4d5 d8d6:g d3d4 a7a5:g a2a4 f7f6:g
+w e2e4:t g7g5 d2d4:g f7f6 d1e2:g d7d6 e2d1:g e8f7 f1c4:g e7e6 c4d5:g h7h6
+b d2d4 f7f5:g d4d5 g7g6:g b1d2 e7e6:g e2e4 e8e7:g g1h3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 a1a3:g b8a6 g2g4:g
+b d2d4 d7d5:t c2c4 e7e5:g e2e3 d5c4:g f1d3 f8b4:g c1d2 d8d4:g g2g4
+w e2e4:t b8c6 d2d4:g g8h6 c1g5:g c6e5 c2c4:g
+b d2d4 e7e5:x d4d5 b8c6:g f2f3 f8d6:g b1c3 d6c5:g b2b3 c5g1:g c1e3 h7h6:g d1d3
+w d2d4:t d7d5 c2c4:t d5c4 d1b3:g h7h5 d4d5:g c8e6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6e7 b2b4:g a8b8 f3d4:g g8h6 c1b2:g h8g8 d4c2:g d7d6 c2e3:g b7b6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 e4e5:g d7d5 e5e6:g g7g6 d1a4:g c8d7 f1d3:g f8h6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b8a6 d1g4:g a8b8 f1c4:g c8g4 e3e4:g
+w e2e4:t f7f5 a2a4:g g8h6 d1h5:g h6f7 h5g5:g a7a5 g5f6:g f5e4 f6b6:g
+b e2e4 c7c5:t d2d4 c5d4:t c1e3 d7d5:g g1h3 b8a6:g b1c3
+w e2e4:t d7d6 h2h4:g c7c6 b2b4:g f7f6 d1h5:g e8d7 b1a3:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d2d4 d8e7:g h2h3 f6d5:g f3g1 d5e3:g c3d5 e7b4:g c2c3 e3d5:g
+w e2e4:t f7f6 a2a3:g g8h6 c2c4:g b8a6 b1c3:g b7b6 h2h4:g c7c6 h1h3:g h6f5
+w e2e4:t b7b6 a2a4:g c7c5 f2f4:g g8f6 g2g3:g c8a6 g1e2:g f6e4 c2c4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b8c6 g2g4:g c4c3 b2c3:g h7h5 g1h3:g f7f5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d2d3 f8e7:g c4c5 e6d5:g c1g5 f6d7:g d1a4 e8g8:g g5h4
+w e2e4:t g8f6 a2a4:g h7h6 f1d3:g b8c6 d3f1:g c6a5 f1b5:g
+w d2d4:t h7h5 b2b4:g d7d6 a2a3:g d8d7
+b d2d4 d7d5:t g1f3 f7f5:g d1d2 e8d7:g c2c4 b8c6:g f3e5 d7d6:g b1c3
+w e2e4:t b7b5 f1b5:g e7e6 g1h3:g f8e7 b2b4:g c7c6 f2f3:g d8c7 b5f1:g g7g6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g d8g5 g1f3:g g5c1 h2h3:g c1b1 d1b1:g f8d6
+b d2d4 d7d5:t c2c4 g7g6:g e2e3 a7a5:g f2f4 a8a7:g d1d2
+b e2e4 e7e5:t b1c3 g8f6:t c3e2 h8g8:g c2c4 f8c5:g d2d3 e8e7:g c1f4 c5b6:g f4g3
+w e2e4:t e7e5 f1d3:g d8h4 b1c3:g h4h3 f2f3:g h3h4
+b d2d4 g8f6:t e2e4 e7e5:g f1c4 f8b4:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 f8b4:g h2h3 b7b6:g f3h4 d8e7:g h4f5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c8e6 e1d2:g c4c3 b2c3:g
+w e2e4:t e7e6 d2d3:g e6e5 c2c3:g d7d5
+b e2e4 e7e5:t h2h4 a7a5:g h1h3 b7b6:g a2a4 g7g6:g f1c4
+w e2e4:t e7e5 g1f3:t d8h4 d2d4:g e8d8 g2g3:g d8e7 f1h3:g e7f6 f3h4:g g7g5 d1h5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4f1 f8d6:g b2b3 f6g4:g f3e5 g4f2:g c2c3 f7f5:g
+w e2e4:t c7c5 b2b4:g d8c7 g2g3:g g8h6 a2a4:g c5c4 d1f3:g
+w e2e4:t h7h6 a2a3:g f7f5 a1a2:g e7e5 b1c3:g c7c6 d2d4:g b8a6 a3a4:g
+b e2e4 e7e5:t b2b3 b7b5:g d2d3 a7a5:g
+b e2e4 e7e5:t g1f3 g8f6:t f3h4 a7a5:g a2a3 f6d5:g e1e2 b7b5:g f2f4 d5f4:g e2e1 h7h5:g
+b e2e4 e7e5:t f2f3 d8g5:g g1h3 h7h5:g d1e2 g5g6:g d2d4 d7d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g d8f6 c4f7:g e8f8 f7g6:g h7h6 f3e5:g c5e3 c1a3:g
+b e2e4 c7c5:t h2h4 b7b6:g f1e2 h7h5:g c2c3
+b e2e4 e7e5:t f2f4 d7d5:g b2b4 f7f5:g f1a6 b7b5:g e1e2 c8a6:g e2f1 d8f6:g d1f3
+w e2e4:t e7e5 g1f3:t d7d5 f1c4:g d5e4 c4b5:g d8d7 f3g5:g f7f5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d7 e8d7:g e2e3 e7e8:g f3d4 f7f5:g h2h3 a7a6:g c2c4
+b d2d4 e7e5:x d4e5 b8c6:t d1d4 c6d4:g e2e4 e8e7:g a2a3 a7a5:g g1f3
+w e2e4:t g8f6 f1b5:g f6e4 d1h5:g e4c3 b1c3:g c7c5 h5g5:g h8g8 b5d7:g
+b e2e4 e7e5:t g1f3 g8f6:t c2c4 f6e4:g f3e5 h7h5:g
+w e2e4:t e7e5 g1f3:t d8h4 b2b3:g g8f6 h1g1:g h4h5 f3g5:g e8e7 a2a3:g f6g4 c2c4:g b7b5
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 f7f6:g d1c2 a7a5:g c2a4 b7b5:g
+w d2d4:t d7d5 c2c4:t c8h3 c4d5:g b8d7 c1f4:g d7f6 d1a4:g h3d7 b2b4:g f6d5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3g5 e7e6:g g5e6 d4d3:g e6g7 e8e7:g c1g5
+b e2e4 c7c5:t d2d4 c5d4:t e4e5 g7g5:g f1d3 e7e6:g c2c4 d8a5:g b1d2
+b e2e4 e7e5:t d1e2 d7d6:g e2b5 c8d7:g b5d7
+w e2e4:t f7f5 b2b4:g f5e4 f1e2:g e4e3 f2f4:g
+w e2e4:t c7c5 h2h4:g g7g6 d2d4:g f8h6 a2a4:g c5d4
+b e2e4 e7e5:t g1f3 g8f6:t f3g5 h7h6:g f1b5 f6e4:g h1g1 f8d6:g e1e2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5c6 h8g8:g f3d4 g7g6:g c6d5 a7a6:g b1a3 f6h5:g
+b e2e4 d7d5:g b1a3 b8a6:g f1b5 d8d7:g b5c6 f7f5:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d5d6 a7a6:g h2h3 c8f5:g f1b5 b8c6:g c2c4 d8h4:g g2g3 g7g5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b1c3 b8c6:g b2b4 h7h5:g c1b2 e7e6:g e1d2
+b e2e4 e7e5:t c2c3 f7f6:g a2a4 g8e7:g b2b4 b7b5:g c3c4
+w e2e4:t g7g5 g2g3:g b8a6 d2d4:g a6c5 d4c5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 f7f5:g c4f1 f5f4:g e1e2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b8a6 d1f3:g b4b3 f3f6:g a6c7 f6f7:g e8f7 c2b3:g
+b d2d4 g8f6:t c2c3 a7a5:g g2g3 e7e6:g b2b4
+b e2e4 e7e5:t b1c3 f8e7:g c3e2 d7d6:g e2c3 f7f5:g c3b1 e7h4:g f1c4 e8d7:g
+w d2d4:t d7d5 c2c4:t e7e6 d1d3:g e6e5 f2f4:g c8g4 d3e4:g g7g6
+b e2e4 c7c5:t g1f3 d7d6:t f3e5 b8a6:g h2h4 a6b8:g e1e2 d8a5:g h1g1 c8d7:g d2d4 a5d8:g
+w e2e4:t e7e5 g1f3:t d8g5 f3d4:g g5f6 h1g1:g b8c6 d4b5:g
+w e2e4:t b7b5 g1e2:g b8a6 a2a4:g a8b8 a1a2:g g8f6
+w d2d4:t d7d5 c2c4:t f7f6 g2g4:g d5c4 f1h3:g b8c6 e2e4:g
+w e2e4:t e7e5 g1f3:t g8h6 a2a4:g f7f6 f3h4:g c7c6
+w e2e4:t e7e5 b1c3:t h7h5 a2a3:g f8a3 c3a2:g a3f8 g2g4:g f7f6 h2h4:g
+w e2e4:t b7b6 g2g4:g c8b7 g1f3:g d7d5
+w e2e4:t e7e5 f2f4:g e5f4 d1e2:g e8e7 e2e3:g f7f5 e4e5:g f4f3 e3f3:g
+w d2d4:t d7d5 c2c4:t a7a5 b2b4:g h7h5 c4c5:g h8h6 c5c6:g b8c6 g1f3:g b7b5 c1g5:g f7f5
+b d2d4 f7f5:g e2e4 f5e4:t h2h3 e7e5:g d4d5 b7b6:g d1h5
+w e2e4:t d7d6 d2d4:g g8h6 c2c4:g e7e6 d1g4:g b8a6 g4e6:g f7e6 c4c5:g b7b5
+w e2e4:t e7e5 g1f3:t g8e7 d2d4:g b8a6 f1a6:g a8b8
+b d2d4 f7f5:g e2e4 f5e4:t d1e2 g8f6:g b2b3 c7c5:g c1f4
+b e2e4 e7e5:t c2c4 d8f6:g d2d3 g8h6:g h2h3 f8c5:g h3h4
+b e2e4 d7d5:g a2a4 e7e6:g f1e2 e8e7:g h2h3 g7g5:g e2b5 d8d6:g
+b d2d4 d7d5:t b1d2 h7h5:g e2e3 e7e6:g g1f3 d8h4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c5 g1e2:g c8d7 f2f4:g c4c3 d4d5:g f7f5
+w d2d4:t d7d5 c2c4:t c7c5 c1d2:g d5c4 b2b3:g e7e6 g1f3:g d8f6 d2b4:g
+w e2e4:t e7e5 g1f3:t b8c6 f3h4:g c6d4 d1f3:g d4c6 a2a3:g g8f6 c2c4:g b7b6 f1d3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d2d3 h7h5:g d3d4 d8d5:g f1b5 d5c6:g h2h3 c8e6:g
+b e2e4 c7c5:t h2h4 a7a5:g f1e2 a8a6:g b2b3 a6c6:g e2f3 e7e6:g d2d4 f7f5:g
+b d2d4 g8f6:t c2c4 e7e5:g d1d2 c7c6:g e2e4 d7d6:g h2h4 b7b5:g b1a3 f6g4:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c1f4 c7c6:g b2b3 g7g5:g h2h4 b7b5:g f2f3 e8d7:g c4c5 d8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1d3:g d7d5 h1f1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 b1a3:g d7d5 c4d5:g f8d6 d2d3:g c6d4 f3e5:g c8g4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x a2a4 f8b4:g h2h3 d4f3:g d1f3 h7h5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g h7h6 e1e2:g d7d6 e2d3:g d8d7 d4d5:g f6e4 f3g1:g e4f6 b2b4:g
+b e2e4 d7d5:g f1c4 d8d7:g g2g4 f7f5:g c4f1 f5g4:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 g7g5:g d2d3 f8g7:g f3g5 e8f8:g g5f7 a7a6:g g2g3 b7b5:g
+b d2d4 d7d5:t f2f3 g8f6:g c1f4 a7a6:g e2e4 c7c6:g
+b d2d4 e7e5:x d4e5 b8c6:t h2h4 c6e7:g d1d3 f7f6:g f2f3 e7d5:g c1f4 f8a3:g d3d1 h7h6:g b2b4
+b e2e4 e7e5:t a2a3 d8e7:g f1a6 b7b5:g g1h3 g7g5:g f2f3
+w d2d4:t d7d5 c2c4:t d8d7 h2h4:g g8f6 c4d5:g e7e5 d5d6:g b8a6 d1d3:g
+w e2e4:t g7g5 c2c4:g g8f6 a2a4:g f8g7 g2g4:g c7c6 f2f4:g
+w d2d4:t d7d5 f2f3:g f7f6 c2c4:g f6f5 b1d2:g d8d6 c4c5:g
+b e2e4 e7e5:t f1e2 d8e7:g g2g4 g7g5:g a2a4 d7d5:g e2d3 c7c5:g b2b4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 g2g3:g c6b8 g3g4:g f8d6 d2d4:g g5d8 h2h4:g d8f6 c1f4:g
+w d2d4:t g8f6 f2f3:g a7a6 e2e4:g h7h5 f1c4:g
+b e2e4 c7c5:t f2f3 g7g5:g f1e2 h7h6:g e2c4 h6h5:g a2a3 h8h7:g a1a2 h5h4:g
+w e2e4:t e7e5 d1f3:g d7d6 f1b5:g e8e7 b1a3:g
+b e2e4 d7d5:g e4e5 g8f6:g g1h3 c7c6:g f1a6 b7a6:g e5e6 c8d7:g f2f3 f7e6:g
+b e2e4 e7e5:t f2f4 d7d5:g c2c4 d5c4:g d1h5 b8c6:g e1e2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 d5c4:g d1c1 f6e4:g h2h3
+b e2e4 e7e5:t g2g3 c7c6:g f1e2 f8b4:g h2h3
+w e2e4:t a7a6 e4e5:g g7g5 d1e2:g c7c5 e2b5:g d8b6
+w e2e4:t b8c6 b2b3:g f7f6 g2g3:g c6e5 d1h5:g e5f7 h5h4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g7g6 g1h3:g c8f5 b2b4:g b5a4 b1c3:g h7h5 d1a4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t h7h6 a3b4:g g7g6 a1a7:g h8h7
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 a7a5:g c2c4 c6a7:g d1b3
+w e2e4:t e7e5 g1f3:t d7d5 f1e2:g f7f5 f3d4:g g7g5 h1g1:g c8e6 d4f5:g b8d7
+w e2e4:t b8a6 f2f4:g c7c5 f1a6:g b7b6
+b d2d4 g8f6:t c2c4 c7c5:g f2f3 d7d6:g b1d2 g7g6:g e1f2 h7h5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g7g6 d2d4:g e7e5 g1h3:g c8f5 e1e2:g f5c2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d8c7 f1a6:g c7c3 b2c3:g g7g6 d1g4:g f7f6 g4f3:g e7e5
+b d2d4 f7f5:g h2h3 e7e5:g b1a3 g8h6:g d1d3 d8e7:g g1f3 e7b4:g f3d2 c7c6:g
+b e2e4 e7e5:t b2b3 a7a5:g g1h3 f8c5:g h3f4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t h1g1 f8c5:g b5d3 b7b5:g d3f1 d7d6:g f1d3 c5f2:g e1e2
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 e5d4:g a3b5 c7c6:g b5a7 g8e7:g c4d5 c6c5:g h2h4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8b6 e4e5:g e7e6 h2h3:g d4c3 b2c3:g b6d4 c1h6:g
+b d2d4 e7e5:x g2g3 e5d4:g b2b4 d7d5:g c2c3 d4c3:g g1f3
+b e2e4 e7e5:t d2d4 f7f5:g f1b5 f8b4:g e1f1 a7a5:g b5d3 g8e7:g f2f3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8d7 a2a3:g d7c5 g2g3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f7f6 c2c4:g c6a5 c1e3:g
+w e2e4:t e7e5 d2d4:t d8h4 b1c3:g h4g4 g1f3:g g4e4 e1d2:g e4g6 d4d5:g f8e7 d5d6:g f7f5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4b3 f2f3:g f7f5 e4f5:g b8c6 f1d3:g c6b4 d3f1:g
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g b7b5 e2e3:g c8g4 b2b4:g c4c3 f1b5:g
+b d2d4 g8f6:t c2c4 e7e5:g d1c2 b8c6:g c2d2 f8c5:g d2c3 c6e7:g c1g5 d7d6:g c3b4 f6g4:g
+b d2d4 d7d5:t c2c4 g7g5:g c1f4 g8f6:g f4d6 d5c4:g f2f3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 f8d6:g e5d6 h8g8:g f2f3 d8h4:g f4g3 g4e5:g g1h3 b8c6:g
+w e2e4:t e7e5 g1f3:t f7f5 e1e2:g f8a3 b1c3:g g8e7 b2a3:g b7b6
+b e2e4 e7e5:t b1c3 a7a5:g g1e2 b8a6:g c3b1 b7b5:g h2h3 d8h4:g
+w e2e4:t c7c6 b2b4:g g7g6 a2a3:g e7e6 g1f3:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d8e7 f1d3:g g8h6 b1a3:g
+b e2e4 e7e5:t h2h3 g8f6:g d2d4 f6g4:g d1g4 f7f6:g h3h4 b7b5:g f1c4 f8b4:g
+b d2d4 g8f6:t c1d2 a7a5:g d2c1 b8c6:g a2a3 f6d5:g b1c3 d5c3:g d1d2 c6a7:g d2d3
+b e2e4 e7e5:t f1e2 b7b6:g a2a4 a7a5:g e2c4 d7d5:g g1f3 f8c5:g h2h3
+b e2e4 e7e5:t f1c4 f7f6:g f2f3 b8c6:g c4b3
+b e2e4 e7e5:t f1c4 h7h5:g d1f3 c7c6:g f3d3 c6c5:g c4a6 h5h4:g
+b e2e4 d7d5:g g1f3 c8g4:g f1d3 h7h5:g d3b5
+w e2e4:t c7c5 d2d4:t c5d4 e4e5:g e7e6 g1h3:g d7d6 c1f4:g b7b5
+w d2d4:t g8h6 e2e4:g b8c6 f1a6:g f7f5 d1h5:g h6f7 c1h6:g b7a6 h5g4:g a8b8
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5f1 h7h5:g f1b5 c6a7:g d2d3
+b e2e4 d7d5:g d1e2 e7e5:g e2b5 c7c6:g b5b7 d8h4:g b7b8 f8a3:g b1a3
+w d2d4:t d7d5 c2c4:t h7h6 d1a4:g b8c6 a4c6:g c8d7 e2e3:g b7b5 c6d7:g d8d7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8a3 h2h4:g c7c5 c3d4:g
+b d2d4 e7e5:x b1d2 h7h5:g d4d5 c7c5:g h2h3 d8a5:g c2c4 f7f5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 f7f5:g d1d2 c8e6:g d4e2
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 d8h4:g c2c3 h7h5:g b1a3 h4f2:g e1f2 f8c5:g
+b e2e4 e7e5:t d2d3 c7c5:g e1d2 d8g5:g d2c3 d7d5:g c1g5 d5d4:g c3b3 e8d7:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 h7h5:g g5d2 f6g4:g d1b1
+b e2e4 c7c5:t g1f3 d7d6:t f1b5 b8d7:g b5d7 c8d7:g d1e2 g8f6:g c2c3 d8b8:g g2g3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a3 b7b6:g d1d4 c3b2:g c1e3 e7e6:g e3d2
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 c6e7:g c1b2 f7f5:g f1a6 f5e4:g a6b5 e4f3:g e1g1
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 f3e5:g h8g8 e5c6:g d8g5 d2d4:g g5c1 c6e5:g c1f4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 d2d4:g b7b6 e1g1:g c8b7 d4e5:g c6e5 h2h4:g e5c4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t c4c5 b8c6:g g2g3 d8d6:g a2a3 c6b4:g g1f3 d6d8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t a7a6 d1d2:g b7b5 g1f3:g d7d6 c3b1:g g8f6 f1d3:g c8h3
+b d2d4 e7e5:x c2c4 h7h5:g a2a3 g8f6:g d1d2 h5h4:g d2e3
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 c2c3:g e7e6 c1b2:g d8a5 f1c4:g b8a6
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t d7d6 c3d5:g f6d5 c1e3:g d8e7 h2h4:g
+b d2d4 g8f6:t d4d5 f6d5:g e2e3 f7f6:g
+b d2d4 g8f6:t c2c3 f6d5:g e2e3 h8g8:g d1g4 d5c3:g f1d3 b8a6:g d3c4 c7c6:g
+w e2e4:t c7c6 g1h3:g d7d6 e4e5:g b8a6
+w e2e4:t e7e5 g1f3:t e8e7 h2h4:g b8c6 d2d4:g f7f5 b1c3:g g8h6 f1d3:g
+b e2e4 c7c5:t g1f3 e7e5:g d2d4 a7a6:g c1f4 h7h5:g d4c5 g7g5:g f4c1 d7d5:g
+w e2e4:t h7h5 f1e2:g e7e6 b2b4:g f8d6 a2a3:g c7c5 e2d3:g e8f8 g1f3:g h8h6
+b d2d4 e7e5:x d1d2 a7a6:g d2d3 h7h5:g d3a3 f8b4:g c2c3 d8f6:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g a2a4 c6e5:g c1f4 e5d3:g c2d3 f7f5:g
+w e2e4:t c7c6 a2a4:g d7d5 f1a6:g e8d7
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8f5 d1h5:g d8d4 f1b5:g d4d7 b5d7:g e8d7 c1e3:g
+w d2d4:t b8a6 e2e4:g b7b5 c1f4:g e7e6
+w e2e4:t e7e5 g1f3:t f7f6 a2a3:g f6f5 h2h3:g b8a6 b2b3:g g8f6 h3h4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 g4f2:g d1d3 f2d3:g e2d3 h7h5:g g2g4 f7f6:g g1f3
+b e2e4 e7e5:t d1h5 c7c6:g d2d4 g7g5:g f1c4 g8e7:g h5g6 h8g8:g c4b3 h7h5:g
+b e2e4 e7e5:t b2b3 g7g6:g f2f3 f8h6:g g1e2 b7b6:g h2h4 d7d5:g e4d5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1a4 d8d7:g g1f3 d7a4:g
+b d2d4 g8f6:t d1d3 d7d5:g c2c3 b8d7:g d3b5 e7e6:g b5d7 e8d7:g
+w e2e4:t d7d5 g2g3:g c8f5 f2f3:g d5d4 f1b5:g b8c6 e4f5:g
+b e2e4 e7e5:t e1e2 b7b5:g c2c3 f8a3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g7g6 f1e2:g d8a5 g1h3:g a5b5 h3g1:g b8c6 e2b5:g
+w e2e4:t e7e5 d2d3:g a7a6 g1f3:g d8f6 b2b3:g f6e6 f3e5:g e8e7
+b e2e4 e7e5:t h2h3 c7c5:g g2g4 d7d5:g f2f4 b7b5:g f1c4 f7f5:g
+w d2d4:t b7b5 e1d2:g f7f5 g2g4:g c7c5 a2a3:g
+w e2e4:t c7c5 d2d4:t a7a5 d1d2:g c5d4 e4e5:g
+b e2e4 e7e5:t c2c4 d8e7:g g1e2 e7d8:g e2g1
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g c8g4 e3d4:g f8a3 d1g4:g b8a6 g4e2:g d8d4 e2f3:g
+b e2e4 d7d5:g d2d3 g7g5:g d3d4 e7e5:g d1e2
+b d2d4 g8f6:t g2g3 a7a5:g b1d2 e7e5:g
+b d2d4 f7f5:g c2c3 h7h6:g g1h3 g7g5:g c1e3 d7d6:g e3f4 d6d5:g f4e5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d4:g f8e7 h2h4:g e5d4
+b d2d4 d7d5:t c2c4 e7e6:t b2b3 d8d7:g f2f4 g8f6:g b1a3 b7b5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g b8c6 f2f3:g a7a5 e1e2:g g7g5 c4f7:g e8f7 h2h4:g
+b e2e4 c7c5:t d2d4 c5d4:t g1e2 b8c6:g d1d4 f7f5:g d4c3 a8b8:g e2g3 g7g5:g
+w d2d4:t c7c6 b2b3:g g8f6 c1b2:g a7a6 h2h4:g d7d6 b1d2:g f6d5 d2f3:g a8a7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d8c7 d2d4:g c7h2 d1d3:g e7e6 c2c4:g h2d6 d3c3:g g8f6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f8b4:g f3h4 d8e7:g b1c3 a8b8:g f2f4 e7f6:g
+w e2e4:t e7e5 b1c3:t e8e7 c3b1:g e7d6 f1b5:g d8f6 b5a6:g
+b e2e4 d7d5:g d2d4 c7c6:g d1h5 d8a5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t d5e4 a4c6:g e8e7 c6h6:g b7b5 f1d3:g g7g5
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1g5 c6d4:g g5h6 d4e2:g f3h4 g7h6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t h7h5 a1b1:g g4e6 c4d3:g e6d5 f3e5:g
+w e2e4:t e7e5 f2f4:g d8g5 c2c4:g f8b4 h2h4:g g5f4 d1e2:g f4f3 g1f3:g b4d2
+b e2e4 e7e5:t f1a6 d7d5:g d1f3 h7h5:g f3f6
+w e2e4:t e7e6 h2h4:g c7c5 f1e2:g f7f6 c2c4:g f6f5 e2d3:g g8e7 d1h5:g
+b e2e4 c7c5:t d2d4 c5d4:t e1d2 d7d5:g d1e1 f7f6:g a2a4
+b e2e4 e7e5:t f1e2 d8f6:g e2c4 f6f2:g e1f2 f7f5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b8d7 d1h5:g d7e5 b1c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 e1f1:g g7g5 b2b4:g f8e7
+w d2d4:t d7d5 c2c4:t c7c6 a2a4:g h7h6 d1c2:g e7e5 c1h6:g c8d7 g2g3:g e8e7
+w e2e4:t e7e5 g1f3:t f8c5 g2g4:g g8e7 c2c4:g c5d6 d1e2:g b8a6 f3e5:g
+b e2e4 e7e5:t b1c3 d7d5:g h2h3 d5e4:g c3e4 d8d4:g e4g3 d4g4:g g1e2 c7c5:g
+b e2e4 d7d5:g e4d5 g8f6:t f2f4 c7c5:g d5d6 c8d7:g c2c4 d7f5:g g1e2 f5g6:g d2d4 b7b5:g
+w d2d4:t d7d5 c2c4:t f7f5 g2g4:g a7a5 c1e3:g b8d7 d1a4:g e7e6 a4d7:g c8d7
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8h4 c1g5:g g8h6 b1a3:g a7a5
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t d8d7 f1e2:g g8f6 d4d5:g e7e6 e3e4:g f8b4 e1f1:g d7d5 e4d5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x f7f5 a2a4:g h7h5 c4g8:g a7a5 h2h4:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 h7h5:g f1d3 d7d5:g d3c2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t d8c7 g1e2:g c7h2 e2g1:g h2g2 h1h2:g d7d5 d1d2:g c8f5
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6h5 g1e2:g d7d6 h2h4:g c8f5 g2g4:g f5e6 g4h5:g e6c4 h1f1:g d8g5
+w d2d4:t d7d5 c2c4:t c8f5 a2a3:g h7h5 c1e3:g b8c6 b2b4:g c6b4 b1c3:g
+w e2e4:t g8h6 b2b3:g e7e5 a2a4:g e8e7 f1b5:g f7f5 d2d4:g g7g6
+w e2e4:t b7b5 b1c3:g b8c6 f2f3:g f7f6 h2h4:g g7g6 a1b1:g c6a5
+b d2d4 d7d5:t c2c4 e7e5:g h2h3 e5d4:g b2b3 g7g5:g c4c5 c8h3:g d1d4 f7f5:g d4e4
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c7c6:g b5a6 c8g4:g a2a3 c6d5:g a6e2
+w e2e4:t e7e5 d2d4:g d7d6 h2h3:g b8d7 c1f4:g
+w e2e4:t e7e5 f2f4:g e8e7 c2c4:g b8a6 h2h3:g e7d6 d1a4:g a6b4 a4b4:g c7c5 f1d3:g
+b e2e4 c7c5:t g1f3 d7d6:t c2c4 h7h5:g d1a4 b7b5:g f3g1 c8g4:g e4e5 e7e6:g a4b3 b8c6:g b3d3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8c6 d1d4:g d8h4 d4a7:g f8c5 f1d3:g h4h2 a2a4:g d7d6
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f2f4 b7b5:g c3a4 b8c6:g a2a3 g7g5:g d1d3 b5a4:g e1d1 a8b8:g d3f3
+w e2e4:t e7e5 g1f3:t g8f6 e1e2:g f8d6 b1c3:g f6e4 a2a4:g e8e7
+b e2e4 e7e5:t f2f3 f8e7:g b1a3 b8a6:g a3c4
+w e2e4:t b8c6 d2d3:g a7a6 e4e5:g f7f6 c2c3:g
+b d2d4 e7e5:x b1c3 d8f6:g d4e5 h7h5:g c3b5 g8e7:g a1b1 h8g8:g e2e3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 g2g4:g c6d4 c4f7:g
+b e2e4 e7e5:t c2c3 f7f5:g f1a6 c7c5:g d2d3 d8h4:g c1g5 h4f2:g e1f2
+w e2e4:t e7e6 g1e2:g e6e5 e2f4:g a7a5 d2d4:g d7d6 d4e5:g f7f5
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d4 d8h4:g g2g3 h4h5:g f1b5 c7c6:g
+w e2e4:t e7e5 g1e2:g b7b6 f2f4:g d8f6 f4f5:g g7g6 e2d4:g c7c6
+b e2e4 e7e5:t g2g3 f8d6:g f1a6 b7a6:g
+w e2e4:t d7d6 g1f3:g a7a6 c2c4:g c8f5 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t h7h6 h2h4:g d8h4 f3g1:g h4f2 e1f2:g f5f4 c1f4:g e8e7
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4e3 a2a4:g f6d5 a4a5:g d8d6 f1e2:g a7a6 f3f4:g c8g4
+w e2e4:t e7e6 g2g4:g g8h6 f1h3:g d8e7 g1f3:g e7d8
+b d2d4 f7f5:g b1d2 g8f6:g c2c3 f6h5:g d1b3
+b e2e4 e7e5:t g1f3 b8c6:t c2c3 e8e7:g f1e2 b7b5:g h2h4 d7d5:g h1h3 g8h6:g d2d3 d5e4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4f7:g e8f7 a2a4:g c5b6 f3d4:g f7f8 c2c4:g a7a6 h2h4:g
+w e2e4:t f7f6 d2d4:g h7h5 d1h5:g g7g6 b2b3:g b7b6 g2g4:g f8g7 h5h7:g
+w e2e4:t c7c5 f1d3:g b8c6 a2a3:g e7e5 f2f4:g g8e7 h2h4:g c6b8 e1f2:g e7f5
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8h6 f3e5:g a7a6 h2h4:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 d2d4:g c6d4 c4f1:g e7f6
+b e2e4 e7e5:t f2f3 a7a5:g f1d3 b7b5:g h2h4 g7g5:g b1c3 d8f6:g d3f1 f6f3:g
+b e2e4 d7d5:g f2f4 b8c6:g d2d4 a8b8:g f1c4 c8f5:g b1d2 f5c8:g c4b5 c8h3:g
+w d2d4:t d7d5 c2c4:t c8f5 h2h3:g d5c4 c1g5:g b8a6
+b d2d4 d7d5:t c1d2 e7e5:g g1f3 d8f6:g c2c4 f6h4:g d2c3 h4f2:g e1f2 c7c6:g
+b e2e4 e7e5:t f1a6 g8h6:g d2d3 f7f6:g
+w e2e4:t e7e5 f2f4:g g8h6 f1c4:g a7a6 d2d3:g f8c5 g1f3:g b7b6 b2b4:g
+b d2d4 e7e5:x g1f3 f8b4:g d1d2 b4c3:g b2c3 g8f6:g a2a3 b8c6:g f3e5
+b d2d4 d7d5:t h2h3 c8h3:g b1a3 d8d6:g d1d2
+b d2d4 d7d5:t e2e3 f7f6:g d1f3 h7h6:g f3h5 e8d7:g h5g5 d7c6:g g5d5 d8d5:g e3e4
+b d2d4 g8f6:t g2g3 b7b5:g b1c3 f6d5:g f1h3 d5c3:g
+b e2e4 c7c5:t d2d4 c5d4:t b1d2 e7e5:g g2g3 f8c5:g d2c4 h7h5:g b2b4 d7d6:g d1g4
+b e2e4 c7c5:t b1a3 c5c4:g a3b1 d7d6:g f1c4 g7g5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c5 d4c5:g b8d7 e3e4:g d7b8 f1c4:g
+b e2e4 c7c5:t f1e2 h7h5:g e2a6 b8a6:g c2c4 g7g6:g f2f3 e7e6:g
+b e2e4 c7c5:t f2f4 g7g5:g b1c3 g5f4:g f1a6 d8b6:g a6b7 a7a5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 c4b5:g c6b8 g2g4:g c7c6 b2b4:g
+b e2e4 c7c5:t f1b5 e7e5:g b5c4 h7h5:g c4d3 d7d5:g a2a3 d8g5:g d3b5
+w e2e4:t e7e5 g1f3:t c7c5 f3h4:g g8e7 c2c3:g d8c7 b2b4:g e7d5 c1a3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d7d5 c4a6:g c8g4 e1e2:g g8e7 c2c4:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6h5 a2a3:g h5f6 g1f3:g b8c6 c4b5:g c6a5 b5a4:g f8c5
+b d2d4 d7d5:t c1g5 a7a5:g g5e7 b8c6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t c8h3 g1h3:g b8c6 h3f4:g d8h4 d1d3:g d5c4
+w e2e4:t c7c5 d2d4:t d7d5 c2c4:g c5d4 c4c5:g b7b6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5a4 f6g8:g e1g1 a7a6:g d1e1 b7b5:g a4b5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b7b6 b2b3:g a7a6 f1d3:g d8h4 c3d4:g h4f2
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1d2 g8h6:g f1d3 c3b2:g d3e2 b2b1q:g a1b1 a7a5:g b1b6 g7g5:g b6e6
+b d2d4 f7f5:g d1d2 a7a6:g d2a5 b7b5:g b1d2 e7e5:g f2f4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c8f5 g1h3:g a7a5 a4b5:g
+b e2e4 e7e5:t f1c4 e8e7:g b2b3 d7d5:g f2f4 d8e8:g b1c3 g8h6:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1e2 a7a5:g c1d2 d7d5:g c3d5 b7b5:g e2f1
+w e2e4:t e7e5 g1f3:t g8e7 b2b3:g d7d6 a2a4:g b8d7
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c5 d1a4:g f6d7 e2e4:g f7f5 d4c5:g
+b e2e4 e7e5:t b1c3 b8a6:g c3b1 c7c6:g d1e2 a6c5:g e2a6 c5e4:g f1c4 e4f6:g b1a3
+b e2e4 c7c5:t g1f3 d7d6:t c2c3 g7g5:g d1a4 c8d7:g a4d7 b8d7:g f1c4 b7b6:g c4e2
+b e2e4 e7e5:t b1c3 h7h5:g g2g3 a7a5:g c3e2 a8a6:g f2f3 b7b6:g e2d4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:g g2g4 c6e7:g c4f1 b7b6:g b1a3 c7c6:g f3g1 f6g4:g f1h3
+b e2e4 d7d5:g h2h4 a7a5:g h4h5 c7c5:g d1g4 a8a6:g e4d5 a5a4:g d5d6
+b e2e4 e7e5:t f1c4 h7h5:g c4f7 e8f7:g g1f3 f7e8:g g2g3 d7d6:g
+w e2e4:t b8c6 f1d3:g f7f6 f2f3:g c6e5 g1e2:g
+b d2d4 g8f6:t c2c4 h7h6:g c1h6 f6h7:g b1a3 g7h6:g a3b1 d7d5:g d1b3 h8g8:g b3b6
+w e2e4:t c7c5 h2h3:g h7h5 f1c4:g e7e5 d1h5:g
+w e2e4:t e7e5 b1c3:t g8f6 d2d4:g f6h5 g1f3:g h5f6
+w e2e4:t c7c6 f1d3:g e7e5 d1f3:g f8e7 f3f6:g e7d6 f6e5:g
+w e2e4:t e7e5 g1f3:t b8c6 b2b4:g d8g5 f1e2:g f8b4 b1c3:g g5d2 e1d2:g b4c3 d2c3:g g7g6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8c6 c4f7:g e8f7 b2b3:g g8e7 f3g5:g f7e8
+b d2d4 d7d5:t g1f3 e7e6:g b1a3 a7a6:g c1d2 b8d7:g
+b e2e4 e7e5:t d1g4 f8b4:g g4g6 d8e7:g g1e2 h7g6:g e2d4 h8h2:g b1a3 b4c3:g
+b e2e4 e7e5:t f1d3 g8f6:g d3b5 f8c5:g g2g3 f6e4:g
+w d2d4:t d7d5 c2c4:t a7a6 g2g4:g g7g5 e2e4:g d8d6
+w e2e4:t c7c5 c2c4:g b8c6 h2h4:g h7h5 f2f4:g g8f6 e1e2:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8a3 b1a3:g b8a6 e1e2:g c7c5 e4e5:g
+w e2e4:t e7e5 g1f3:t b8a6 b2b3:g f7f5 d2d4:g f5e4 e1e2:g f8b4 c1h6:g g8h6
+b e2e4 e7e5:t g1f3 g8f6:t f1e2 f6g8:g b2b4 f7f5:g d2d4 d8f6:g h1f1 f8c5:g b1c3 g7g5:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 c6e5:g b1a3 a7a5:g d1d6 e5d3:g e2d3 b7b6:g
+b e2e4 c7c5:t b1c3 h7h5:g a1b1 d7d6:g b2b3 a7a5:g
+b e2e4 d7d5:g d1f3 e7e5:g f3f6 b8c6:g f1d3 c6d4:g f6f4 d4f3:g
+w e2e4:t c7c5 d2d4:t f7f5 f2f3:g f5f4 d4c5:g b8c6 h2h4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d3 f7f6:g a2a3 e7e5:g c1h6 g8e7:g e1d2
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1c4 d6d5:g c4b5 d8d7:g b5d7 b8d7:g h1f1 e7e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 b1c3:g h4f2 e1f2:g f7f6 c4e6:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t g1h3 a7a5:g d1a4 b8c6:g g2g4 f8e7:g h1g1 a8b8:g
+b d2d4 g8f6:t f2f3 e7e5:g g1h3 g7g6:g
+w e2e4:t c7c5 h2h4:g g7g5 c2c4:g f7f6
+w e2e4:t e7e5 d2d4:t f8b4 b1c3:g b4a5 h2h4:g e5d4 g1h3:g c7c5 a1b1:g d8b6 c1g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 h7h5:g b2b3 c6e7:g h2h4 c7c5:g e5c6 a7a5:g
+w e2e4:t c7c5 d2d4:t c5d4 d1e2:g b8c6 g1f3:g c6e5 c2c3:g d4c3 b1c3:g
+w e2e4:t c7c5 d2d4:t b8a6 f1a6:g d8a5 b2b4:g a5b4 e1e2:g f7f6 d4c5:g
+w e2e4:t g8f6 c2c3:g f6d5 d1e2:g d5b4 e2f3:g b4d3 f3d3:g
+w e2e4:t c7c6 c2c4:g d7d5 e4e5:g h7h5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c6 a2a3:g a7a5 b2b3:g g8h6
+w d2d4:t d7d5 c1g5:g e8d7 f2f3:g g8f6 b2b4:g
+w e2e4:t e7e5 b1c3:t a7a6 g1e2:g d8f6 g2g4:g f8d6 f2f4:g f6f4 c3b5:g f4h2
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g7g5:g h1g1 c6b4:g b5d7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 c6d4:g f3d4 f7f6:g b5d3 d7d6:g d4f3 b7b5:g d3b5 e8f7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t c6b8 c2c3:g e8e7 f2f4:g e7d6 g2g4:g g7g6
+w d2d4:t d7d5 d1d3:g e7e6 d3e4:g f8a3 b2b4:g a3b4 b1c3:g e8f8 e2e3:g
+w e2e4:t a7a6 b2b4:g h7h6 f1a6:g c7c6 d1h5:g h8h7 h5h6:g b7a6
+b e2e4 d7d5:g f1e2 f7f6:g e2c4 e8f7:g f2f3 f7e8:g f3f4 c7c6:g g1h3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1a6 d7d6:g a1b1 e8d7:g c3e4 f6g8:g a6b7
+w e2e4:t g8f6 b1a3:g f6d5 d1h5:g g7g5 d2d4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t g8h6 d1d2:g b8a6 c3d1:g
+w e2e4:t e7e5 g1f3:t b8c6 e1e2:g f8d6 d2d3:g d8f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 c4f1:g c6b4 g2g4:g h4f2 e1f2:g c7c5 f3d4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g7g5:g c1g5 c7c5:g g1f3 e4f3:g f1b5 e8f7:g b5c4 f7e8:g
+w e2e4:t e7e5 g1f3:t b8c6 f1e2:g c6a5 b2b4:g c7c5 d2d4:g e5d4 b1c3:g d4d3 d1d2:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d7d6 c1g5:g a7a5 g5e7:g a8b8 d1c1:g c6a7 f3e5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d3 g7g5:g f3e5 h7h5:g c1g5 b7b5:g b2b4
+w e2e4:t e7e5 b1c3:t h7h6 h2h4:g f8a3 b2a3:g f7f5 f1a6:g g7g6 f2f4:g b7b6
+b e2e4 d7d5:g e4d5 g8f6:t g2g4 g7g5:g b1c3 c8f5:g g1f3
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b1c3 h7h5:g c3b1 b8c6:g a2a3 g7g5:g f3d4 f6g4:g c1f4
+b e2e4 e7e5:t b1c3 d8h4:g d2d3 h4e4:g
+w e2e4:t e7e5 f1b5:g g7g6 h2h4:g g8e7 b5d7:g b8d7 f2f4:g e5f4 g2g3:g c7c5
+w e2e4:t g8h6 b2b4:g a7a5 g1e2:g f7f5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g7g6 a2a3:g c8f5 c3b5:g g8f6 b5a7:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f6d5 f1d3:g e8e7 h1g1:g b7b6 d1c2:g h7h5 b1d2:g a7a5 b2b4:g
+b d2d4 d7d5:t g1f3 a7a6:g a2a3 b7b6:g f3e5 c8f5:g e5d7 b6b5:g d1d2
+b e2e4 c7c5:t b1c3 a7a6:g f1b5 f7f5:g g1f3 f5e4:g c3e4 d8b6:g e4f6 g7f6:g
+b e2e4 e7e5:t d2d3 f8c5:g g2g3 f7f5:g f1g2 d7d5:g d1h5 g7g6:g g3g4
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f3d4 f8c5:g f1e2 c5b4:g
+w d2d4:t e7e6 e2e4:g f8a3 d1g4:g d8h4 g4g7:g a3b4 b1d2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 d1e2:g h7h5 c4b3:g d7d5 e4d5:g
+w e2e4:t b8c6 g1e2:g b7b5 a2a3:g d7d6
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t f8d6 f1e2:g g8h6 e1f2:g d8f6 c2c4:g d6c5
+b e2e4 e7e5:t g1f3 g8f6:t c2c3 d7d5:g f3d4 g7g5:g d1e2 b8a6:g f2f3 h8g8:g d4c6 a6c5:g d2d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t h7h5 c4b5:g a8b8 d1d2:g e7d6 d2e3:g f7f5 b5c6:g d6c5
+w e2e4:t g7g6 b2b4:g g8f6 e4e5:g b7b5 e5e6:g d7d5 f1b5:g
+b e2e4 e7e5:t g1f3 c7c5:g c2c3 f7f6:g d2d4 e5d4:g b1a3 h7h6:g f1e2 g8e7:g e4e5
+w d2d4:t g8f6 f2f3:g b7b5 f3f4:g b8a6 c2c4:g a6c5 g2g3:g d7d6 f1g2:g f6h5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1g5 c7c5:g g5e7 d8b6:g g1f3 h7h5:g e7h4
+w e2e4:t b7b6 f1e2:g e7e5 b2b4:g c7c6 e2d3:g c6c5 c1a3:g
+w e2e4:t e7e6 d1g4:g g8f6 f2f4:g f8b4 b2b3:g b7b6 g4g3:g b4d6 f1b5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 e1d2:g b7b5 h2h3:g f5e4 f1b5:g d8c7 b5c6:g d4c3
+w e2e4:t e7e5 f2f4:x b7b6 d1e2:g g8e7 e1f2:g d7d6 f2f3:g c7c6
+b d2d4 f7f5:g e2e4 f5e4:t c2c3 c7c6:g e1e2 d8a5:g b2b3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 e1e2:g c5d6 b1c3:g d6e7 h2h4:g g7g6 a2a4:g g6g5 f3e1:g c6d4
+b e2e4 d7d5:g d1h5 b7b5:g f1b5 c8d7:g b5d7 d8d7:g h5f7 e8f7:g e4d5 c7c5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c1f4 d5f4:g b1a3 b7b5:g a3b5 f7f5:g c2c4 e7e6:g c4c5 e8d7:g f2f3
+w e2e4:t e7e5 g1f3:t d7d5 c2c3:g a7a5 f1c4:g b8d7 f3d4:g b7b5 a2a4:g f7f5
+w d2d4:t b8c6 b1a3:g f7f6 d1d3:g a7a5 a3c4:g
+b e2e4 c7c5:t d2d4 c5d4:t b1d2 g8f6:g d1h5 f6g8:g h5h3 d7d5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c1f4 d6f4:g d1d8 e8d8:g g1h3 f4g5:g b2b3
+w e2e4:t g7g6 h2h4:g a7a6 b2b3:g g8f6 a2a4:g f8h6 a4a5:g h6f4
+w e2e4:t c7c5 d2d4:t c5d4 g1f3:g g8h6 c1g5:g g7g6 d1e2:g f8g7 g2g3:g a7a6 f3d4:g d8a5
+b e2e4 c7c5:t f1d3 g7g5:g g2g3 e7e6:g
+b e2e4 c7c5:t d1g4 b7b5:g g4h3 g8f6:g h3e3 a7a5:g f2f4 b8a6:g f1e2
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1e2 b8a6:g e2b5 e7e5:g f1c4 b7b6:g
+w e2e4:t e7e5 g1f3:t f7f6 f3d4:g f8c5 d4f3:g c5b4 h2h4:g h7h6 f1e2:g c7c6 f3g1:g
+b d2d4 g8f6:t c2c4 c7c5:g g1h3 d8a5:g c1d2 a5b5:g g2g4 b5a6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1a3 a7a6:g f1b5 h7h6:g b2b4 a6b5:g c1g5
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 b8d7:g h2h4 h7h5:g d1c2 c7c5:g
+w e2e4:t d7d5 d2d4:g d5e4 g2g4:g h7h5 c1h6:g f7f6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 h2h3:g a7a6 c4f7:g e8f7 b1c3:g e7a3 g2g3:g d8h4 f3g1:g a3c5
+w e2e4:t e7e5 g1f3:t b8c6 f3g1:g d8f6 g2g4:g f6f2 e1f2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 f8c5:g d2d3 f7f5:g h2h3 h7h5:g b1d2 c5f2:g e1f2
+w e2e4:t c7c6 b2b3:g f7f5 b3b4:g d8b6 f2f3:g h7h6 c2c4:g
+b e2e4 e7e5:t f1c4 b8a6:g d1h5 d7d6:g
+b d2d4 e7e5:x c2c3 f8a3:g d1d2 e5e4:g b1a3 c7c5:g a3c4 g8e7:g c4a5 b8c6:g
+w e2e4:t c7c5 d1f3:g b7b6 a2a4:g f7f5 f3h5:g g7g6 e4e5:g
+w e2e4:t e7e5 g1f3:t b8c6 a2a4:g b7b5 f3g1:g g8f6 g2g4:g e8e7 f1b5:g f6e4
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 d8f6:g f3g5 f6f3:g a2a4 f8c5:g a1a2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t f8e7 g5h3:g c6d4 b2b4:g d4f3 d1f3:g h8f8 b1c3:g
+w d2d4:t d7d5 e2e4:x b7b6 c2c4:g e7e6 c1e3:g f7f6 c4d5:g b8c6 d1h5:g g7g6 b1d2:g f8g7
+w e2e4:t e7e5 d2d3:g b8c6 g1f3:g d8e7 b1c3:g c6b8 c1e3:g f7f5 f3g5:g
+w e2e4:t g7g6 f2f4:g d7d6 b1c3:g d8d7 b2b3:g b8a6 c3b5:g g8f6 d1f3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1d7 e8d7:g e5e6 f7e6:g e2e4 f8e7:g c1h6
+b e2e4 e7e5:t f1b5 c7c5:g g1f3 f7f5:g b5c6 a7a5:g e4f5 c5c4:g e1f1 g7g5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t e8e7 c4d3:g h7h5 d3c4:g e7e8 c4a6:g
+w e2e4:t e7e5 g1f3:t g8e7 f3g5:g e7c6 f2f3:g f8e7 g5f7:g e7h4
+w e2e4:t e7e5 b1c3:t g8f6 c3b5:g h7h5 b5d6:g f8d6 c2c4:g f6g4 h2h4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8h6:g h2h4 h6f5:g b2b3 f5g3:g f3g1 g3e4:g
+b e2e4 c7c5:t g1h3 d8a5:g f1b5 b8c6:g b5d3 c6d4:g d3a6 a8b8:g h3g5
+b d2d4 d7d5:t c2c3 d8d6:g e2e4 d6b4:g d1f3 g7g5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 a7a5:g e1d2 a8a7:g d2e3 f6d5:g c4d5
+w e2e4:t c7c6 f1b5:g h7h5 d2d4:g c6b5 e1f1:g g8f6 b2b3:g d8b6 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d3 d7d5:g b1c3 a7a5:g c3b5 g8e7:g c2c4 d8d7:g
+b e2e4 e7e5:t e1e2 g8f6:g f2f3 d7d5:g e2e3 f8d6:g h2h3 e8g8:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c4f7:g e8e7 d2d4:g e7f7 c2c4:g d8f6 c1d2:g
+w e2e4:t e7e5 f2f4:g b8c6 f4e5:g h7h6 b1a3:g c6e7 g1h3:g h6h5
+b e2e4 c7c5:t b1a3 d7d5:g d2d3 g8h6:g h2h3 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3 g7g5:g h2h3 c3b2:g f1d3 h7h5:g c1b2 g8f6:g
+b e2e4 d7d5:g g1h3 c8g4:g b1a3 g4e6:g e4d5 c7c6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g e8f8 f3e5:g c5b4 e5g6:g
+b e2e4 e7e5:t f2f3 d7d6:g f1b5 e8e7:g d2d3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8d6 c1g5:g g8h6 f2f4:g h8f8 d1d4:g
+w e2e4:t e7e5 g1f3:t a7a6 g2g4:g f8d6 d2d4:g e8f8 h2h4:g b7b6 c1h6:g g7h6 d1e2:g
+b d2d4 e7e5:x c1g5 b8c6:g f2f4 g8f6:g a2a3 f8a3:g c2c4
+w d2d4:t d7d5 c2c4:t e7e5 e1d2:g g8e7 d1b3:g a7a6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 c3c4:g e7e5 b1c3:g c6b4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t f2f4 f8b4:g b1d2 c8h3:g g2g3 g7g6:g
+b e2e4 c7c5:t d2d4 c5d4:t d1e2 e7e5:g e2f3 g8f6:g g2g3
+w e2e4:t e7e5 d2d4:t f8b4 e1e2:g b4d2 g2g3:g d2e1 d1d3:g e8f8 c2c4:g
+b e2e4 c7c5:t d2d3 d7d5:g d1g4 d8d6:g b1c3 g7g5:g c3d5 d6d7:g g2g3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6d4 f3d4:g d8e7 g2g3:g
+w d2d4:t b8c6 c1g5:g e7e6 f2f4:g b7b5
+w d2d4:t d7d5 c2c4:t c7c5 a2a3:g d8a5 d1d2:g c8f5 a1a2:g a5d2 b1d2:g
+w d2d4:t d7d5 c2c4:t b8c6 e2e4:g h7h5 d1a4:g h8h7
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 e7e5:g h2h4 b7b5:g b1c3 b5c4:g g1h3 e5e4:g c1e3 f8d6:g h1h2
+b e2e4 e7e5:t f1a6 b7b6:g g2g3 d7d6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 e7e6:g f1c4 g7g6:g c4d5 b8a6:g d1b3 b7b5:g b3b5 d8e7:g
+w e2e4:t e7e6 d1g4:g b8a6 c2c3:g c7c6 g1e2:g g7g5 g4g3:g f8d6 g3d6:g f7f5
+w e2e4:t e7e5 g1f3:t f7f5 e4f5:g d8g5 a2a3:g g7g6 f5g6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d7d5 f3g5:g a7a6 e4e5:g b8d7 c2c3:g a6a5 b2b4:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 f3e5:g b7b6 c4d3:g g8h6 e5d7:g c7c5 d1f3:g d8c7 b1a3:g
+w e2e4:t d7d5 f2f3:g c8f5 b1a3:g f7f6 e4e5:g h7h6 a3b1:g
+b d2d4 d7d5:t g1f3 b8d7:g d1d3 e7e6:g d3d2 d8f6:g g2g4 f6f3:g g4g5 c7c6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t e8d7 f3e5:g d6e5 c4b5:g c7c6 d1f3:g c6b5 h1f1:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8g5 f1b5:g g5g2 b5d7:g b8d7 d1e2:g g8h6 b1a3:g f7f5 b2b3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t e1e2 a6b5:g h1g1 d8h4:g g2g4
+b d2d4 g8f6:t c1f4 c7c5:g c2c3 c5d4:g f4b8 d7d5:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 c7c5:g d4c5 f7f5:g c1d2 f8c5:g d2a5
+w d2d4:t d7d5 a2a4:g d8d7 e2e3:g d7f5 c2c4:g f5d3 f1d3:g e8d8
+b e2e4 c7c5:t g1f3 h7h6:g f1b5 g7g5:g b5d7 b8d7:g e4e5 b7b6:g
+b d2d4 d7d5:t f2f4 a7a5:g h2h4 c7c6:g g1h3 f7f5:g c1e3 c8e6:g d1d3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g f1d3 d8d5:g e1f2 d5e6:g d3e4 e6a2:g d1g4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c8h3 f1c4:g b5b4 g1f3:g b8a6
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 f6d7:g f1e2 g7g5:g b1c3 b7b6:g f3g1 h7h5:g a2a4 e7e5:g
+w e2e4:t c7c5 b2b4:g g8f6 g1h3:g b8c6 c1b2:g f6e4 b2g7:g e4g3 d1g4:g
+w e2e4:t e7e5 c2c3:g f8b4 a2a3:g g8e7
+b d2d4 f7f5:g g2g4 h7h5:g e2e4 b7b6:g d1f3 g7g5:g c1f4 b8a6:g f4g3
+b e2e4 e7e5:t f2f4 d7d5:g d1e2 e5f4:g e2c4 f8c5:g c4d4 d8h4:g d4f2 c5f2:g e1e2
+b e2e4 c7c5:t f1e2 d7d5:g g1h3 c8e6:g b1c3 b8a6:g d2d3 b7b5:g f2f3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b7b6 c3e4:g g8f6 e4g5:g c8d7 c1d2:g
+w d2d4:t g8f6 d1d3:g a7a5 e2e3:g f6e4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 e7e6:g g2g3 f7f5:g e4e5 f8a3:g
+w e2e4:t g8h6 h2h4:g f7f5 d1h5:g h6f7 h5f7:g e8f7 g2g3:g f5e4
+w d2d4:t d7d5 c2c4:t e7e6 c4d5:g c8d7 d5e6:g b7b5 e6f7:g e8f7 c1h6:g f7e6 f2f4:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c5 d1d2:g c8f5 g2g4:g e8d7 f1h3:g
+w d2d4:t c7c5 d4d5:g c5c4 d5d6:g a7a5 d1d4:g f7f5 f2f3:g b7b5 e2e4:g f5e4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:g f7f6 e5e6:g d5c4 b2b3:g g8h6 d1d8:g e8d8 h2h4:g
+b d2d4 d7d5:t g1f3 d8d7:g e1d2 e7e5:g b2b4 f8d6:g c2c4
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 d8c7:g a2a4 c7h2:g g2g4
+w e2e4:t e7e5 g1f3:t d8e7 f3e5:g b8c6 a2a3:g c6e5 b1c3:g h7h6 a3a4:g c7c6 d1h5:g
+w d2d4:t d7d5 c2c4:t c8h3 d1a4:g c7c6 c1d2:g d8d6 g2g3:g b8d7 d2b4:g d6b8 e1d1:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b2b4 f8c5:g c2c3 g7g5:g e4e5 e8g8:g b1d2 b8c6:g
+w e2e4:t e7e5 d2d4:t e5d4 c1f4:g f7f5 d1h5:g e8e7 e4e5:g d7d5
+w d2d4:t a7a5 f2f3:g b8a6 g2g3:g a6b8 e2e4:g g8h6 e1e2:g e7e6 d1d3:g h6g8
+b d2d4 f7f5:g f2f4 g7g6:g c1e3 e8f7:g
+w d2d4:t d7d5 c2c4:t d8d6 g2g4:g d6e6 h2h3:g e6c6 g4g5:g c6d7 c1f4:g d7h3 b2b4:g b8d7
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e8e7 f3d2:g e7f6 b2b4:g d8e8
+b e2e4 c7c5:t e4e5 b7b5:g a2a4 d7d5:g g1e2 h7h6:g a4b5 d5d4:g b1c3 f7f5:g c3a2
+b e2e4 e7e5:t g1f3 g8f6:t f1d3 d8e7:g f3g5 f6e4:g h2h4 f7f5:g
+w d2d4:t d7d5 c2c4:t c8d7 g1f3:g g7g5 e2e4:g d5e4 d1b3:g g8h6 h1g1:g g5g4 b3a4:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 d8b6:g d4e3 b6b2:g g1e2 b7b5:g e3a7 b2b4:g
+b e2e4 e7e5:t g1f3 b7b5:g f3h4 h7h6:g g2g4
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c1e3 c8e6:g e3c1 b8a6:g c1h6 c7c5:g e1d2 d8c7:g f1b5
+w e2e4:t d7d5 h2h4:g b8d7 a2a3:g e7e5
+w e2e4:t c7c5 b2b4:g c5c4 b1c3:g d7d5 f1c4:g b8a6 f2f4:g d5e4 a2a4:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g e1e2 c8h3:g f4f5 g7g5:g d5d6 f7f6:g g2g4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g8h6 f3e5:g b8a6 f1a6:g d8g5 d1e2:g g5h4 e2f2:g b7a6
+w d2d4:t d7d5 c2c4:t c8d7 d1d2:g a7a5 d2e3:g c7c5 c1d2:g f7f6 b1a3:g d7e6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t b8a6 f1e2:g d8d4 c3a4:g g7g6 e2a6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 d7d6:g d1e2 c8f5:g b1a3
+w e2e4:t c7c5 d2d4:t c5d4 d1d3:g b8a6 d3a6:g d4d3 a6a3:g f7f5 c1f4:g
+w e2e4:t e7e5 f2f4:x c7c6 a2a4:g g8e7 e1f2:g d8a5 f4e5:g a5b5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 a7a6:g a2a4 g4h2:g b1d2 f8b4:g g2g4 d8f6:g f4g3
+w e2e4:t e7e5 g1f3:t g8f6 a2a4:g f6e4 d2d3:g a7a5 f3d2:g b8c6 d2e4:g f8c5 h2h4:g
+w e2e4:t e7e5 g1f3:t b8a6 d1e2:g f8a3 b2b3:g g7g6 e2a6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 e7e5:g d1d2 b8a6:g d3b5 b7b6:g d2f4 e5f4:g c2c4 g8f6:g e1d1
+b d2d4 d7d5:t c1d2 f7f5:g d1c1 c8d7:g b1a3 b7b5:g c2c3 g7g5:g b2b3
+w e2e4:t e7e5 d2d4:t b7b5 d1g4:g f8d6 g4d7:g c8d7
+b e2e4 e7e5:t g1f3 b8c6:t h1g1 g7g6:g a2a3 c6b8:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 h2h4:g f6f5 c4d3:g f5f3 e1g1:g
+b e2e4 e7e5:t f2f4 f8c5:g g1e2 c5g1:g b1c3 f7f5:g h2h3 g1e3:g d2e3 d7d6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x b1c3 d4c2:g e1f1 c2a1:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t d1d4 b8c6:g d4d7 f6d7:g c1f4 c6a5:g g2g3
+b e2e4 e7e5:t d2d4 e8e7:g f1d3 f7f6:g d4e5 g7g5:g e5f6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e8e7 e1d2:g d8d7 h2h4:g d5c4 h4h5:g e7f6 c3e4:g f6f5 a2a4:g c7c6
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t b2b3 e8d7:g c1b2 d8f8:g b2g7
+w e2e4:t e7e5 g1f3:t d7d5 g2g4:g f7f6 f3e5:g b8a6 f1a6:g f6e5
+w e2e4:t f7f5 f1d3:g c7c6 e1e2:g b8a6 b2b4:g g8f6 e4f5:g e7e6
+w e2e4:t e7e5 g1f3:t d8f6 f3e5:g c7c5 f1c4:g b8a6
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 c5d4:g d1c2 b7b6:g b2b3 g7g6:g b1c3 d4d3:g c3e2 e7e5:g
+b e2e4 e7e5:t f1a6 g7g6:g c2c4 c7c5:g f2f4 f7f5:g d2d4 e5d4:g d1d2 d8g5:g
+w e2e4:t e7e5 b1c3:t f8c5 c3a4:g b8c6 g1h3:g
+w e2e4:t e7e5 g1f3:t d8h4 d1e2:g h4g4 f3e5:g f8c5 e2e3:g g4d1 e1d1:g c5d6 d2d3:g
+b e2e4 e7e5:t f1b5 f7f6:g b1c3 c7c5:g d1h5
+b d2d4 d7d5:t c2c4 e7e5:g c1g5 f8c5:g b2b4 c5e7:g c4c5 e5d4:g e2e4 b8c6:g
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 a7a6:g f1b5 a6b5:g a2a4 a8a4:g d5d6 a4e4:g d1e2 c7c5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:g g2g3 f6d5:g f2f4 d5b4:g d1d7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t e7e6 d1d7:g c8d7 b2b3:g
+b e2e4 c7c5:t d2d4 c5d4:t c1g5 b7b5:g a2a4 c8a6:g d1c1 h7h5:g a1a2 e7e5:g f2f4
+w e2e4:t e7e5 b1c3:t g8f6 a2a3:g f6e4 g2g3:g e4c3 b2c3:g b7b6 g1f3:g f8b4 d2d4:g e5e4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 c4f7:g e8f7 f3e5:g c6e5
+w d2d4:t d7d5 c2c4:t g8f6 b2b3:g c8e6 g1f3:g c7c5 d4c5:g h7h6
+b d2d4 e7e5:x d4e5 d7d6:t d1d6 g7g6:g a2a4 c7c5:g c1d2 d8d6:g g1f3 a7a6:g
+b d2d4 e7e5:x d4e5 f8b4:g c2c3 b4a5:g e2e4 d8f6:g g1e2
+b e2e4 e7e5:t a2a3 f7f5:g g1f3 h7h5:g e4f5 h5h4:g h1g1 f8c5:g
+w e2e4:t d7d5 c2c4:g d5d4 d1a4:g b8d7 b1a3:g f7f5 g2g4:g f5g4 a4c6:g b7b5
+b e2e4 d7d5:g g2g3 b8c6:g f1e2 d5e4:g
+b e2e4 c7c5:t h2h4 a7a5:g e4e5 d7d5:g
+b e2e4 e7e5:t b1c3 g8f6:t c3a4 a7a6:g f1d3 a8a7:g g1f3 f6e4:g d3b5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 e4e3:g c3a4 b8a6:g g2g3 h7h5:g a2a3 a6b4:g a1a2
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d2 c8e6:g c2c3 g7g6:g f1c4 e6c8:g
+w e2e4:t e7e5 f2f4:g b8c6 e1e2:g g8f6 b2b4:g f6h5 c2c3:g c6a5 d2d4:g f8c5 e2f3:g
+b e2e4 c7c5:t g1f3 d7d6:t f3g1 g7g5:g a2a4 c8f5:g f1d3 f5e6:g
+b d2d4 d7d5:t c1d2 g7g6:g b2b4 c7c5:g a2a4 h7h5:g
+b d2d4 g8f6:t f2f4 f6e4:g f4f5 c7c6:g g2g3 e7e6:g g1f3
+w e2e4:t g8f6 h2h4:g d7d5 b1a3:g b8c6 f1d3:g f6e4 d3a6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t c2c3 f6e4:g b5e2 e4c3:g b1a3 c3a2:g h2h3 f7f6:g a1b1 f8a3:g
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 c7c5:g b5c6 d7c6:g f3e5 d8d6:g e5c6
+w e2e4:t b8a6 f1c4:g f7f5 g2g3:g e7e5 c4a6:g d8g5
+b e2e4 c7c5:t f1d3 e7e5:g d3e2 d7d6:g e2d3 d8f6:g
+b d2d4 d7d5:t c1f4 g7g5:g a2a3 c8g4:g a3a4 e7e6:g f4c1
+w e2e4:t c7c6 e4e5:g b8a6 b2b3:g d8c7 d1e2:g g8f6 e2a6:g b7a6 f1a6:g f6g8
+w e2e4:t e7e5 d2d4:t g8e7 f2f4:g d7d5 g1f3:g f7f5 d1d3:g c8d7
+w e2e4:t e7e5 g1f3:t g8h6 f1c4:g b7b6 b2b3:g d7d5 c4d5:g f8c5 h1g1:g
+b e2e4 e7e5:t g1f3 g8f6:t e1e2 c7c5:g c2c4 f6d5:g c4d5 d8a5:g
+b e2e4 e7e5:t g1f3 f8c5:g a2a4 a7a5:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1d3 e4d3:g c2d3 g8f6:g d1a4 f6d7:g b1a3 g7g6:g
+b d2d4 d7d5:t g1h3 h7h5:g b1c3 c7c5:g d1d3 c5d4:g d3d4
+w e2e4:t e7e5 g1f3:t b7b5 b1c3:g c8b7 c3a4:g b7d5
+w e2e4:t h7h5 b1c3:g c7c5 f2f4:g d7d5 d1e2:g b8d7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 g7g6:g c3b1 h7h6:g d1h5 a7a5:g b1a3 d7d6:g h5d5 b7b6:g
+w e2e4:t b8a6 f1d3:g d7d5 d3b5:g d8d7
+w e2e4:t c7c5 f2f3:g a7a5 f1d3:g d8c7
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 a7a6:g f2f4 d7d5:g d1d3 g7g5:g d3f5 c8e6:g
+b e2e4 e7e5:t g1f3 d8g5:g f3d4 a7a5:g f2f3 g5e3:g d2e3 b8c6:g
+w e2e4:t c7c5 d2d4:t d7d5 d1d2:g f7f6 f1c4:g c8h3 e1e2:g h3g2 c4d5:g e8d7
+w e2e4:t c7c5 d2d3:g d7d5 e4d5:g c5c4 d3d4:g d8d5 b2b4:g
+w e2e4:t g8h6 f1d3:g a7a6 c2c4:g c7c5 b2b3:g b8c6
+w e2e4:t c7c5 d2d4:t c5d4 f1b5:g f7f6 b5d7:g c8d7 d1f3:g a7a6 f3d1:g e7e6 h2h4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8e7 h2h4:g g8h6 c1h6:g d7d5
+w e2e4:t h7h5 g1h3:g d7d6 c2c4:g b8a6 d2d4:g
+b e2e4 e7e5:t f1e2 g7g5:g e2c4 b8a6:g g2g3 f8b4:g c4d5 c7c6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t a7a5 d1d7:g b8d7 g2g4:g d7f6 c1g5:g a8a7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t a2a3 d8a5:g b1d2 c8h3:g f3g5 b7b5:g g5h3 e8d8:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t c6d4 h2h4:g d4e6 f1b5:g f7f5
+b d2d4 g8f6:t c2c4 g7g6:g d1b3 e7e5:g b3a4
+b d2d4 e7e5:x c1f4 b7b5:g f4g3 d8h4:g e2e4 a7a6:g g3e5 f8c5:g a2a3
+w d2d4:t d7d5 e2e4:x b8d7 c2c4:g d5c4 a2a3:g g8h6 a3a4:g d7f6 f2f4:g c7c6 e1e2:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t e4e3 b2b3:g f6g4 c1e3:g g4h2 e3d2:g c7c6 f3f4:g f7f6
+b e2e4 e7e5:t d1f3 f8e7:g c2c4 f7f5:g f1d3
+b e2e4 e7e5:t g1f3 b7b5:g f3h4 g7g6:g d1e2 c7c5:g h2h3
+b d2d4 g8f6:t c2c4 c7c5:g d4c5 a7a6:g e1d2 d8a5:g b1c3
+w e2e4:t e7e5 g1f3:t f8d6 h2h4:g a7a6 e1e2:g a6a5 f3h2:g
+b e2e4 d7d5:g f2f4 c8g4:g e4d5 g4f5:g a2a3 e7e5:g d1g4 f7f6:g g4h5 e8d7:g
+b e2e4 e7e5:t d2d3 d7d6:g c2c4 g8f6:g b1c3 c7c5:g c1h6
+w e2e4:t c7c5 d2d4:t a7a5 b1c3:g a8a7 a2a4:g b7b5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f8b4:g c1d2 f6e4:g b2b3 d8g5:g b1c3 b4c3:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 b8d7:g g2g3 e7e6:g g1f3
+w e2e4:t e7e5 g1f3:t f8e7 g2g4:g d7d5 d2d4:g
+w e2e4:t c7c6 d1h5:g g8f6 g1f3:g b7b6 h5g6:g f6d5 b2b4:g
+w e2e4:t g7g6 b1a3:g c7c5 c2c4:g b7b5
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t b7b5 d2d4:g b5a4 f1a6:g f8d6
+b e2e4 c7c5:t d2d4 c5d4:t f1e2 d8a5:g c2c3 a5h5:g g2g4 h5h4:g c3d4 h4h3:g c1e3 d7d5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8h4 b1c3:g c6a5 c4f7:g e8f7 a2a4:g b7b5 d2d3:g
+w e2e4:t e7e6 d2d4:g d8f6 h2h4:g f6f2 e1f2:g b8c6 d1h5:g c6d8 b1d2:g f8d6
+w e2e4:t e7e5 g1f3:t f8c5 b1a3:g c5e3 f3e5:g a7a6 e5f7:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 f3g5:t f8a3 b1a3:g d7d6 d1e2:g f6g8 e2g4:g e8e7 g4d7:g c8d7 c4f1:g
+w e2e4:t e7e5 b1a3:g d7d6 c2c3:g f7f6 d1h5:g e8e7 h5d1:g b7b6 f2f4:g
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g d7d5 f1b5:g d8d7 d2d3:g d7b5
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 h7h5:g b5d3 f8a3:g c2c3
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 e7e6:g g1h3 f8c5:g h1g1
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t a7a6 f1d3:g c8d7 a3b4:g b8c6 e1e2:g e7e6 e2f3:g g8h6
+b d2d4 f7f5:g c1e3 e7e6:g a2a4 b8c6:g g2g3
+w e2e4:t e7e5 f2f4:g d7d6 a2a4:g d8h4 e1e2:g h4e1 e2d3:g e1e4 d3e4:g d6d5 e4e3:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d3 e7e5:g d1e2 c7c5:g c2c4
+w e2e4:t h7h5 g1f3:g d7d5 h1g1:g c8e6
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 f8b4:g d1d2 a7a6:g f2f3 c8e6:g d5e6 d8d6:g g2g4
+b e2e4 d7d5:g g1h3 e7e5:g e4d5 d8e7:g d5d6 g8f6:g d6d7 e7d7:g a2a4 g7g6:g
+b d2d4 g8f6:t c2c4 c7c5:g c1h6 g7h6:g b1c3 f6e4:g d1c2 e4c3:g c2c3 c5d4:g c3c1 d4d3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 c2c3:g a7a6 c4d3:g g8f6 d1c2:g h7h6 f3e5:g c6e5 f2f4:g
+w d2d4:t d7d5 e2e4:g c7c6 d1d2:g h7h5 g2g4:g d5e4 g1h3:g
+w e2e4:t f7f5 h2h4:g d7d5 d1f3:g c8e6 f3h5:g e6f7
+b e2e4 c7c5:t f1a6 d7d5:g g1h3 b7a6:g
+w e2e4:t f7f5 d1g4:g c7c5 g4f5:g c5c4 b2b3:g d8b6 f5c5:g c4c3 b3b4:g c3d2
+b e2e4 d7d5:g e1e2 h7h5:g c2c4 d5d4:g g1h3 d4d3:g
+b e2e4 c7c5:t a2a4 a7a5:g h2h3 h7h6:g f1e2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 h2h3:g h7h6 g2g4:g c6a5 b1a3:g a5c6 e1f1:g f8a3
+w e2e4:t c7c5 d2d4:t b8c6 c2c3:g a7a6 d4c5:g c6b8 f1a6:g d8a5 a6f1:g a5c7 f1d3:g
+w e2e4:t e7e5 c2c3:g b7b5 d1g4:g f8a3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1h5 f6h5:g c3e4 e8f7:g e4d2 c7c6:g f1b5 h5g3:g f2f3 a7a6:g
+b e2e4 e7e5:t e1e2 f7f5:g e4f5 d7d6:g c2c3 a7a6:g f2f3 c8f5:g
+w d2d4:t d7d5 h2h4:g a7a6 e2e4:g d8d7 b1c3:g g8h6 d1e2:g d5e4 g2g4:g d7d5
+w d2d4:t d7d5 e2e4:x d5e4 b1d2:g d8d4 d2c4:g d4d2 d1d2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t g8f6 h2h4:g f6d5 b2b3:g d5b4 f2f4:g b4a2
+w e2e4:t b8a6 c2c3:g g7g5 d1b3:g f7f6 d2d3:g e7e5 b3d5:g c7c6 g1e2:g
+b d2d4 g8f6:t g1f3 f6g4:g b1d2 a7a5:g a1b1 f7f5:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t e7e5 d1h5:g f8b4 c1f4:g b4f8 d4d5:g d8d7
+b d2d4 d7d5:t f2f3 d8d6:g c1f4 a7a5:g c2c3 b8c6:g b1d2 f7f5:g b2b4 c8d7:g f4d6
+w e2e4:t g8f6 c2c3:g f6g4 d1e2:g c7c6 e2e3:g h7h6 b2b3:g h6h5 e3d4:g b8a6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b2b4 d7d5:g b5a6 h7h5:g e4d5 b7b5:g b1a3 a8b8:g d5d6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 h7h5:g f1c4 c7c5:g e1f1 f6d5:g c4a6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d7 d8d7:g h2h4 h7h5:g
+w e2e4:t e7e5 g1f3:t f8c5 d2d4:g c5e7 g2g4:g e7g5
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t h7h5 a2a4:g b7b6 c4d5:g c8g4
+w e2e4:t e7e5 g1f3:t d8e7 b1c3:g g7g5 g2g4:g b8a6 b2b3:g a6b4 f1h3:g b4d5
+w e2e4:t d7d5 e4d5:g f7f6 h2h4:g e7e5 g1f3:g c8g4
+w e2e4:t e7e5 g1f3:t g8e7 f3g5:g e7g8 c2c4:g a7a5 d2d3:g b7b5 d1f3:g d7d5 g2g4:g
+b e2e4 d7d5:g f1a6 g8h6:g b2b4 b7b5:g g1f3 h8g8:g
+w d2d4:t d7d5 e2e4:x d5e4 h2h4:g f7f6 g1e2:g c8f5 b2b3:g f5h3 f2f3:g
+b e2e4 e7e5:t c2c4 f8c5:g b1c3 b8a6:g a2a4 c5f2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8d6 d1d3:g c8f5 b1d2:g c7c5 b2b3:g d8e7
+b e2e4 c7c5:t b2b3 h7h5:g g2g3 g8f6:g h2h4 c5c4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b1c3 b8c6:g f1d3 d7d6:g e1d2 e8d7:g h2h3 f7f5:g d2c2 b7b6:g
+w e2e4:t c7c6 g1e2:g h7h5 e2g1:g d8b6 a2a4:g b6c5 f1a6:g h5h4 a6b7:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g h1g1 a7a5:g f3h4 e7e6:g b1a3 e6d5:g
+w d2d4:t g8f6 a2a3:g b8c6 e2e4:g c6d4 c1g5:g b7b5 a3a4:g
+w d2d4:t d7d5 c2c4:t h7h5 d1a4:g c8d7 e1d1:g f7f6
+w e2e4:t e7e5 d2d4:t b8c6 f2f3:g g7g5 d1d2:g f8h6 d2f4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6d4 a2a4:g h7h5 f3d4:g c7c6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b8c6 g2g4:g e7e5 d2d4:g b4a3 g1f3:g d8b6 c1g5:g f8b4 c2c3:g
+w e2e4:t c7c5 d2d4:t e7e5 f2f4:g g8h6 c2c3:g b8c6 d1c2:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 c4e6:g b8a6 d2d4:g c7c5 h1g1:g f7e6
+b d2d4 d7d5:t c2c4 b7b6:g g2g3 a7a5:g c4d5 a5a4:g b1a3 e8d7:g f1h3 d7d6:g a3c2
+w e2e4:t c7c6 e1e2:g d7d6 c2c3:g g8h6 f2f3:g h6g8 e4e5:g b8a6 b2b4:g a6c7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:g d1d6 f7f6:g f1d3 e7d6:g a2a3 d8a5:g d3f1 a5f5:g
+w e2e4:t e7e5 f2f4:g c7c5 g1e2:g d8c7 b1c3:g g8h6 e2d4:g b7b6 b2b4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8d6 g2g4:g b7b5 f3e5:g g8h6 f1c4:g a7a5 c4f7:g
+w e2e4:t e7e5 b1c3:g g8h6 c3b1:g f8b4 f1c4:g b4f8 a2a3:g
+b e2e4 d7d5:g a2a4 e7e6:g f1b5 b8d7:g b5d7 e8d7:g a1a3 f8c5:g e4d5 d7e7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6a5 g2g4:g g7g6 c4a6:g a5c6 a6d3:g f8c5 d3c4:g d7d5 c4b5:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t b8a6 e2e4:g a6c5 g2g4:g f7f6 b1d2:g
+w d2d4:t d7d5 e2e4:x g8h6 f1a6:g c8g4 e4d5:g h6f5 c1d2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8a3 d1d5:g a3b4 d5d2:g a7a5 d2b4:g a5b4
+b e2e4 e7e5:t g2g3 h7h5:g g1f3 g7g6:g c2c4 a7a5:g d1a4 a8a7:g a4a5
+w e2e4:t c7c5 b1a3:g c5c4 d2d3:g c4d3 c2d3:g d7d5
+b e2e4 c7c5:t d2d4 c5d4:t h2h4 g8h6:g a2a3 h6f5:g d1f3
+w e2e4:t b8c6 b2b4:g c6b4 a2a3:g e7e5 g1e2:g g7g6 h2h4:g b4c2 d1c2:g
+b d2d4 d7d5:t d1d3 b8a6:g h2h3 d8d7:g g2g3 g8h6:g d3a3 d7g4:g e2e3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8a3 b1a3:g c8g4 d1a4:g b8d7
+b d2d4 d7d5:t c1e3 f7f5:g h2h3 b8c6:g f2f3 d8d6:g h1h2 g8f6:g
+w e2e4:t e7e5 g1f3:t g8f6 h2h4:g f8c5 c2c3:g d7d6
+w e2e4:t b8c6 d2d4:g f7f5 d1f3:g h7h5 c1f4:g g8f6
+w e2e4:t e7e5 d2d3:g f8a3 b2a3:g g7g6 c2c4:g g8f6 d1g4:g
+b e2e4 c7c5:t a2a4 a7a5:g a1a3 e7e5:g f1c4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1c3 f7f5:g d1a4 b7b5:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 b7b5:g g2g3 f7f6:g e4e5 e7e6:g d4e4 d8e7:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1e2 h7h5:g f3d2 h8h7:g f2f4 h7h6:g a2a3 g8f6:g d2f1 g7g5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d7d5 f1e2:g b8d7 a2a4:g f8c5 d1b3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8e7 a2a4:g e7a3 f3e5:g d8f6 d2d4:g c6e5 f2f3:g
+b d2d4 g8f6:t e2e3 e7e5:g f1b5 f8d6:g h2h4 f6g4:g d1f3 f7f5:g
+b e2e4 e7e5:t c2c4 c7c5:g b1a3 d8h4:g d1a4 g7g5:g d2d3 h4h2:g e1d2
+b d2d4 g8f6:t f2f3 g7g5:g b1d2 f6d5:g d2b1
+b d2d4 g8f6:t c2c4 e7e5:g f2f4 d8e7:g d4e5 a7a5:g
+w e2e4:t e7e5 d2d4:t g8e7 f1d3:g c7c6 a2a4:g f7f6 b2b4:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t a2a4 b5a4:g c1f4 e7e5:g h2h4 f8d6:g a1a4 e5e4:g g1f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b6 b2b4:g g8h6 f3g5:g f7f5 e4f5:g e5e4 d1h5:g e8e7 b1a3:g a8b8
+w d2d4:t d7d5 c2c4:t e7e5 d1a4:g b8c6 f2f3:g d8f6 a4b4:g
+b e2e4 e7e5:t f1a6 f8e7:g a2a4 e7c5:g f2f3 d7d5:g
+w e2e4:t b7b5 d2d3:g c8a6 b1d2:g g7g6 c2c4:g a6b7
+b e2e4 e7e5:t b1c3 g8f6:t g1h3 b7b5:g c3e2 b8a6:g f2f3 g7g5:g a1b1 h8g8:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h6 c4d3:g e8e7 d1d2:g c3d2 e1d2:g e7f6 g1e2:g g7g6
+b e2e4 d7d5:g e4d5 g8f6:t g1f3 e7e5:g b1c3 c7c6:g h2h4 b7b6:g
+w e2e4:t e7e5 g1f3:t e8e7 f1c4:g b7b5 f3e5:g b8c6 e5f7:g b5c4
+b d2d4 g8f6:t c2c4 c7c5:g b1a3 d8a5:g b2b4 g7g5:g c1g5 f8g7:g g5c1 c5b4:g c1e3 a5a6:g
+w e2e4:t d7d6 f1d3:g e7e5 d3b5:g c7c6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 c1e3:g c3b2 h2h3:g b8a6 a2a4:g g8f6 e3d2:g
+w e2e4:t e7e5 g1f3:t h7h5 f3e5:g a7a6 e5g6:g d8e7 h2h3:g e7h4
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t b1d2 f6g4:g d5d6 g7g5:g c4b5 e7e5:g e2e3 c5c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 e1f1:g e7d6 c4f7:g e8f8 f7g8:g f8g8 c2c3:g d6f8 a2a4:g
+b e2e4 e7e5:t b2b3 d8f6:g f1a6 f6f2:g e1f2
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 d7d5:g a2a4 c6b8:g f3g1 d8h4:g f1b5 b8c6:g e1f1 h4e4:g
+b e2e4 e7e5:t g1f3 b8c6:t b1c3 a7a6:g d2d4 g8e7:g f1c4 h7h5:g d4e5
+w e2e4:t c7c5 g1e2:g b7b6 g2g4:g h7h5 g4h5:g e7e6 e2c3:g g8e7
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t f8c5 e4d5:g c5a3 a4c6:g
+b d2d4 f7f5:g a2a4 b8c6:g h2h4 h7h5:g b2b4 c6d4:g c2c4 a7a5:g
+b d2d4 g8f6:t c2c4 c7c5:g g1h3 b7b6:g b1c3 h7h6:g c1e3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f8e7 f1b5:g d7d6 f3e5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8a3 d1d4:g e8e7 d4f6:g e7e8 c3c4:g g7g5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 c4f7:g e8f7 f3e5:g c6e5 d2d4:g e5c4 c2c3:g c4b6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 e1e2:g f8c5 f3g1:g c5f8 a2a4:g d8f6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8e7 f3d2:g d7d5 a2a3:g e7f5 d4e5:g c6e5 d2c4:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c1g5 d7d5:g f1c4 a7a6:g e4d5 f8b4:g
+w d2d4:t f7f5 e1d2:g e7e5 a2a4:g f5f4
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g f3g5 c6b4:g g5e6 d7e6:g d1d8 e7d8:g b1a3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8f6 d4e5:g c6d8 d1d7:g c8d7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a6 e1g1:g a8b8 f3e1:g c6a5
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t b1c3 h7h5:g f3d4 h5h4:g c3b5 e7e5:g f1d3 d8c7:g c1d2 c7a5:g
+w e2e4:t e7e5 b2b4:g b8a6 f2f4:g e8e7 h2h3:g a6b4 d1f3:g
+b d2d4 d7d5:t c2c4 e7e5:g d1d2 g7g6:g g1f3 c8f5:g c4d5
+w e2e4:t e7e5 d2d4:t f8c5 d4c5:g b8c6 d1d2:g b7b5 f1e2:g d8h4 d2d7:g c8d7 e1f1:g
+w d2d4:t d7d5 c2c4:t c8h3 f2f3:g h3f5 b2b4:g f5b1 d1a4:g c7c6
+w d2d4:t d7d6 a2a3:g h7h5 c1f4:g f7f6
+w e2e4:t e7e5 f2f4:g c7c5 d1f3:g d7d5 g2g4:g d8h4 e1e2:g a7a6 f4e5:g b7b6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t c6d4 f3d4:g e5d4 h1g1:g
+w d2d4:t d7d5 g2g4:g b8d7 c1f4:g a7a5 f4e3:g g7g6 a2a4:g d7b6
+w e2e4:t g8f6 d1e2:g c7c6 d2d4:g f6g4 b1c3:g e7e5 e2a6:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t g7g6 g2g4:g f7f5 f1c4:g d8d5 h2h4:g f5g4 e1f1:g d5h5 a1a2:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 f6h5:g f2f3 f7f5:g b1c3 h8g8:g c3e2 d8d5:g d2d3 b7b5:g
+w e2e4:t f7f5 c2c4:g g7g6 a2a3:g b7b6 f1d3:g e7e6 d3c2:g
+b d2d4 e7e5:x g1f3 c7c5:g c1g5 b8c6:g d1c1 c6b8:g
+w e2e4:t d7d6 h2h4:g f7f5 d1h5:g g7g6 h5d1:g b8c6 f2f4:g
+b d2d4 d7d5:t b1a3 c7c5:g d4c5 b8c6:g g2g4
+b e2e4 c7c5:t d1h5 b8a6:g h5d5 f7f5:g g1h3
+w e2e4:t c7c5 b1c3:g g7g6 g2g3:g b8a6 g1h3:g f7f6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4f7 e8f7:g f3e5 f7e6:g a2a3 b7b6:g
+w e2e4:t c7c5 b2b4:g d7d6 f1b5:g b8c6 h2h4:g c8e6 b5c6:g d8d7 c6d7:g
+w e2e4:t e7e5 g1f3:t d8f6 b1c3:g g7g6 f3e5:g g6g5 e5f7:g g5g4 g2g3:g f8d6 b2b4:g
+w e2e4:t g8h6 h2h4:g f7f5 d1e2:g e7e5
+b d2d4 f7f5:g e2e4 f5e4:t d1d3 e4d3:g d4d5 d3d2:g b1d2 g7g5:g d2e4 f8h6:g e4g3 e7e6:g f1d3
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 f8e7:g c1e3 f7f6:g g2g4
+w e2e4:t e7e5 g1f3:t d8e7 h2h4:g e7f6 b2b3:g b8c6 f1d3:g h7h5 d3b5:g f6g5 h4g5:g
+w e2e4:t e7e5 g1f3:t d8g5 a2a4:g b8a6 f3d4:g g5d2 e1d2:g a6b8 h2h3:g a7a6 d4c6:g
+w e2e4:t c7c5 b2b4:g c5b4 f2f4:g g7g6 f4f5:g g6f5 d1g4:g f8g7 e4f5:g g7b2 g4d4:g
+w e2e4:t e7e5 b1c3:t d7d5 b2b3:g a7a5 f1e2:g g8h6 e2b5:g b8d7 d2d3:g f8d6 d1f3:g
+w e2e4:t e7e6 c2c3:g f8e7 d1g4:g e7f8 g4e6:g d8e7
+w e2e4:t d7d5 a2a4:g c8g4 e4d5:g f7f6 c2c4:g e8d7 g2g3:g a7a6 b2b3:g
+w e2e4:t a7a6 g1f3:g g8f6 f1a6:g b8a6 a2a3:g f6h5 d2d4:g e7e5 b1d2:g h5f4
+b d2d4 d7d5:t b1a3 c8d7:g e1d2 e7e5:g e2e4 c7c6:g
+w d2d4:t d7d5 c2c4:t e8d7 c4d5:g e7e5 h2h4:g f8d6 b1d2:g b8a6 h1h2:g b7b6
+w e2e4:t e7e5 f2f4:x f7f6 a2a3:g e5f4 f1c4:g g7g6 e1e2:g f8c5 e2e1:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1f4 e7e6:g f1b5 c8d7:g d1d2
+b e2e4 c7c5:t d2d4 d8c7:g b1a3 c7a5:g e1e2 a5a4:g a3b5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t f7f5 d1c2:g b8c6 b2b4:g d8a5 b4a5:g
+b e2e4 c7c5:t g1f3 d7d6:t f1a6 b8c6:g b2b3 d8d7:g g2g3
+w e2e4:t h7h6 a2a4:g d7d5 b1a3:g c7c6 d2d4:g a7a6 c1h6:g a8a7 f1d3:g
+b e2e4 e7e5:t b1c3 g8f6:t c3b5 b8a6:g d2d3 f6e4:g g2g3 a6c5:g c1f4 e4f2:g f4c1 d7d6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t e1e2 c8h3:g f3g1 d8e7:g g1f3
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 b8c6:g d1d7 f6d7:g f2f4 c6d4:g b1c3 d7f6:g
+b e2e4 e7e5:t g1h3 c7c6:g d2d3 h7h6:g d3d4 f7f5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 c4e6:g e7a3 b2a3:g f7f6 b1c3:g c6a5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8d6 a2a4:g f7f5 b2b4:g e5d4 b1d2:g d6f4
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 b1c3:t b8c6 d1d7:g e8d7 c3d1:g d8a5 e1e2:g e7e5
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8e7 f1b5:g c6b4 b5d7:g e8d7 d1b3:g h7h6 b3c4:g b4a2 c4a2:g
+w e2e4:t b8a6 b2b3:g a8b8 c2c4:g f7f6 g2g4:g f6f5 d2d4:g
+w d2d4:t a7a5 c2c4:g g7g6 e2e4:g g8f6 f2f4:g
+b d2d4 d7d5:t h2h4 h7h5:g a2a4 c8h3:g g2g3
+w e2e4:t e7e5 c2c4:g f7f5 d1b3:g h7h6 b1c3:g g7g5 a2a4:g c7c6
+b e2e4 d7d5:g d2d3 b7b5:g g1e2 g8f6:g c2c4 e7e5:g d1b3 f8b4:g b1c3 c8g4:g b3a3
+w e2e4:t e7e5 b1c3:t f7f6 a1b1:g f8a3 g2g4:g a3d6 g1f3:g e8e7 a2a4:g f6f5
+w e2e4:t e7e5 g1f3:t d7d6 d1e2:g h7h5 d2d4:g g8f6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 b2b3:g f6d7 c1h6:g h8g8 h2h3:g c7c6 d1c1:g b7b5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1c4 f8e7:g e1d2 b7b5:g c4f7 e8f8:g f7d5 f8e8:g b2b4 g7g5:g
+b d2d4 g8f6:t c1g5 d7d5:g a2a3 d8d6:g b2b4 f6g8:g e2e3 c8h3:g g2g3 d6c5:g
+b d2d4 g8f6:t b1c3 h7h6:g c1d2 h6h5:g c3b5 h8g8:g b5d6
+w e2e4:t d7d5 a2a4:g c7c6 f1c4:g f7f5 d1f3:g a7a5
+w e2e4:t c7c5 g2g4:g d8a5 b2b3:g d7d6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8a6 g1h3:g d7d6 c3c4:g e7e6 d1d3:g g8f6 c1d2:g
+w d2d4:t d7d5 e2e4:x a7a5 a2a4:g h7h5 h2h4:g a8a6
+w e2e4:t c7c5 d2d4:t d8a5 d1d2:g d7d6 b2b3:g a5b4 g2g3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c6 c3d5:g d8d6 d5c7:g
+b d2d4 d7d5:t c2c3 c7c6:g d1a4 g8f6:g a4b4 a7a5:g b4e7 f8e7:g b1d2 g7g6:g h2h4
+b e2e4 e7e5:t f1c4 g7g6:g b1c3 g8f6:g c3a4 b7b5:g g2g4
+b e2e4 c7c5:t f2f4 e7e6:g g1h3 g8h6:g h3g5 f8d6:g
+b d2d4 g8f6:t b2b3 d7d5:g g1f3 b8d7:g f3h4 a7a5:g c2c4 e7e5:g g2g4
+w e2e4:t a7a5 b2b4:g e7e5 b4a5:g a8a5 d1e2:g d8h4 g2g4:g b8c6 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8f6 f3e5:g g7g5 c4f7:g f6f7 d2d4:g d7d6 e5f3:g e8d8 e1g1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a8b8 e1f1:g c6d4 c4d3:g g7g6 b1c3:g f7f5 f1e1:g c7c6 c3b1:g
+b e2e4 d7d5:g e4d5 g8f6:t g2g4 c8d7:g b1c3 g7g5:g a2a4 d7g4:g d2d4 c7c6:g c3e4 g4f5:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a4 f8e7:g d1e2 e7f6:g d2d4 d7d5:g f3g1 e8d7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1a6:g c6a5 f3h4:g f8c5 b1c3:g
+w d2d4:t f7f6 c1d2:g d7d6 d2h6:g b8d7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a8b8:g b5d3 h7h5:g d3a6 f8b4:g h2h4 b7a6:g h1h3 d8h4:g f3h2
+w d2d4:t e7e6 e2e3:g c7c6 b1c3:g g7g6 c3b5:g c6c5 d4d5:g d7d6 c1d2:g
+b e2e4 d7d5:g e4d5 h7h5:g a2a4 e7e6:g e1e2 e6e5:g e2d3 h5h4:g a1a2
+b e2e4 e7e5:t g1h3 d8e7:g d1f3 e7b4:g f3f5 d7d5:g g2g4 b4d2:g b1d2 g7g5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 a2a3:g d7d6 b1c3:g g8h6 d1d4:g a7a5 d4d3:g e8e7
+w e2e4:t c7c5 b2b4:g d7d5 e1e2:g c8f5 c2c4:g g8f6 e4f5:g f6d7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 c2c3:g f7f6 f3e5:g c6e7 d1e2:g c7c6 e2d3:g f6e5 c4f7:g
+w e2e4:t d7d5 g1f3:g e7e5 h2h3:g c8f5
+w e2e4:t e7e5 d2d4:t e5d4 g1e2:g c7c5 d1d4:g f8d6 d4g7:g d6f8 c2c4:g f7f5
+w e2e4:t b7b5 b2b3:g g8f6 c1b2:g f6e4 b2g7:g d7d5 g2g4:g c8g4 g7h8:g
+b d2d4 f7f5:g e2e4 f5e4:t c1f4 b7b5:g g1f3 a7a5:g b2b4 d7d5:g f4e5 g8h6:g d1c1
+b d2d4 e7e5:x d4e5 b8c6:t e5e6 g8h6:g e1d2 d8e7:g d2d3 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b1c3 h7h5:g b5a4 e8e7:g a2a3 h5h4:g g2g3
+w e2e4:t d7d5 f1e2:g c8e6 e2g4:g e8d7 c2c3:g d5d4 g1f3:g
+b e2e4 e7e5:t b1c3 g8f6:t a1b1 f6e4:g f2f3 g7g5:g f3e4 h7h5:g f1a6
+b e2e4 e7e5:t b1a3 c7c5:g c2c3 f7f5:g f1a6
+w e2e4:t c7c6 c2c3:g d8c7 f1a6:g b7a6
+w e2e4:t e7e5 g1f3:t a7a5 f1b5:g f8e7 b5c6:g f7f6 f3g5:g e7b4 c6b7:g h7h6 a2a4:g b4c5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t f8b4 f3d2:g b4a3 f2f3:g a3e7
+w e2e4:t g8h6 e1e2:g e7e6 e2e3:g f8d6 c2c3:g
+b e2e4 c7c5:t f1e2 h7h5:g e2h5 b8a6:g
+w d2d4:t a7a6 b2b3:g b8c6 h2h3:g c6a5 a2a3:g g7g6
+w d2d4:t c7c6 c1g5:g f7f5 g1h3:g e7e6 c2c4:g h7h6 d1c1:g d8f6
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 f1e2:g c8h3 g1f3:g d8d4 b2b3:g g8h6 e3d4:g g7g6 f3g5:g
+w e2e4:t e7e5 g1f3:t a7a5 f3e5:g g8h6 e5f3:g c7c6 b1c3:g d8g5 c3e2:g
+w e2e4:t f7f5 e4f5:g e8f7 f2f3:g d7d5 b1c3:g f7e8
+w e2e4:t a7a5 b2b3:g a5a4 f1a6:g a4b3 a6b5:g c7c6 b5d3:g g8f6 a2b3:g
+b d2d4 d7d5:t c2c4 e7e5:g c4d5 e5d4:g c1f4 d8d5:g b1d2 c7c5:g g1f3 b7b5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c4b5 f6g8:g d1d4 h7h5:g d4f6 b8c6:g e1d1 h5h4:g b1a3
+b e2e4 c7c5:t g2g3 e7e6:g d1f3 b7b6:g c2c4 g8h6:g f3f5
+b d2d4 g8f6:t c2c4 c7c5:g h2h4 b8a6:g d1a4 a6b4:g
+w e2e4:t e7e5 g1f3:t d8g5 f1e2:g b8c6 g2g3:g c6d8 e2c4:g
+b e2e4 e7e5:t b1c3 a7a5:g c3a4 a8a6:g f2f4 g8f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4g8:g d8f6 g2g4:g a8b8 e4f5:g
+w e2e4:t e7e5 g1f3:t d7d5 f1e2:g d8h4 f3h4:g c8f5
+w e2e4:t e7e5 g1f3:t g7g5 f1a6:g f8g7 f3h4:g b7a6 f2f4:g c7c5
+w d2d4:t g7g6 b1a3:g b8a6 f2f4:g b7b6 c1e3:g e7e6 d4d5:g d8h4 e1d2:g f8g7
+w d2d4:t d7d5 e2e4:g b8d7 f1c4:g a7a6 c4d5:g h7h5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6e7 c4d3:g g8f6 d3e2:g f6e4 c2c4:g e7f5 d2d4:g
+w d2d4:t d7d6 c2c4:g d6d5 a2a4:g e8d7 e2e4:g d7e8 d1d2:g
+w e2e4:t e7e5 g1f3:t d7d6 f1b5:g d8d7 b5e2:g a7a5 a2a3:g d7e6 f3e5:g e8e7
+b e2e4 e7e5:t d1h5 f8c5:g h5h3 h7h6:g f2f3 c5g1:g
+w e2e4:t c7c5 d2d4:t b8a6 d1g4:g d7d6 g4c8:g f7f5 g1f3:g a8c8 h2h4:g a6c7
+w d2d4:t e7e5 g1f3:g c7c5 f3g5:g e5e4 d4d5:g d7d6 a2a4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1h6 e7e6:g h6f4 b8a6:g d1d5 d8h4:g e4e5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3b1 g7g5:g g1f3 c7c6:g f1e2 d8a5:g b1d2
+b e2e4 e7e5:t f2f3 f8a3:g d2d3 g8f6:g
+b e2e4 d7d5:g b1a3 c7c5:g f1b5 c8d7:g b2b3
+w d2d4:t b8a6 e2e4:g e7e5 c1f4:g f8c5 a2a4:g c5b4 d1d2:g g8h6 g2g4:g d7d6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t b8a6 c3d5:g d8d5 a2a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g6 g2g3:g e8e7 b1c3:g a7a5
+b d2d4 f7f5:g d4d5 h7h5:g a2a3 b7b6:g c2c3 g8f6:g e2e4 f5e4:g
+w e2e4:t c7c5 f2f4:g d8b6 d2d4:g b6e6 d1h5:g
+w e2e4:t a7a6 f1d3:g d7d6 b1a3:g g7g5 g1e2:g
+w e2e4:t c7c6 f1c4:g g8f6 c4f7:g e8f7 d1h5:g g7g6
+w e2e4:t b7b6 f2f3:g c8a6 c2c4:g d8c8 g2g3:g b8c6 d1c2:g b6b5
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 f6d5:g d1e2 b7b5:g e2e7 e8e7:g c2c3 b5b4:g h2h3 b4c3:g
+w e2e4:t e7e5 f2f4:x d8f6 f4e5:g f6e6 a2a3:g f7f5 b2b3:g b7b6 d1h5:g e8e7 h5e8:g e7e8
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8g4 c3a4:g b7b5 h2h4:g g7g5 f1b5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t g8f6 g2g4:g c8e6 f1c4:g d8d7 d1f3:g g7g6 c4d3:g
+b d2d4 e7e5:x b1a3 d7d6:g a3b5 c8e6:g c2c4 e5d4:g f2f4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t e8e7 a2a4:g g7g6 e2e4:g d8e8 e4e5:g c8d7
+b d2d4 f7f5:g e2e4 f5e4:t g1e2 h7h5:g c1g5 d7d5:g e2c1 h5h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 g2g4:g f8a3 e4d5:g d8d5 f3e5:g c6d8 h2h4:g e8f8
+w d2d4:t d7d5 c2c4:t d8d7 g2g3:g d7d8 c1h6:g d5c4 d1d3:g c8h3
+w e2e4:t a7a6 e4e5:g b8c6 f1a6:g a8a6 b1c3:g c6a7 d2d3:g
+w e2e4:t e7e5 d2d4:t b7b6 f2f3:g c8b7 a2a4:g b6b5 g2g4:g b7e4 h2h4:g e4f3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8e7 f3e5:g
+b e2e4 c7c5:t d2d4 c5d4:t c1e3 d4e3:g f1e2 d8b6:g e2b5 f7f5:g b2b3 f5e4:g g1f3 b8c6:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t e2e3 g7g5:g b1c3 d7d5:g c4d5 g4f2:g a2a4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8g5 c1d2:g g5h6 d2g5:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3a4 f6g8:g c4d5 h7h5:g c1f4 c7c5:g a2a3 a7a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4d3 a2a4:g b7b5 f1d3:g e7e6 a4b5:g g8e7 d1g4:g e7f5 c1h6:g
+b d2d4 g8f6:t b2b4 d7d5:g c1e3 d8d6:g e3f4
+w e2e4:t c7c5 c2c3:g g8f6 g2g4:g e7e5
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t d1c2 f8d6:g h2h4 d6e5:g e2e3 h7h5:g c4c5 b8a6:g c2e2 g4e3:g
+b d2d4 d7d5:t c2c4 e7e5:g c1e3 b8c6:g h2h3 f8b4:g b1d2 c8d7:g f2f3 d7f5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 c1e3:g f8c5 d1d4:g b7b5 d4c5:g b8c6 c5c6:g
+b e2e4 c7c5:t d2d4 c5d4:t a2a3 d4d3:g c1f4 d7d5:g d1f3 d3c2:g b1d2 g8f6:g f3g3
+w e2e4:t f7f5 c2c3:g b8c6 b2b4:g c6b8 d1e2:g e7e6 e2c4:g
+b e2e4 e7e5:t b2b4 b8a6:g a2a3 g7g6:g b4b5 a6c5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t g8f6 a4b5:g f6g8 a1a4:g c8b7
+b e2e4 e7e5:t g1f3 f8b4:g f1c4 b4d2:g e1d2 g7g5:g a2a3 c7c6:g
+w e2e4:t b8c6 f2f4:g f7f5 d1h5:g g7g6 h5h3:g g8f6 a2a3:g h8g8
+b e2e4 e7e5:t g1f3 f8c5:g g2g4 f7f6:g f1g2
+b e2e4 d7d5:g d1f3 e7e5:g f3e3 c7c6:g e1e2 a7a5:g g2g3 e8d7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b8c6 d1g4:g c8g4 b2b4:g d8d4 f1e2:g d4e3 b4b5:g g7g5 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d6 f3d4:g e8e7 e1e2:g f7f6 d4f5:g c8f5
+b e2e4 d7d5:g e4d5 g8f6:t b1c3 f6e4:g g2g4 c8f5:g f1c4 g7g5:g c4d3 a7a6:g
+b e2e4 c7c5:t f1b5 a7a6:g d2d4 c5d4:g b5a6 a8a6:g
+b d2d4 g8f6:t c2c4 f6g4:g f2f3 a7a5:g f3g4
+w e2e4:t f7f6 b2b4:g h7h5 h2h4:g b7b5 d2d4:g c7c5 f2f4:g
+b e2e4 e7e5:t f2f4 d7d5:g f1b5 b8d7:g b5d7 c8d7:g g2g3 b7b6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 c4f7:g e8f7 h2h4:g g7g6
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 c1a3:g b8a6 g1e2:g h7h6 a3e7:g b7b5 a1a6:g g8e7 a6a4:g
+b e2e4 e7e5:t f1e2 d7d6:g e2b5 b8c6:g b1c3 g7g5:g
+w e2e4:t a7a5 h2h3:g d7d6 g2g4:g a8a6 g4g5:g f7f6 c2c4:g e8f7 d1c2:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t c6b4 g2g4:g e5d4 f3d4:g f6e4 d4c6:g
+b d2d4 d7d5:t d1d3 g7g5:g c2c3 h7h5:g d3g3 h5h4:g g3e3
+w e2e4:t c7c5 d2d4:t d8a5 b2b4:g a7a6 a2a3:g e7e5 b1c3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 e1f1:g d7d6 d2d4:g c6a5 f3e5:g g7g5 h2h4:g f7f5
+b e2e4 e7e5:t g1f3 d7d6:g f3g1 g8f6:g f1e2 b7b5:g e2b5
+w d2d4:t g8f6 b1d2:g f6e4 d2e4:g f7f6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d7d5 e4d5:g c8e6 f3e5:g e6d7 f1e2:g d7a4 e2a6:g f4f3 d2d4:g b8c6
+b d2d4 g8f6:t b1c3 e7e6:g c3d5 d7d6:g
+b e2e4 c7c5:t g1f3 d7d6:t h2h3 f7f6:g f3e5 b8a6:g c2c3 g8h6:g a2a3 f6e5:g d1a4 d8d7:g a4d7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f1b5 d8d7:g e1f1 f7f5:g b5d3 a7a6:g f3d2
+b e2e4 c7c5:t d2d4 c5d4:t g1h3 a7a6:g f2f4 g7g6:g h3f2 d7d5:g d1d3 b7b5:g b1a3 d5e4:g f4f5
+b e2e4 e7e5:t b1c3 a7a5:g e1e2 d7d6:g d2d4 c8h3:g c1e3 a8a6:g g2g3 h7h5:g g3g4
+b e2e4 c7c5:t f1e2 c5c4:g c2c3 d7d6:g e2h5 e7e6:g d1a4 c8d7:g f2f3
+w e2e4:t e7e5 g1f3:t f8e7 f3g1:g d7d6 h2h4:g c7c6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a6 b1c3:g c6d4 c4a6:g f8c5 e1g1:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 d5c4:g d1a4 c7c6:g h2h4 c8d7:g c3b5
+b e2e4 c7c5:t f2f4 d7d6:g f1c4 g8f6:g e4e5
+w e2e4:t e7e5 d1e2:g h7h6 g2g4:g f8d6 e2d1:g a7a6 a2a4:g a6a5
+w e2e4:t g8f6 d1g4:g d7d6 h2h4:g b8a6
+b e2e4 e7e5:t f1d3 g8h6:g b1a3 f7f5:g a3b5 f8a3:g d3c4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 b2c3:g d8f6 d1d7:g e8d7 e4e5:g f6f5 f1b5:g
+b e2e4 e7e5:t h2h4 c7c5:g b2b3 g7g6:g f1b5 d8f6:g b5a4 b8a6:g g2g4 e8e7:g b1c3
+w e2e4:t b8c6 d2d4:g g7g6 a2a3:g f8g7 d1f3:g c6a5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t h2h4 h7h5:g a2a3 f8a3:g b1a3 g7g5:g h1h3 g5h4:g f3e5 c6e5:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t d7d5 d1d3:g d8d7 d3e3:g d5c4 h2h4:g d7d4
+b e2e4 c7c5:t d2d4 c5d4:t a2a4 g8f6:g b1c3 g7g5:g d1e2
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t b1d2 a7a6:g c4c5 b7b5:g e2e4
+w e2e4:t e7e5 g1f3:t g8f6 c2c3:g f8d6 f1d3:g d6b4
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c7d6:g e2e3 g7g6:g f1a6 d8e7:g c1d2 e7e4:g a6c4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t g1f3 g4f2:g c1f4 f7f6:g d1d6
+w e2e4:t d7d5 b1a3:g d5e4 g1e2:g c7c5 b2b4:g d8d2 e1d2:g c8g4
+w e2e4:t e7e5 f2f4:g b8c6 b2b4:g d8e7 g2g4:g f7f5 a2a4:g e7b4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8d6 g2g4:g c8d7 c3a4:g
+b e2e4 e7e5:t d1e2 b8c6:g f2f3 f8b4:g e1d1 g7g5:g e2d3 b4a3:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d3 b8c6:g f3d4 c5c4:g d3c4 b7b6:g a2a4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1f3 g7g6:g d1d7 c8d7:g h1g1 f8h6:g f1e2 g8f6:g c1f4 b8c6:g e4e5
+w e2e4:t f7f6 b2b3:g e7e6 g1f3:g b8c6 d2d4:g e8f7 f3g5:g
+b e2e4 e7e5:t b2b4 g7g6:g h2h4 f7f5:g b1a3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f7f6 e5e6:g f8b4 b1d2:g d5c4 d1a4:g e8f8 g2g3:g b4d2 c1d2:g d8d4
+w e2e4:t c7c5 d2d4:t a7a6 f1c4:g g8h6 c1e3:g h6f5 d1d3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b1c3 a8b8:g c3a4 c6e7:g
+w e2e4:t e7e5 d2d4:t g8h6 g1h3:g h8g8 c1h6:g d7d6 d4d5:g f7f6 c2c4:g
+b e2e4 c7c5:t d1g4 d7d6:g g1e2 e7e5:g g4f3 g7g5:g e2g1 a7a6:g c2c3 c5c4:g
+b d2d4 d7d5:t c1d2 f7f5:g b1c3 a7a5:g c3b5 h7h5:g b5c7 e8f7:g
+b d2d4 d7d5:t c1h6 c8f5:g h6g7 f5e6:g b1d2 f7f5:g g7e5
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t h2h3 d8e7:g c3b1 e8d8:g g1f3
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 f8c5:g h2h4 f7f5:g c4d5 g7g6:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 b2b3:g d8d7 d4d5:g b7b6 d1h5:g d7f5
+b e2e4 d7d5:g e4d5 d8d7:g f2f3 a7a5:g g2g4 d7e6:g d5e6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g7g5 d1a4:g b8c6 c4d5:g e8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 d2d4:g c6d4 c4b3:g d4b5 f3e5:g b7b6 f2f4:g c5f2 e1f2:g b5a3
+w d2d4:t f7f5 f2f3:g e8f7 b1d2:g d7d6 d4d5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g h7h5 h2h3:g b8c6 d1d7:g e8d7 c4d3:g d8f6 d3c4:g h5h4 c4b3:g
+w e2e4:t g8f6 g2g4:g e7e6 d2d4:g b7b6
+w e2e4:t e7e6 g1h3:g h7h6 a2a4:g a7a6 e4e5:g b7b6 b2b4:g b8c6 h3f4:g c6a7
+w d2d4:t d7d5 c2c4:t e7e6 d1a4:g b8c6 a4c2:g h7h6 c2d2:g f8d6 f2f4:g d6c5 e1d1:g
+w e2e4:t c7c5 f1c4:g h7h6 c4f7:g e8f7 d2d4:g f7e6 e1d2:g b7b5
+b d2d4 d7d5:t c2c4 e7e5:g c1f4 f7f6:g e1d2 f8d6:g f4e5 g8h6:g b1a3 d6e5:g h2h4
+w e2e4:t e7e5 g1f3:t f8b4 c2c4:g b4d2 e1d2:g d8h4 d2d3:g g8f6 f3d2:g h4f4
+w d2d4:t d7d5 c2c4:t c8d7 c1f4:g d7e6 b1c3:g d8d7 h2h3:g g8h6 g2g4:g h6g8 d1c1:g
+w e2e4:t e7e5 g1f3:t c7c6 f3e5:g b7b6 g2g4:g f8d6 e5d3:g d6f4 b1a3:g f4e5
+b e2e4 e7e5:t g1f3 b8c6:t g2g4 h7h5:g f1b5 g8h6:g b5c6
+w e2e4:t c7c5 d2d4:t g7g5 c1f4:g b8c6 g2g4:g f7f5 g1h3:g g5f4 c2c4:g g8f6 b1c3:g
+b e2e4 d7d5:g b2b3 c8f5:g f2f3 f7f6:g f1c4 d5d4:g e1e2
+w e2e4:t g8f6 d1f3:g b7b5 g2g4:g c8b7 f1e2:g b7c6 a2a4:g
+b e2e4 e7e5:t g1h3 c7c5:g c2c3 g7g5:g d2d4 d8e7:g b1a3 g5g4:g
+b d2d4 d7d5:t b1a3 f7f6:g c1f4 g8h6:g h2h4
+w e2e4:t e7e5 g1f3:t c7c5 f3h4:g d8e7 d2d4:g e5d4 f1e2:g
+w e2e4:t h7h6 c2c3:g e7e6 d1a4:g b7b6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t c7c5 c1e3:g d8b6 c3d4:g b8a6 a2a4:g b6b2
+w d2d4:t e7e6 g2g4:g c7c6 g4g5:g f8e7 g1f3:g d8b6 d4d5:g e7g5
+w e2e4:t g7g5 b1a3:g a7a6 h2h4:g c7c5
+w e2e4:t e7e5 g1f3:t g8h6 f3g1:g f7f6 g2g3:g e8e7 a2a3:g d7d6
+w e2e4:t e7e5 b1c3:t b8c6 a2a3:g h7h5 c3b5:g h8h7 d1h5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t g7g6 c3d5:g f8c5 b2b3:g d8d5 d1c1:g f6d7 c4d5:g d7f6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8e7 c1f4:g g7g6 g2g4:g b8c6 d1c2:g c6d4 g1e2:g d4f3
+w e2e4:t e7e5 d2d4:t f8b4 c2c3:g g7g5 g2g3:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 e1g1:g g7g5 h2h4:g a8b8
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g f7f6 c4b3:g c6a5 b3c4:g g8e7 c4b3:g e7d5 b4b5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t d8e7 c4d3:g d7d6 g1h3:g
+b e2e4 e7e5:t f2f4 f8d6:g f1a6 d8h4:g e1e2 h4e1:g e2d3 e1e3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 c7d6:g g1f3 g8f6:g c1g5 d8c7:g g5h6 c7a5:g
+w e2e4:t e7e5 g1f3:t a7a5 f3d4:g b8c6 d4e6:g a8b8 f1d3:g f8c5 c2c4:g g8h6 e6d4:g e5d4
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x d8f6 c4d3:g a7a5 e1f2:g f6c3 f3d4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t e4e5 f7f6:g d1e2 a7a5:g e2h5 g7g6:g f2f4 d7d6:g h5g5
+w d2d4:t d7d6 g1h3:g a7a6 c2c4:g c7c6 d1a4:g d8b6 a4a5:g c8h3 a5b4:g h3e6
+w e2e4:t d7d6 c2c4:g f7f6 f1e2:g g8h6 b1a3:g a7a6 f2f3:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 b7b5:g b2b4 f8c5:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b3 d8h4:g h2h3 g8e7:g f3h2 h4f2:g e1f2 a7a5:g f1a6
+b e2e4 e7e5:t h2h3 d7d5:g a2a4 g8f6:g d2d3 f6e4:g c1g5 c8h3:g g2g4
+w e2e4:t b8c6 g2g4:g h7h5 g4g5:g h8h7 d1h5:g h7h6 d2d4:g
+b e2e4 c7c5:t f2f3 c5c4:g f1c4 h7h6:g h2h4 d7d6:g
+b d2d4 f7f5:g c1d2 b7b6:g b2b3 c7c5:g c2c3 c5d4:g
+w e2e4:t e7e6 a2a4:g a7a6 g2g3:g g8e7 c2c4:g g7g5 d1b3:g f7f6
+b e2e4 d7d5:g f1c4 b7b5:g b1c3 c8e6:g a2a3 f7f5:g c4b5
+w e2e4:t e7e5 d2d4:t a7a5 f1d3:g c7c6 d3b5:g h7h6 e1f1:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8a3 c4f7:g e8e7 f3e5:g a3d6 e1g1:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1b5:g h7h5 g2g3:g g8f6 b5a6:g f6d5 e1g1:g c6b4 f1e1:g d8g5
+b e2e4 c7c5:t d2d3 g7g6:g f2f3 d8a5:g b1c3 b8a6:g g1e2 g8f6:g a2a3 f6e4:g f3f4
+w d2d4:t e7e5 e2e4:g d7d6 d1g4:g c8f5 c1d2:g g8f6 b2b4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a8b8:g f3h4 e8e7:g g2g4 a7a5:g b5c4 g7g5:g
+b e2e4 e7e5:t d1f3 d7d6:g f1c4 c8e6:g g2g4 g8e7:g f3f7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 d2d4:g f8b4 e1f1:g d7d5 f3d2:g b7b6 c4d3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 b8d7:g e2e4 d7e5:g f1b5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 c4f7:g e8e7 e1e2:g h7h6
+b e2e4 e7e5:t f1e2 b7b6:g c2c4 d8f6:g g2g4 f6f3:g
+w e2e4:t f7f5 b2b4:g h7h5 c2c4:g c7c5
+b e2e4 c7c5:t f2f3 e7e6:g c2c4 g8f6:g f1d3 d7d5:g
+b d2d4 d7d5:t c2c4 e7e5:g b1a3 g7g5:g e2e4 b7b5:g c4c5 e8d7:g
+b d2d4 f7f5:g e2e4 f5e4:t b2b3 e7e6:g b1d2 c7c5:g d2e4 a7a5:g e4g5 a5a4:g
+w e2e4:t e7e5 g1f3:t c7c5 a2a4:g d8b6 e1e2:g
+w e2e4:t a7a6 f2f4:g b7b5 d2d4:g b8c6 c1e3:g f7f5 g1f3:g
+b e2e4 e7e5:t d2d3 c7c5:g b1c3 g8e7:g f2f3 g7g6:g f3f4 e7f5:g g1e2 f8e7:g e2g1
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g c7c5 b1c3:g h7h6 c4b3:g f7f5 d1h5:g
+w d2d4:t b8c6 f2f3:g f7f5 h2h4:g g8h6 e2e4:g h6g4 f1c4:g f5f4 e4e5:g
+b d2d4 d7d5:t c2c4 e7e5:g d1c2 f8d6:g h2h3 f7f5:g e2e3
+w d2d4:t g7g5 c1d2:g g8h6 g2g3:g a7a5 f2f4:g
+w e2e4:t c7c5 b2b4:g d8a5 h2h3:g e7e5 b4c5:g b8a6 c5c6:g a5d2 d1d2:g b7c6 d2d7:g e8d7
+w e2e4:t e7e5 g1f3:t h7h6 f3e5:g a7a6 e1e2:g f8c5 e5f3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 f7f5:g d1e2 b8a6:g e2c4 d8d6:g c4d4 g7g5:g f1b5 e8f7:g b5f1
+b d2d4 d7d5:t e1d2 e7e6:g d2e3 c7c5:g
+w e2e4:t g7g5 e4e5:g c7c6 f1d3:g f7f6 e5f6:g
+b d2d4 d7d5:t a2a4 b8c6:g d1d2 c8h3:g d2g5 h7h5:g g2g4 d8c8:g e2e4
+b e2e4 e7e5:t c2c4 d8e7:g d1e2 h7h6:g d2d4 c7c6:g f2f3
+b e2e4 e7e5:t a2a4 d7d5:g d1e2 c7c5:g g1f3
+b d2d4 f7f5:g b1a3 c7c5:g a3b5 b8a6:g a2a3 c5d4:g
+w e2e4:t g7g5 e4e5:g h7h6 f1a6:g c7c5 a2a3:g d8b6 a1a2:g b6f6 e1f1:g b7b5
+w e2e4:t e7e5 g1f3:t f8a3 d2d4:g g8e7 f1d3:g
+w e2e4:t g8f6 f2f4:g f6e4 f1b5:g b8c6 c2c4:g c6d4
+b d2d4 g8f6:t b2b3 h8g8:g b1c3 h7h6:g f2f4 f6g4:g e1d2 g4e5:g f4e5 b7b5:g
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 c8h3:g e2f1 h3f5:g
+w e2e4:t c7c5 d2d4:t h7h6 d4c5:g b8a6 c1e3:g
+b d2d4 d7d5:t h2h4 h7h5:g f2f3 c8e6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4f7:g e8f7 f3e5:g f7e6
+w e2e4:t d7d6 f1b5:g b8d7 h2h4:g c7c6 b5c6:g b7c6 a2a4:g c8a6 g1e2:g a6e2
+w e2e4:t e7e5 g1f3:t g7g5 c2c4:g h7h6 f3g5:g d8f6 b2b4:g b8c6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t f3h4 c6b4:g h4f3 a7a5:g b5c6 b4d3:g c2d3 g7g6:g h2h4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 f1b5:g f6g8 a2a3:g f8c5 f3e5:g d8f6
+w d2d4:t f7f6 c2c4:g b8a6 f2f4:g g7g6 b2b4:g a6c5 d1b3:g b7b6 e1f2:g c8a6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d2 h7h5:g d2e2 f7f5:g e1d1 f5f4:g e2a6 d7d6:g a6c4
+w e2e4:t c7c5 f1b5:g f7f6 b5c6:g h7h5
+b d2d4 d7d5:t g2g4 h7h6:g c1e3 e7e6:g b1c3 f8e7:g d1c1 e6e5:g e3g5
+w e2e4:t h7h5 f2f3:g g7g5 d2d4:g b7b5 a2a4:g b5a4 f1b5:g
+w d2d4:t c7c6 b1d2:g d8a5 b2b4:g h7h5 d2c4:g g7g6 d4d5:g a5a4 c4d6:g
+b d2d4 d7d5:t b1d2 b7b5:g e2e4 f7f6:g d1h5
+b d2d4 g8f6:t b1d2 g7g5:g d2b1 e7e5:g b1c3 e5d4:g
+w e2e4:t b8c6 h2h3:g c6b8 c2c4:g b7b5 b2b4:g
+w e2e4:t b8c6 a2a4:g c6e5 d1f3:g e7e6
+b e2e4 e7e5:t b2b4 f8c5:g b4b5 b8c6:g g2g3 a7a5:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 c7c6:g g5h6 f8b4:g g2g4 f6g4:g
+w e2e4:t h7h5 g2g4:g e7e6 b2b4:g e8e7 f2f4:g b7b5 g1f3:g e7f6
+b e2e4 c7c5:t e1e2 d7d5:g e4d5 g7g5:g c2c4
+b d2d4 d7d5:t c1e3 b8c6:g d1c1 f7f5:g f2f3 b7b5:g
+w e2e4:t e7e5 f2f4:x f8d6 b1c3:g e5f4 d1f3:g d8e7 d2d3:g c7c6
+w d2d4:t e7e6 a2a4:g f8d6 a1a2:g g8f6 h2h4:g h8g8 e2e4:g
+w e2e4:t e7e5 f2f4:x b8c6 f1c4:g g7g6 a2a3:g e8e7 d2d3:g a7a5 g1e2:g b7b5
+w e2e4:t e7e5 f2f4:x a7a5 g2g4:g g8h6 f4e5:g b8c6 a2a4:g f7f5
+b d2d4 d7d5:t f2f4 a7a5:g c1d2 b8c6:g d2e3 c8e6:g e1d2 e8d7:g d2c3 c6e5:g
+w e2e4:t e7e5 d2d3:g f8a3 d1f3:g d8g5 b2b4:g g5d2 e1d2:g h7h5
+b d2d4 d7d5:t g1f3 b8c6:g c1g5 h7h6:g g5e7 e8e7:g h1g1 e7e6:g b1d2
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 d2d4:g f7f5 c1d2:g f5e4 f3h4:g
+w e2e4:t e7e5 d2d4:t c7c6 d1d2:g e5d4 f1a6:g d8e7 a2a4:g d7d6 a6b7:g
+w e2e4:t e7e5 g1f3:t e8e7 f1b5:g h7h5 b5f1:g e7d6 a2a4:g
+w e2e4:t e7e5 g1f3:t f8a3 h2h4:g e8f8 b2b4:g g7g5 c1a3:g d7d5 b4b5:g c7c5
+b e2e4 c7c5:t g1e2 e7e5:g e2g3 d7d6:g d1g4 d6d5:g g4e6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2b4 e7e6:g f1d3 g8f6:g h2h3 e8e7:g a2a3
+w d2d4:t a7a6 f2f4:g d7d5 a2a4:g b7b5 e2e4:g b5a4 f1c4:g
+w e2e4:t f7f5 g1f3:g f5e4 f1e2:g b8c6 b1c3:g c6b4 c3d5:g e7e6
+w d2d4:t d7d5 e2e4:x d5e4 a2a4:g a7a6 f2f3:g a8a7 c1d2:g a6a5 h2h3:g e7e5 f3e4:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g f3d2 e7a3:g b1a3 c6b4:g d2b1 d7d5:g c1d2 b4c2:g
+w e2e4:t e7e5 f2f4:g b8a6 h2h4:g c7c6 d1f3:g
+b e2e4 e7e5:t f2f3 f8d6:g f1a6 b7a6:g b1a3 h7h5:g a3b1 c7c5:g c2c3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 e4d5:g c8e6 f3e5:g g7g6 e5g6:g g8h6 g6f8:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t d2d4 b7b5:g c1g5 e5d4:g g5f6
+w e2e4:t e7e5 h2h3:g d8g5 h1h2:g d7d5 e4d5:g f8c5 b1c3:g c5e3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8b4 d2d4:g d7d5 d4e5:g c6b8 f1d3:g c8h3
+b e2e4 e7e5:t d2d3 h7h5:g h2h4 f8b4:g c1d2 f7f6:g d2b4 f6f5:g b4e7 d7d5:g
+w e2e4:t e7e5 f2f4:x d8e7 g1e2:g b7b6 f4f5:g d7d6 c2c4:g b8c6 a2a4:g e7h4
+b e2e4 d7d5:g e1e2 b8c6:g d1e1 g7g6:g e2f3 c6d4:g f3g3
+b e2e4 e7e5:t c2c4 c7c5:g b2b4 d7d5:g d1h5 d8b6:g h5g4 f7f6:g g1f3 b6d8:g g4d7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8h6 c4d3:g b7b5 d3b5:g c6b4
+b e2e4 d7d5:g e4e5 c7c5:g f1a6 e8d7:g a2a4 b7a6:g e5e6 d7c7:g d1e2 c7c6:g
+b e2e4 e7e5:t g1h3 b7b5:g f2f3 d8g5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t d1e2 f6g4:g f3g1 h8g8:g c2c3 h7h5:g b5c6 g4h6:g e1f1 h5h4:g f1e1
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8c5 c3e2:g d7d6 c4b5:g c8d7 g2g4:g f6h5 a2a4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h5 g2g3:g c6b8 e1g1:g b8a6 b2b4:g a6c5 d1e2:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t h7h5 a3b4:g a7a5 b4a5:g h8h6 d2d4:g b7b6 d1h5:g b6a5 h5f7:g
+b e2e4 c7c5:t d2d4 c5d4:t e4e5 b7b5:g d1d4 f7f5:g b1a3 d8a5:g c1d2 g7g5:g d4d6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t b2b4 c6e7:g c3a4 e7f5:g h2h3 f5e3:g f3g5 e3g2:g f1g2
+w e2e4:t e7e5 g2g4:g c7c6 c2c4:g b7b6
+w e2e4:t g7g6 f2f3:g c7c6 g2g4:g a7a5 a2a4:g c6c5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g7g6 c4f7:g e8f7 f3e5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4d3 c3c4:g f8d6 d1d3:g g7g6 a2a4:g c6e7 c1h6:g
+w d2d4:t d7d5 c2c4:t g8f6 e1d2:g f6e4 d2e1:g b8d7 a2a4:g
+w e2e4:t e7e5 g1f3:t c7c6 b2b4:g f8d6 c2c4:g
+w e2e4:t e7e5 b1c3:t f8c5 d1f3:g d8h4 f3g4:g f7f6 d2d4:g c5f8 g4f4:g d7d6
+w e2e4:t d7d5 e4d5:g c8e6 d5e6:g d8d5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 a2a3:g c6b8 f3g1:g d7d6
+w d2d4:t d7d5 c1g5:g e8d7 f2f4:g c7c6 g1f3:g f7f5 e2e4:g h7h5 e4d5:g g8h6
+w d2d4:t e7e6 e2e4:g d8g5 c2c4:g b8c6 g1f3:g
+b d2d4 g8f6:t g1f3 b7b5:g f3h4 e7e5:g d4e5 f6d5:g f2f3 d5c3:g h4f5 f8a3:g
+b d2d4 g8f6:t d1d3 e7e6:g c2c4 h8g8:g d3a3
+w e2e4:t c7c5 d2d4:g h7h6 a2a4:g h6h5 a1a2:g h8h7
+b e2e4 e7e5:t h2h4 d7d6:g g1e2 c7c5:g d2d3 f7f6:g d3d4
+w d2d4:t d7d5 e2e4:x c8g4 b2b4:g g4f5 e4d5:g g8f6 d1g4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1d3:g a7a5 h2h4:g f7f6 f3h2:g c6b8 h2f3:g
+b d2d4 g8f6:t c2c4 e7e5:g d1d2 c7c5:g e1d1 h7h5:g d2e3 d8e7:g g1h3 f6g8:g h3g1
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g h7h6 f3e5:g c6e5 c1b2:g a7a6 a2a3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t f7f6 f3d4:g b7b6 d1h5:g e8e7
+b e2e4 c7c5:t f1b5 d8c7:g h2h4 c7b6:g d2d3 b6b5:g f2f4 f7f5:g d1h5
+b e2e4 e7e5:t b1c3 g8f6:t d1g4 f8c5:g a2a4 c5f8:g g4f5 b8a6:g c3b5
+b d2d4 d7d5:t c2c4 e7e5:g d1a4 b8c6:g e2e4 d8d7:g f2f3 c6a5:g a4b3 e5d4:g g1h3
+b d2d4 g8f6:t c2c4 c7c6:g g2g4 g7g6:g c1e3 e7e6:g
+w e2e4:t d7d6 b2b4:g g7g6 d1e2:g c8g4 f2f3:g f7f5 e1d1:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 f6e4:g f3e5 e4d2:g e5f3 h7h5:g b1d2 c7c6:g f1c4 g7g6:g c4d3
+b e2e4 e7e5:t h2h3 f7f5:g b1c3 d7d5:g c3d5 g7g6:g
+b d2d4 d7d5:t c2c4 e7e5:g b1c3 e5d4:g d1c2 c7c5:g c2e4 d5e4:g c1f4 d8d6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g b7b6 f3g5:g f7f5 e4f5:g
+b d2d4 e7e5:x d4d5 f8b4:g b1c3 h7h5:g b2b3
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3d5 f6d5:g c1g5 d5f6:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t h7h6 f3g1:g e7d6 b1d2:g g7g6 d2f3:g c6b8
+b e2e4 e7e5:t f1e2 d7d5:g e2c4 g8f6:g a2a4 g7g5:g h2h3 f8e7:g h3h4
+b d2d4 d7d5:t c2c4 e7e5:g f2f4 c8e6:g b1c3 c7c6:g d1a4
+b d2d4 e7e5:x d4e5 b8c6:t f2f3 f7f6:g d1d2 a7a5:g e5f6 b7b5:g c2c3
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 c4a6:g h7h6 a6b7:g f8e7 b1c3:g g4f3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g b7b6 g1f3:g d4c3 d1d4:g a7a6 d4b6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b8c6 f1b5:g c6b4 d1d4:g b4d3 d4d3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t a2a4 c8b7:g c1e3 f6e4:g d1c2 e4f2:g a1a3 f2h1:g c2c1 d8a5:g
+w e2e4:t g8h6 f1d3:g e7e6 f2f4:g f7f6 d1g4:g d8e7 d3c4:g
+w e2e4:t f7f5 d1g4:g a7a5 f1c4:g f5e4 g1f3:g g7g6 g4g6:g h7g6
+b e2e4 d7d5:g e4d5 g8f6:t f1d3 g7g5:g h2h3 e7e5:g d3h7 c8h3:g g1f3 a7a5:g f3h2 a5a4:g
+b e2e4 e7e5:t f1c4 f8e7:g c4d5 f7f6:g d1g4 e7f8:g
+w e2e4:t d7d5 d1h5:g c7c6 g2g4:g g7g6 c2c4:g b8a6 h5f5:g c8e6 c4d5:g
+b d2d4 g8f6:t h2h4 d7d6:g a2a3 h7h5:g f2f3 a7a5:g
+w e2e4:t e7e5 g1f3:t f7f6 f3e5:g b7b6 d1h5:g g7g6 h5g6:g h7g6 e5d7:g h8h2 d7f6:g
+w e2e4:t d7d5 d1e2:g d5e4 e2e3:g c8d7 h2h4:g a7a5 e3e4:g
+b d2d4 d7d5:t d1d3 a7a6:g g1h3 c8h3:g e1d1 h3f5:g
+w e2e4:t c7c6 c2c4:g d8b6 f1e2:g g8f6
+w e2e4:t b7b6 d1e2:g h7h5 e2h5:g h8h6 h5f7:g e8f7 f1e2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t h7h6 f3h4:g f8b4 f2f3:g b4f8
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 d1d4:g c7h2 d4d7:g c8d7 f1d3:g h2g1 h1g1:g
+w d2d4:t e7e6 c1e3:g d8e7 e3f4:g g8h6 h2h4:g h8g8 f4c7:g f7f6 g2g4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t c8g4 e5e6:g b8a6 d1a4:g b7b5 a4a6:g
+w e2e4:t e7e5 g1f3:t b7b6 f1c4:g f8a3 d2d3:g c7c5 c1d2:g a3b4 c4e6:g
+w e2e4:t c7c5 d2d4:t b7b5 c2c3:g c5c4 f1d3:g g7g6 f2f3:g c8a6 f3f4:g h7h5 h2h4:g
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 d8h4:g e1e2 h4g3:g a2a4 g3a3:g b2a3 b7b5:g f2f4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 h2h4:g e8e7 f2f4:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t f7f6 d1h5:g g7g6 h5d1:g e7e5 f1c4:g d7d6 c4f7:g
+b d2d4 e7e5:x b1d2 b8a6:g d2f3 a6c5:g b2b4 a7a6:g h2h3
+w e2e4:t e7e5 g1f3:t g8h6 a2a4:g d8f6 c2c4:g f8d6 d1e2:g d6b4 f3g1:g f6f4 e2d1:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d8g5 a2a3:g d5c4 d1d2:g f7f5 d2e3:g c7c6 e3e6:g g8e7 e6c8:g
+w e2e4:t e7e5 g1f3:t f7f5 h2h4:g d8h4 d2d3:g h4f4 f3g1:g f4e3
+w d2d4:t d7d5 c2c4:t b8c6 c1e3:g c6e5 g1h3:g e5g6
+w e2e4:t e7e5 g1f3:t b8c6 c2c4:g g8h6 b1a3:g b7b5 f3e5:g f7f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4f1:g d7d6 b2b3:g b4c2 d1c2:g g8f6 b1a3:g e8e7
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f8a3:g g2g4 g8h6:g e5g6 a7a6:g b2a3 c6d4:g h2h3
+w e2e4:t b8a6 h2h4:g h7h5 d2d4:g a6b4 c1g5:g b4c2
+w e2e4:t c7c5 d2d4:t a7a6 b2b3:g h7h5 g1f3:g d8c7
+b d2d4 d7d5:t c1f4 e7e6:g a2a3 a7a5:g g1h3 f8a3:g d1d3 a3b2:g e2e3 b2d4:g c2c4
+b d2d4 f7f5:g b1a3 f5f4:g g1h3 f4f3:g d4d5 a7a5:g d1d3 a8a7:g c1h6
+w e2e4:t c7c6 g1f3:g c6c5 f1d3:g a7a6 b2b3:g f7f5 e4f5:g d8b6 e1f1:g
+b e2e4 c7c5:t d1g4 b8a6:g g4h3 e7e6:g g2g4 e6e5:g h3d3
+w e2e4:t b7b6 g2g4:g f7f6 e4e5:g c8b7 a2a3:g f6e5
+w e2e4:t c7c5 f1a6:g d8b6 a6e2:g b6d8
+b e2e4 e7e5:t g1e2 d8e7:g b1c3 e7h4:g e2g3 a7a5:g f2f4
+w e2e4:t c7c6 h2h3:g g7g5 d2d4:g d8a5 d1d2:g a5c5 b2b4:g e8d8 d4c5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d6 d1e2:g b8d7 e4e5:g g8h6 e2c2:g b7b6 h2h3:g d6e5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8a6 d1c2:g a6b4 c2e2:g h7h6 h2h4:g
+w d2d4:t d7d5 c2c4:t f7f5 b2b4:g g8h6 e2e4:g b8a6
+w e2e4:t c7c5 d2d4:t e7e5 h2h4:g a7a6 f1a6:g g8f6 d4e5:g d7d6 a6b7:g
+w e2e4:t e7e6 d2d4:g g7g5 g1f3:g b7b5 g2g4:g b8c6 f3g5:g
+w e2e4:t d7d5 h2h4:g c7c6 f1d3:g g8f6
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 d8a5:g b1c3 a5g5:g e4e5 g5g6:g c1h6 g6h6:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g b8c6 g1f3:g f8d6 e3d4:g d6f8 f1d3:g g8e7 a2a4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8h6 e5e6:g f8e7 g2g4:g d5c4 c1d2:g b8c6 d2c1:g
+b d2d4 g8f6:t c2c4 e7e5:g a2a4 f6e4:g f2f4 h7h5:g a4a5 e5f4:g d4d5 d8h4:g g2g3 e4d6:g g1f3
+b e2e4 e7e5:t c2c3 b7b5:g c3c4 f8c5:g d2d3 d7d5:g c4b5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c2c4 e8e7:g f3d4 h7h5:g d4c2 d7d6:g h1g1 e7e6:g d1e2 a7a5:g c2e3
+w e2e4:t g7g6 g1f3:g a7a5 h2h4:g e7e5 a2a3:g f8a3 d1e2:g f7f5 a1a3:g f5e4
+b e2e4 e7e5:t d1g4 b7b6:g a2a3 g8h6:g f1d3 c7c5:g g1e2
+w e2e4:t e7e5 b1c3:t d7d5 f1b5:g c8d7 e4d5:g
+b d2d4 d7d5:t g1h3 e7e5:g b1c3 c8g4:g d1d3 d8f6:g d3e3 a7a5:g e3h6 g4f5:g
+w d2d4:t d7d5 c2c4:t f7f5 g2g4:g h7h5 b1d2:g a7a5 g1h3:g a8a6 g4f5:g
+w d2d4:t d7d5 c2c4:t b8a6 c1d2:g c8d7 d2b4:g g8f6 f2f4:g g7g6 b4d6:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d3 d8c7:g f2f3 c7g3:g e1e2 b7b6:g h2g3 b8a6:g c1g5 c3b2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t a7a5 c1h6:g b8a6 h6c1:g a6c5 d1d3:g c5a6 d3h3:g f7f6 f1a6:g d4c3
+b d2d4 d7d5:t c2c4 d5c4:g b1c3 b7b5:g c3e4 f7f5:g e4f6
+w e2e4:t b7b5 d2d3:g c7c6 a2a4:g g8h6 a4b5:g b8a6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g7g5 c3d5:g b8a6 d5c7:g a6c7 d1h5:g e4e3
+b e2e4 c7c5:t b1a3 d7d5:g d1g4 a7a6:g e4e5 c8d7:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t c8f5 b1c3:g e7e6 c3b5:g e6e5 d4d5:g f8c5 b5a3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8e7 e1g1:g d7d5 f3e5:g c6b4 c4d3:g
+w e2e4:t c7c5 d2d4:g f7f5 c1d2:g h7h6 d1e2:g h8h7 e4f5:g g8f6 a2a4:g
+w e2e4:t d7d5 a2a3:g b7b6 e1e2:g g8h6
+w e2e4:t e7e5 g1f3:t c7c6 c2c3:g f7f5 g2g4:g d7d6 b1a3:g
+b e2e4 c7c5:t d2d4 c5d4:t d1h5 g8h6:g e1e2 d4d3:g e2d3
+w e2e4:t a7a6 d1g4:g b7b6 g4g5:g b8c6
+b e2e4 e7e5:t g1f3 c7c5:g f3e5 d7d5:g c2c3 g8e7:g g2g4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 c4d3:g g5h5 d3a6:g d7d5 d2d3:g c6b8 c2c3:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t d1d4 b5c4:g c1h6 d8a5:g h6d2
+w e2e4:t g8f6 f2f4:g f6h5 b2b4:g c7c5 f1d3:g b7b5
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8d7 d1e2:g d7f5 b1c3:g f5f6 c3b1:g
+w d2d4:t b8c6 c1f4:g d7d6 b2b4:g c8d7 h2h3:g c6d4 b1c3:g d6d5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t h7h6 c1f4:g d8d4 g1e2:g f7f6 g2g4:g
+b e2e4 e7e5:t c2c4 c7c6:g a2a3 d8f6:g g1h3 a7a5:g h3f4 g7g5:g
+b e2e4 e7e5:t d1f3 f8c5:g f1b5 a7a5:g f3e3
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8c5 f1e2:g g8e7 e2d3:g c5f2 e1f2:g h8f8
+b e2e4 e7e5:t f1d3 f7f5:g e4f5 g8f6:g b1a3 g7g6:g d3b5 h7h5:g
+b e2e4 c7c5:t d1g4 d7d5:g g4f5 g7g5:g f2f4 d5e4:g f4g5 d8d3:g
+b e2e4 e7e5:t f1e2 b7b5:g g1h3 a7a5:g e2f3 f7f5:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g h7h6 h1h2:g f7f6 d2d3:g b7b6 f3d2:g c8b7 e1e2:g f8c5 d2f3:g
+w d2d4:t d7d5 c2c4:t c8g4 e2e4:g g4h5 b1d2:g
+w e2e4:t e7e6 e4e5:g d8e7 b1c3:g b8c6 a2a3:g f7f6 f1b5:g c6b8 b5c6:g b8c6
+b e2e4 d7d5:g f1c4 a7a6:g c4b5 b8c6:g f2f3 d5e4:g g2g3
+w e2e4:t e7e5 g1f3:t g8h6 f3h4:g f8d6 f2f4:g d6c5 c2c3:g g7g5 g2g4:g
+w e2e4:t e7e5 d2d4:t c7c5 b1d2:g c5c4 g2g4:g e5d4
+b d2d4 f7f5:g e2e4 h7h5:g g1e2 f5e4:g d4d5 h5h4:g h1g1 b8c6:g c1d2 g8f6:g b2b4
+b d2d4 d7d5:t c2c4 c7c6:g c1f4 b7b6:g b2b4 e7e5:g d1d3 c8h3:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t c2c4 c7c6:g h1g1 f6h5:g b2b3 h5g3:g f1d3 d7d5:g
+w d2d4:t d7d5 d1d3:g g8f6 b1d2:g f6g8 d3c3:g c8f5
+w e2e4:t e7e5 g1f3:t b8c6 f3e5:g f7f6 h2h3:g g8e7 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t b2b4 c6d4:g f3g5 d4c2:g d1c2 f8c5:g b4b5 c5e7:g f1d3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t c8h3 d1d5:g f7f5 d5d7:g e8d7 g2h3:g d7c8 c1g5:g
+b e2e4 c7c5:t d1f3 h7h5:g f1d3 f7f5:g f3g4 f5e4:g g4g3 e7e5:g
+w e2e4:t e7e5 d2d4:t d8h4 d1g4:g c7c6 g4d1:g f7f5 c1e3:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 g2g3:g a7a5 h2h3:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t d1e2 h7h6:g e2c4 f8c5:g
+w e2e4:t g8h6 b1c3:g d7d6 d2d4:g c8g4 f1b5:g b8d7 b2b4:g
+b d2d4 d7d5:t c2c4 e7e5:g g2g4 f8e7:g b1d2 c7c6:g a2a3 b8d7:g g1h3 e8f8:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 d1d2:g g8f6 h2h4:g f6g4 d2d4:g b8c6 g1f3:g c7f4 c1e3:g c6a5
+b e2e4 d7d5:g e4e5 c8d7:g b2b3 b7b5:g b1a3 c7c6:g g1h3 g8h6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 f3d2:g c6a5 d4e5:g d8f6
+b e2e4 e7e5:t b1c3 g8f6:t f1d3 f6d5:g c3b1 h8g8:g e1f1 f7f6:g f1e2 g8h8:g b1a3
+b e2e4 d7d5:g b2b4 c8h3:g f1a6 g7g5:g g1h3 e7e5:g a2a3 f8h6:g h1g1 e8e7:g
+w e2e4:t e7e6 h2h4:g d8h4 d2d4:g h4e4 f1e2:g b7b6 h1h6:g e4d5
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 b7b5:g b1d2 g8f6:g d4b6 c8b7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8f7 b1c3:g h7h5
+w e2e4:t c7c5 d1h5:g e7e5 h2h3:g h7h6 g1e2:g
+b e2e4 e7e5:t g1f3 b8c6:t d1e2 a8b8:g h2h3 f7f5:g d2d4 c6d4:g f3e5 d4e2:g
+w e2e4:t e7e5 g1f3:t f8b4 f1b5:g b4a5 b5d7:g b8d7 h2h3:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b2b3 g4h2:g b3b4 f7f5:g e1d2 h7h5:g e2e4 f8b4:g d2e2 f5f4:g
+w e2e4:t c7c5 b2b4:g d8a5 b4c5:g a5c3 g2g4:g a7a5 d2c3:g d7d6 d1d6:g g7g6 a2a4:g
+b e2e4 c7c5:t e4e5 g7g5:g f1e2 b7b5:g e5e6 d7e6:g b2b3
+b e2e4 d7d5:g f1a6 b7b5:g d1f3 d8d7:g f3b3 g8f6:g c2c4 d5c4:g
+w e2e4:t f7f5 d1g4:g f5g4 f2f4:g e7e6 h2h4:g d7d5 g1f3:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 e4e5:g d7d5 f1a6:g c8h3 g2g4:g b8c6 d2d4:g h3g2 e5e6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t b8c6 c3d4:g a7a6 e4e5:g c6d4
+w e2e4:t d7d6 d2d4:g c8f5 c1d2:g c7c5
+b d2d4 f7f5:g c2c3 g7g5:g c1e3 b7b5:g g2g4
+w e2e4:t e7e5 g1f3:t d7d6 h2h4:g d8g5 c2c4:g g5f6 g2g4:g g7g5 f1g2:g f6d8 f3g5:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t e1d2 f6e4:g d2e2 e4f6:g f3h4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5d6 h7h5:g g2g4 a7a6:g d2d3 b7b5:g c4b5
+b e2e4 e7e5:t f1b5 f8b4:g h2h3 h7h5:g f2f3 d8h4:g
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c7c6:g b5c4 g7g6:g g1f3 d8d7:g b1a3 d7e6:g d5e6 f7e6:g
+b e2e4 e7e5:t g1f3 b7b5:g f3h4 c8a6:g b1a3 b8c6:g f2f4 f8a3:g c2c3
+w d2d4:t c7c6 a2a3:g d8c7 c2c3:g c7a5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t h7h6 d1d3:g d7d5 d3d4:g
+w e2e4:t b7b6 h2h3:g h7h5 e1e2:g b6b5 e2e1:g b8a6
+b d2d4 g8f6:t h2h3 h7h5:g c1g5 c7c5:g d4d5 b7b5:g f2f4 g7g6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t b5f1 b7b6:g g2g4 a8b8:g f1c4 d7d5:g c4d3 d8d6:g a2a3 d5d4:g
+b e2e4 d7d5:g e4d5 g8f6:t b2b4 b7b5:g g1e2 f6d7:g g2g3 g7g6:g
+w e2e4:t c7c6 d1f3:g e7e6 f1c4:g b8a6 c4d3:g g8f6 d3e2:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g g1f3 d8d7:g h2h3 b8c6:g e1e2 e8d8:g a2a4 b7b5:g h1h2 g8f6:g f3g1
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t g8f6 c4b5:g d8d7 c3d5:g f6e4 d5e7:g
+b e2e4 e7e5:t c2c3 b8a6:g f1e2 h7h5:g h2h4 b7b6:g a2a3
+w e2e4:t e7e6 e4e5:g b7b5 c2c3:g d8e7 g2g4:g h7h6 f1b5:g f7f5 b5d3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 f2f4:g f7f6 b2b4:g e7e6 d1d7:g e8d7 a2a4:g d7c6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1f3 h7h6:g a2a4 d8d7:g f3g5 d7d5:g c4d5 c7c6:g f1a6 h8g8:g
+w e2e4:t e7e5 c2c4:g f8d6 d1f3:g b7b5 f3f5:g b8c6 b1c3:g a7a5
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t d1c2 b8a6:g c2d3 f8c5:g
+b e2e4 c7c5:t d2d4 c5d4:t c1h6 a7a5:g h6e3 d8b6:g d1d4 b6c7:g
+w e2e4:t h7h5 h2h3:g h5h4 b2b4:g d7d6 g2g3:g f7f5 g3h4:g h8h4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t h7h5 d4d5:g c8h3 d1c2:g d8d5 a2a3:g d5g5 g2g3:g h5h4 g1h3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 c6b8:g c2c3 f7f5:g h2h3 c7c6:g f3g1 f5e4:g e2a6
+b e2e4 c7c5:t f2f4 a7a5:g a2a4 d8c7:g e4e5 c7e5:g f1e2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8c7 f1c4:g c7d6 c4f1:g f7f5 e1d2:g f5f4 d1h5:g d6g6 b2b3:g b8a6
+b e2e4 c7c5:t f2f4 f7f5:g a2a4 h7h6:g d1h5 g7g6:g e4f5
+b e2e4 c7c5:t c2c4 b7b5:g c4b5 e7e5:g g1e2 h7h5:g
+w e2e4:t f7f6 c2c4:g d7d5 d2d4:g c8f5 c1e3:g g7g5 e4d5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 b2b3:g h7h5 c4d5:g
+w d2d4:t g8h6 d4d5:g h6f5 e2e4:g c7c6 g1h3:g f5g3 d1d4:g c6d5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8a3 h1h2:g h7h6 c2c3:g a3b4 e4e5:g
+b d2d4 d7d5:t c2c4 f7f5:g b2b3 b8a6:g e2e3 a6b4:g
+w e2e4:t b8c6 f2f4:g e7e5 d1e2:g h7h5 e2g4:g g8h6 h2h4:g h6g4 b1c3:g
+w e2e4:t e7e5 g1e2:g f8b4 c2c4:g c7c6 e2g3:g
+b d2d4 d7d5:t c2c4 c8h3:g c1g5 b7b6:g g5h6 b8a6:g d1b3 d5c4:g e1d1
+w e2e4:t b8c6 g2g4:g g7g5 f1c4:g f8h6
+b e2e4 e7e5:t f1d3 d7d5:g g1f3 b7b5:g e4d5 b8c6:g b1a3 c6d4:g h1f1 g8h6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f8e7 c4e2:g c8f5 f3e5:g f5e4 h1g1:g e4g2
+w e2e4:t c7c6 g2g3:g b7b6 c2c4:g g8h6 h2h4:g a7a6 d1f3:g b6b5 g1h3:g d8c7
+w d2d4:t d7d5 c2c4:t c8h3 g2h3:g b8c6 c4d5:g d8b8 c1d2:g b8c8 a2a4:g c8d7
+w e2e4:t c7c6 g2g4:g f7f6 d2d3:g b7b5 b1a3:g d8b6 b2b4:g g7g6 e4e5:g
+b d2d4 d7d5:t e2e3 e7e5:g c2c3 e5e4:g g1e2
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t a7a5 d2d4:g e8e7 d1d2:g c7c6
+w e2e4:t e7e5 g1f3:t g8e7 b2b4:g e7g8 f3g1:g f8d6 a2a4:g d8f6
+b e2e4 e7e5:t d1e2 d8g5:g e1d1 g8f6:g e2a6 h7h6:g
+w e2e4:t e7e5 g1f3:t b8c6 h2h3:g d8e7 c2c4:g g8f6 d2d4:g a7a6
+w e2e4:t e7e5 d2d4:t d8g5 g1h3:g d7d5 b1c3:g c8g4
+w e2e4:t e7e5 g1f3:t f7f5 c2c4:g b8a6 f3e5:g f8d6 d1h5:g g7g6 h5g6:g h7g6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4a6:g f6g8 a2a3:g c6d4 a6d3:g d4c2
+w d2d4:t b7b5 a2a4:g h7h6 g2g3:g c8a6 e2e4:g
+b e2e4 d7d5:g b2b4 f7f5:g g2g3 a7a5:g b1c3
+b d2d4 f7f5:g d4d5 c7c6:g f2f4 g7g6:g g1f3 c6d5:g d1d5 b7b5:g e2e4
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4f7 e8f7:g f3d4 g8f6:g d4c6 b7c6:g
+b e2e4 c7c5:t d1h5 b7b5:g a2a4 d8c7:g
+b e2e4 e7e5:t g1f3 c7c5:g f1d3 a7a5:g e1e2 g8h6:g f3e5 h6g4:g c2c4
+b e2e4 e7e5:t d1h5 g8e7:g h5d1 a7a5:g g1h3 g7g6:g f1a6 b7a6:g b1a3 e7c6:g f2f4
+b e2e4 c7c5:t f2f3 f7f6:g f1b5 g7g5:g c2c4 e7e5:g d1a4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e8e7 g2g3:g e7e8 b2b4:g c6a5 f1h3:g d7d6 b4a5:g c8h3 d4e5:g h3f5
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c6 g5f4:g d5c4 d4d5:g e8e7 f4e3:g e6d5 a2a4:g a7a5 e3g5:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t f1c4 f6g4:g c1d2 a7a5:g c4e2 h7h6:g
+w e2e4:t e7e5 g1f3:t d8f6 f3g5:g b8a6 b2b4:g a6b8
+w e2e4:t f7f6 b2b4:g g8h6 e4e5:g d7d5 g1f3:g c8d7 h2h4:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3a4 h7h5:g d1c2 b7b6:g a4c3 e6e5:g c2b1 f8e7:g c1d2
+b d2d4 d7d5:t c2c4 e7e6:t c1g5 c7c5:g b1a3 d8b6:g g1f3 b6a5:g b2b4 f8d6:g a3b1
+w e2e4:t h7h5 e4e5:g h5h4 f2f3:g d7d6
+w d2d4:t e7e6 b2b4:g f8b4 c2c3:g a7a6
+w e2e4:t e7e5 g1f3:t d7d6 a2a3:g g8f6 b2b4:g f6h5 g2g4:g
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t d1f3 g7g5:g c1g5 e7e5:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 b7b5:g c1f4 g8e7:g d1d5 f7f5:g d5c6 a7a5:g c6f6 a8a6:g
+w d2d4:t g8f6 b1c3:g e7e6 f2f4:g f8e7
+b d2d4 d7d5:t c2c4 e7e5:g d1d2 b7b5:g e2e4 g8f6:g d2g5 d5e4:g e1d1
+b d2d4 d7d5:t c2c4 e7e6:t g1f3 f8b4:g d1d2 b4d2:g b1d2 e6e5:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c4 f7f5:g g1f3 d7d5:g b1d2
+b d2d4 f7f5:g e2e4 f5e4:t b1d2 g7g5:g f1d3 g5g4:g d3a6
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1g4 a7a6:g b2c3 e7e5:g h2h4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8d7 g2g4:g d8h4 e1f1:g h4g5 f3h4:g g8f6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t a7a5 d2d4:g c8h3 c4f1:g f8e7 b1d2:g h3d7 c2c4:g g8f6 c4c5:g
+w d2d4:t f7f6 b2b4:g b7b5 b1a3:g b8a6
+w d2d4:t d7d5 c2c4:t f7f5 c1e3:g d5c4 g1f3:g d8d7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t e1e2 c3b2:g e2e1 d8a5:g e1e2 a5b4:g c1d2 d7d5:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b4a3 h2h3:g e7e5 c1a3:g f8c5 g2g4:g d8f6 f1g2:g
+w d2d4:t b8c6 h2h4:g g8f6 g1f3:g f6g8 c2c3:g d7d6 g2g3:g c6b8
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t f1d3 b7b5:g b1c3 f7f5:g e4e5
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t b1c3 a7a6:g c1h6 f8e7:g a1b1 e7d6:g h6c1
+b e2e4 e7e5:t g1f3 f8d6:g f1e2 e8e7:g f3e5 b7b5:g e5c6 e7e6:g c6e5
+w e2e4:t e7e5 f2f4:g b7b6 g1e2:g g7g5 b1c3:g g5f4
+b d2d4 d7d5:t d1d3 c7c5:g d3d1 d8d7:g d4c5 d7f5:g b1d2 c8d7:g h2h4 f5c2:g
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 g7g5:g f3e5 c6a5:g e2f3
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 a7a6:g f3e5 d5f6:g c2c4 c8d7:g c1d2 e7e6:g h1g1 d7c8:g
+w e2e4:t b7b5 g2g4:g e7e6 f1c4:g b5c4 d2d4:g
+b e2e4 e7e5:t b2b4 b7b5:g a2a3 a7a5:g b1c3
+w d2d4:t d7d5 c2c4:t d5c4 c1e3:g c8e6 h2h4:g c4c3 d4d5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b1c3:t g7g6 d1d2:g d8a5 d2d3:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 a7a5:g b1c3 c7d6:g c1d2 a8a6:g
+w e2e4:t g8f6 f1c4:g a7a5 c4d3:g d7d5 b1c3:g a8a7 c3b5:g g7g5 c2c4:g f6g4
+w e2e4:t e7e5 b1c3:t c7c6 a2a3:g b7b6 h2h4:g d7d5 f1d3:g c8g4 e4d5:g f8a3
+w e2e4:t c7c5 g2g4:g b8a6 f1d3:g a6b8 e4e5:g d8a5 e5e6:g d7e6 e1f1:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t d8e7 b1a3:g a7a5 f3e5:g d5e4 d2d4:g c8f5 g2g3:g e8d8
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8b4 b1d2:g g8f6 h2h4:g c6d4 h1h2:g f6g4 f1a6:g b4f8
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 c4f7:g e8d7 f7e6:g d7e6 f3g5:g d8g5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a6 c4f1:g f8a3 f1a6:g
+w e2e4:t e7e5 g1f3:t a7a5 b1c3:g f7f6 a2a4:g g8e7 f3d4:g b8c6 a1b1:g
+b d2d4 d7d5:t c1f4 a7a5:g f4c7 e7e6:g g2g3 f7f5:g g3g4 a8a7:g c7d8 f8b4:g b1c3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d4 d8d7:g c1e3 f8c5:g d1f3 c5b4:g e1e2
+w e2e4:t e7e5 g1f3:t f8e7 h2h4:g e7b4 b2b3:g g7g5 c1a3:g b4a3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8g5 f3e5:g a7a6 e5f7:g d7d6 e1g1:g c6d4 d1e1:g d4e2 e1e2:g
+b e2e4 d7d5:g e4d5 g8f6:t f1c4 f6e4:g c4a6 d8d7:g a6f1
+w d2d4:t d7d5 c2c4:t b8c6 b2b4:g c6b8 f2f4:g e7e5 e2e4:g a7a5 e1e2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t h7h6 b1c3:g b8a6 g1f3:g e8e7 h2h4:g
+w e2e4:t c7c5 c2c4:g b8c6 d1a4:g h7h5 d2d4:g d7d6 d4c5:g d8a5 c1d2:g
+b e2e4 e7e5:t b1a3 g8f6:g d1f3 f6e4:g h2h3 e8e7:g f3f7 e7f7:g f2f4
+b e2e4 d7d5:g e4d5 g8f6:t f2f4 c8g4:g b2b3 b8c6:g f1d3 a8c8:g d3g6
+w e2e4:t c7c5 b2b4:g d8a5 f1c4:g b8c6 c4e2:g c6b4 e2d3:g a5a2
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1f4 e7e5:g a2a4 g7g6:g h2h4 e5d4:g d1g4 h7h6:g
+w e2e4:t a7a6 f1a6:g d7d6 b2b4:g e7e5 c2c4:g a8a7 a6b5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8e7 c4d5:g c6a5 d5b7:g e7g8
+b d2d4 f7f5:g f2f4 e7e6:g b1a3 d8f6:g c2c3 f6d4:g d1b3 g8f6:g e2e4 f6g4:g c3d4
+b e2e4 e7e5:t f2f4 d7d5:g f1d3 b8c6:g d3c4 d5e4:g c4e6 e4e3:g d2e3 d8h4:g e1f1 f8d6:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 f2f4:g c3b2 e1f2:g b8a6 d1d7:g c8d7 c1b2:g f7f5 e4f5:g
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t d1d2 d8a5:g e2e3 e7e6:g a2a3 f6d5:g d2c3
+w e2e4:t c7c6 g1e2:g e7e6 b1a3:g f8e7 h2h3:g d7d5 f2f4:g e7f8 d2d3:g f8b4
+w d2d4:t d7d5 c2c4:t g8h6 d1b3:g c8e6 b3a4:g c7c6 f2f3:g d8a5 b1d2:g e8d8 a4c6:g e6f5
+w e2e4:t e7e5 d2d4:t d8f6 f2f4:g e8d8 c2c4:g f6f5 c1e3:g f8d6 e3c1:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b4a3 f1e2:g c8f5 e2h5:g g8h6 c2c4:g f5d3 h5f7:g
+w e2e4:t e7e5 g1f3:t d8g5 c2c3:g g5f4 f1d3:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4b5 a8b8:g b5c6 g7g6:g h2h4
+b e2e4 c7c5:t c2c4 e7e5:g f2f3 d8h4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b4 c4f7:g e8f7 b1c3:g b4d3 c2d3:g c7c6 a2a4:g g8h6 a4a5:g
+b d2d4 d7d5:t c2c4 e7e5:g b1d2 e5d4:g d2e4 f7f5:g e4g3 f8b4:g c1d2 g8e7:g d2c3
+w e2e4:t b8a6 a2a3:g a6b4 d2d3:g b4d3 e1e2:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t c7c5 b2b3:g c5d4 g2g3:g d8b6 g1h3:g b6c6 d1d2:g f6e4
+w e2e4:t c7c5 d2d4:g b7b6 d1d2:g b8a6 h2h3:g f7f5 g2g4:g h7h6
+w e2e4:t f7f5 d2d3:g g8h6 c1g5:g f5e4 d3d4:g h6g4 g1h3:g a7a6
+w d2d4:t e7e6 c1h6:g d7d5 f2f3:g e6e5 a2a4:g g8e7 d1c1:g c7c6 b1a3:g
+w e2e4:t e7e5 d2d4:t f8a3 d4e5:g g7g6 c1g5:g a3c5 g5f4:g g6g5 d1d7:g
+w e2e4:t c7c6 b1c3:g g8h6 f1c4:g h8g8 c4f7:g e8f7
+b e2e4 e7e5:t a2a3 f8e7:g f1d3 f7f6:g b2b4 e7b4:g c2c3 b4a5:g h2h4 d7d6:g h1h2
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 e7e5:g b1d2 f7f5:g f1e2 a7a5:g b2b4
+b d2d4 f7f5:g c1h6 g7h6:g d4d5 e8f7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 e4f5:g g8e7 h1g1:g e5e4 h2h4:g c6b8
+b e2e4 e7e5:t d1f3 f8a3:g f3e3 a3f8:g h2h3
+b e2e4 d7d5:g d2d3 b7b6:g c2c3 g7g5:g c1g5 a7a5:g
+w e2e4:t g7g5 h2h3:g f8h6 a2a4:g f7f5 g2g4:g e8f7 g4f5:g b8c6 g1e2:g
+w e2e4:t e7e5 d2d4:t f8a3 b1a3:g b7b6 d4e5:g g8f6 d1d7:g c8d7 g1e2:g d7h3 e5f6:g
+b e2e4 e7e5:t g1f3 g8f6:t f1d3 f8b4:g f3g5 f6d5:g b1a3 b4d6:g d3a6 g7g6:g a3c4 h8f8:g a2a4
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t b1c3 c7c5:g b2b3 g4e5:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t c1f4 b7b6:g f3d2 e7e6:g f1b5 b8d7:g b5c4 c8a6:g
+w e2e4:t e7e5 g1f3:t d7d6 h2h4:g g8f6 b1a3:g d8e7
+w e2e4:t c7c5 d2d4:t g8f6 b1a3:g c5c4 d1d3:g a7a5 e4e5:g c4c3
+w e2e4:t e7e5 d2d4:g a7a5 h2h3:g g7g6 c2c3:g b8c6
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 f8c5:g e5f3 g8f6:g b2b4 f6e4:g c1a3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f7f6 f1b5:g f8d6 d2d3:g g8h6 d1a4:g c6e7 b2b4:g g7g6
+b e2e4 c7c5:t g1f3 d7d6:t d1e2 c8h3:g c2c4 h3g2:g f3g5 d6d5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b7b6 f3g5:g c8a6 d2d4:g c7c6 c2c3:g e8e7 d1c2:g e5d4 c4f7:g
+w d2d4:t g8f6 g1f3:g a7a5 b1a3:g b8c6 c1h6:g
+b e2e4 c7c5:t g1f3 d7d6:t f1c4 d8d7:g b1c3 e8d8:g f3g1 h7h6:g c4e6 g7g5:g
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t c2c4 d6a3:g d1d8 e8d8:g c1h6 c7c6:g h6c1 a3b2:g
+w e2e4:t e7e5 c2c3:g f8d6 f2f3:g b8c6
+b d2d4 e7e5:x d4e5 b8c6:t c2c3 g7g6:g c3c4 c6d4:g c1e3 d4e2:g b1a3 b7b5:g
+b d2d4 d7d5:t b1a3 c8e6:g h2h4 b7b6:g g1h3 e6f5:g g2g3
+b d2d4 f7f5:g b1d2 c7c5:g d2e4 g8h6:g e4d6 e7d6:g c2c4 d6d5:g e2e4 d8c7:g e4d5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8f6 f1a6:g c6b8 a6b7:g f8b4 d1d2:g b8c6
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 d8a5:g d4c3 f7f5:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t g2g4 c7c6:g d1e2 h7h6:g c1f4 f8e7:g f3g5 f6e4:g f4c7
+w e2e4:t b7b6 f2f4:g e7e6 g1f3:g c7c5 g2g4:g d8g5 f4g5:g f7f6 d1e2:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 e2e3:g e8e7 b2b3:g c8e6 e3e4:g g8f6 e5f6:g
+b e2e4 e7e5:t d2d4 f7f6:g c1g5 b8c6:g g2g4 b7b6:g f1d3
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f8d6:g f1c4 f7f6:g e1e2 f6f5:g g1h3 g8f6:g
+w e2e4:t e7e6 h2h3:g g7g5 a2a3:g a7a6 f1a6:g f8d6 g2g4:g d6e5 d1f3:g b8c6
+b d2d4 d7d5:t b1d2 c7c5:g h2h4 f7f5:g d2b1 e7e6:g c1e3 c5d4:g h1h2 a7a5:g e3d2
+b e2e4 e7e5:t g1f3 g8f6:t f1e2 a7a6:g e1f1 f8d6:g f3g1 g7g5:g g1f3 d6a3:g b2a3 h8g8:g c2c3
+b e2e4 c7c5:t d2d4 b7b6:g c2c4 h7h6:g e1d2 g7g5:g
+b e2e4 e7e5:t f2f4 d7d5:g h2h4 b7b5:g b1c3 h7h5:g e4d5 e5e4:g f1c4 f7f6:g d2d4
+w e2e4:t c7c5 b1c3:g f7f6 f2f4:g b8c6 f1c4:g d8b6 d1e2:g
+b d2d4 f7f5:g c2c4 b7b6:g c1e3 a7a5:g c4c5 e7e6:g h2h3
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 f7f5:g b2b3 e8f7:g c2c3 f7e6:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g f3d4 e8d8:g h2h4 c6d4:g e2e4
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t c3b5 g7g6:g b5c7 d8c7:g c2c3
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t g8f6 c4d5:g f6d5 a2a4:g f8e7 e5e6:g c8e6 d1d5:g h7h5 d5d1:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1e2 c8h3:g f3d2 g7g5:g d2c4 d8c7:g b1d2 d6d5:g d2f3 h3g2:g c1f4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t e6e5 d1a4:g b8d7 d4e5:g b7b6 e2e4:g
+w d2d4:t g8f6 c2c3:g f6d5 d1d2:g c7c6 c3c4:g b7b6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d8d6 b2b4:g d6b6 e2e3:g c7c5 d1h5:g b6a6 a2a4:g a6a4 h5g4:g
+b d2d4 d7d5:t c2c4 b7b6:g c1g5 g7g6:g g5d2
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 f2f3:g d7d5 b2b3:g d5e4 f3f4:g c8e6 d1f3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t a7a6 f1b5:g f6d7 b5a6:g f7f5 d4d5:g c7c6 h2h3:g e8f7 a6c4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d4c3 b2b4:g g7g5 g1e2:g f7f6 d1d4:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1b5 b8c6:g d2d4 d8d5:g b2b4 d5d6:g b5c6 d6c6:g e1d2 c6h6:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t g2g3 b7b5:g f1h3 a7a5:g f3d4 e7e6:g b1c3
+b e2e4 c7c5:t c2c4 h7h5:g f2f3 g8h6:g g2g3 a7a5:g f1g2
+w e2e4:t e7e5 g1f3:t f8d6 f1d3:g b8a6 c2c4:g d6b4 d1b3:g c7c5 h2h4:g d8g5 f3e5:g
+w e2e4:t h7h5 h2h4:g f7f5 d1e2:g f5e4 g2g4:g g8f6 e2c4:g d7d6 d2d3:g
+b e2e4 c7c5:t f2f4 h7h5:g f1d3 b8c6:g d3c4 c6d4:g c4d3 f7f6:g d3e2
+b d2d4 g8f6:t e2e3 b7b5:g e1e2 b5b4:g b1d2
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d2d4 b8a6:g c2c4 f8b4:g b1d2 g8f6:g a2a3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x c4f1 d7d5:g f3d4 c7c5:g e4d5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d7d5 c4d5:g f8b4 h2h4:g a7a6 d5c6:g
+b e2e4 e7e5:t f1e2 g7g5:g b1c3 d8f6:g b2b3 f6f2:g e1f2 g8e7:g
+b d2d4 g8f6:t d1d3 e7e5:g d3h3 b7b5:g c1d2 e5d4:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8d6 g2g4:g d8h4 f3h4:g f4f3 h2h3:g d6c5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 h7h5:g b5e2 h8h6:g f3g5 f7f5:g e2f3 b7b6:g
+b d2d4 d7d5:t e1d2 c8e6:g h2h4 g8h6:g c2c4 f7f5:g d2e1 c7c5:g d4c5 e6c8:g d1d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1e3 a7a5:g e3c5 h7h5:g f2f3
+w e2e4:t b7b5 a2a4:g b8c6 g2g4:g c6d4
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 f8e7:g g1h3 f7f5:g a2a3 e8f8:g a1a2 h7h6:g
+b e2e4 e7e5:t f1c4 g7g5:g c4a6 b7a6:g d2d3 c7c5:g h2h4 d8a5:g
+b e2e4 e7e5:t g1e2 d7d5:g b1a3 c8h3:g e2g1 f8e7:g d1h5 h7h6:g a1b1 d5e4:g
+w e2e4:t e7e5 g1f3:t d8h4 a2a4:g h4h6 d2d4:g h6h5 c2c4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8f6 f1b5:g a7a5 a2a3:g f6h5 c3d4:g h5f6 g1e2:g
+b d2d4 g8f6:t c1d2 a7a5:g f2f4 e7e6:g b2b3 d7d5:g d2c3 f6h5:g d1d3 g7g5:g d3e4
+b d2d4 f7f5:g b2b3 a7a5:g b3b4 a8a6:g d1d2 e7e5:g
+w e2e4:t a7a6 d1h5:g h7h6 h5f3:g b7b5 g1e2:g g7g6 f3f7:g e8f7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t d8e7 e1e2:g c6d4 e2e1:g d7d6 c4d3:g g8f6 d3c4:g f6e4 c2c3:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 f7f5:g e1d2 f8b4:g d2e2 b4c3:g b2b3 g8h6:g c1a3
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 d8f6:g f3d2 c6a5:g b2b4 g8h6:g b4a5 h6g4:g b1a3 f6f3:g
+w e2e4:t e7e5 f2f4:x d7d5 f1e2:g f8c5 d2d3:g c5b4
+b e2e4 c7c5:t e4e5 g8f6:g f1e2 f6g8:g g1f3
+b d2d4 d7d5:t c2c4 d8d6:g d1d2 d6c5:g g1f3 c5d6:g c4c5 h7h6:g a2a4 c8h3:g
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t d1d2 d4d3:g f3d4 h7h5:g f1d3
+b e2e4 c7c5:t g1f3 d7d6:t a2a3 c8f5:g f3e5 g8f6:g d1g4 d6e5:g c2c3 b8a6:g
+b e2e4 e7e5:t g1f3 g8f6:t f3g1 f6e4:g d2d3 f8c5:g g1f3 c5f2:g e1e2 f2c5:g d1d2 d7d6:g
+b d2d4 g8f6:t b1c3 e7e5:g f2f4 f6e4:g c3b1 f8e7:g f4e5 d7d5:g
+b e2e4 d7d5:g c2c3 b8c6:g d1g4 g8f6:g g4g6
+w d2d4:t d7d5 c2c4:t e8d7 d1a4:g c7c6 a4c6:g d7c6
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t d8h4 b2b3:g c7c6 c4f7:g e8f7
+w e2e4:t e7e5 g1f3:t g8e7 b1a3:g e7g6 g2g4:g h8g8 f3e5:g b7b6 e5g6:g
+b e2e4 d7d5:g e4d5 g8f6:t b2b4 d8d5:g f1c4 d5g5:g a2a4
+w e2e4:t d7d5 c2c3:g e7e6 f1b5:g e8e7 d1e2:g e7f6 b5d7:g d8d7 e4d5:g f8b4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c3d5 f6h5:g c1h6 g7g6:g h6e3
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 a7a5:g c1g5 g8f6:g f2f4 c7c5:g d1c1 b8d7:g b2b4 a5a4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 f8b4:g d1d2 a7a5:g d2c3 b4c3:g b1c3 h7h5:g
+w e2e4:t c7c6 f2f3:g d8c7 f1c4:g c7f4 b2b4:g c6c5 c4f7:g e8f7 b4c5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3e5 f8b4:g a2a4 b4d2:g e1d2 b7b5:g f2f3 d4b3:g d2e3
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 d8d2:g e1d2 f8b4:g d2e2 b4d2:g d1a4 b8c6:g a4c2 c6d4:g e2d2
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 b7b5:g c3d4 f7f5:g g1e2 g8f6:g h2h3 d8a5:g b2b4
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 c1g5:t d5c4 e2e3:g f8c5 c3e2:g c7c6 d1d3:g c5b4
+b d2d4 e7e5:x d4e5 d7d6:t e2e4 h7h5:g d1d6 c8e6:g
+w e2e4:t b8c6 d2d4:g d7d6 e1d2:g c6e5 a2a3:g
+b e2e4 e7e5:t g1f3 b8c6:t c2c4 f7f5:g d2d3 f8c5:g d3d4 e8f8:g c1h6 f5f4:g b2b4
+b e2e4 c7c5:t b1a3 e7e5:g f2f4 f7f6:g f1c4 e5f4:g c4f7 e8e7:g e1e2
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t d6d5 h1g1:g d5d4 c4b5:g d8d7
+b e2e4 e7e5:t b2b4 f8d6:g f2f3 b7b6:g c2c3 b8a6:g
+w e2e4:t a7a5 e4e5:g g8f6 g2g4:g f6d5 e1e2:g b8c6 g4g5:g h8g8 h2h4:g d7d6
+b e2e4 e7e5:t b1c3 g8f6:t d2d3 f6g8:g c3b1 g7g6:g c2c3 a7a5:g g2g3 b7b5:g f1g2 g8f6:g e1d2
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 f8a3:g f2f3 g7g5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g7g6 f1e2:g a7a6 b1d2:g e7e6 e2b5:g d4c3 d1f3:g d8e7
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 d1f3:g d8f6 f1a6:g b8a6
+b e2e4 c7c5:t g1f3 d7d6:t f3g5 e7e5:g g5h7 c8f5:g f1b5 e8e7:g d1h5 d8e8:g c2c4 h8h7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t f3g5 f8c5:g d2d4 c5b4:g b1d2 d8f6:g b5c6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4d3 a2a3:g f8b4 b2b3:g b4a3 h1g1:g
+w d2d4:t e7e6 a2a4:g c7c6 d4d5:g d8a5 b1d2:g a5d2 e1d2:g f8d6 e2e3:g
+b e2e4 d7d5:g d2d4 a7a6:g f2f3 c7c5:g c1e3
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g g8f6 d2d4:t f8b4 f1e2:g d7d6 e2a6:g c8h3 d4d5:g h3g2 d5c6:g f6d5 d1d5:g
+w d2d4:t d7d5 c2c4:t g8f6 d1a4:g b8d7 c4d5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4a6 f8d6:g g2g4 f6e4:g a6e2 e4f2:g f3e5 c6b8:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t d8d5 a4a5:g c8b7 f1e2:g b7a6 h2h4:g d5d4 b2b3:g d4d8 b1a3:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t c7c6 f2f3:g f8d6 e2e3:g d8c7 b2b4:g g7g6 c3e2:g d5c4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g b7b5 g2g4:g b5c4 d2d4:g c5d4 b4b5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8d6 d1a4:g d6h2 c4d5:g
+w e2e4:t e7e6 d2d3:g f7f6 b1c3:g f6f5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f5 c1d2:g d4d3 f1d3:g b8c6 d1f3:g
+b e2e4 d7d5:g d2d3 d8d7:g b1c3 d7a4:g g1f3 a4a5:g
+w e2e4:t b7b5 h2h4:g b5b4 h1h3:g c7c6 f2f4:g c8a6 d1f3:g h7h5 e1f2:g
+b e2e4 e7e5:t g1h3 b7b5:g f2f3 g7g5:g h3f4 c8a6:g a2a4
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 c7c5:g f3h4 c8d7:g f2f4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c4d5 e6d5:g e2e4 c8e6:g c1e3 f6e4:g d1c2 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 d7d5:g g2g3 f7f6:g a2a3 d8d7:g h2h3 c6d8:g c2c3
+w e2e4:t e7e5 g1f3:t c7c5 d2d3:g g8h6 e1e2:g e8e7 c1g5:g e7e8
+w e2e4:t g8h6 d2d4:g h6g4 b2b4:g b8c6 c1f4:g g4f2 b1d2:g
+b d2d4 d7d5:t c2c4 e7e5:g a2a4 c7c6:g g1h3 d8h4:g c4d5 e5d4:g b1d2 c8h3:g
+b e2e4 e7e5:t g1f3 b8c6:t a2a3 f7f5:g f1c4 c6b8:g d2d3 b8a6:g c4b5 f8b4:g b1c3 h7h5:g b5d7
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1c2 a7a5:g f2f3 h7h5:g c2b3 c3b2:g c1h6 b8a6:g g2g4
+w d2d4:t d7d5 e2e4:x e7e6 d1h5:g a7a5 f1a6:g f8e7 f2f4:g e7f6 h5f7:g e8f7
+w e2e4:t c7c5 d2d4:t b8a6 f2f4:g d8a5 c1d2:g a5d2 e1d2:g
+b e2e4 d7d5:g e4d5 g8f6:t d1g4 d8d6:g g4c8 d6d8:g f2f3
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f2f3 e6d5:g h2h4 d5d4:g d1b3 c7c6:g b3a4
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t b8c6 d2d3:t h8g8 e1e2:g e8e7 c4f7:g b7b5 f7e8:g d8e8 b2b4:g e7e6 c1h6:g
+w e2e4:t e7e5 f2f4:g f8e7 h2h4:g e7b4 d1h5:g g8f6 b1a3:g
+b d2d4 d7d5:t e2e3 b8c6:g b2b3 c8f5:g c2c3 f5b1:g f1d3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6d4 b1d2:g h7h5 e4f5:g f8d6 c4f7:g
+b e2e4 e7e5:t g1f3 b8c6:t f3g1 c6a5:g f2f3 d8h4:g e1e2 h4f2:g e2d3 d7d6:g d3c3 f2f1:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t a7a6 f1e2:g c7c6 d1d4:g g7g6
+b e2e4 e7e5:t g1f3 g8f6:t f1a6 b7a6:g a2a3 c7c5:g f3e5 a6a5:g e5d7
+b e2e4 c7c5:t d2d4 c5d4:t g1e2 d7d6:g c1e3 b7b6:g d1d4 c8e6:g d4d2 e6c8:g
+w e2e4:t e7e5 g1f3:t d7d6 f3e5:g c8d7 e5f7:g g7g5 f1d3:g d7a4 f7d6:g d8d6 h1g1:g
+w e2e4:t b8a6 b2b3:g g8f6 e4e5:g f6d5 d1g4:g d5f4 a2a4:g a6b8
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 d8a5:g f3d2 f7f6:g f1b5 d4d3:g b1a3 b7b6:g g2g4 c8b7:g h2h4
+b e2e4 e7e5:t g1f3 g8f6:t f3d4 e5d4:g h2h3 e8e7:g d1g4 d7d6:g g4d7 d8d7:g
+b e2e4 c7c5:t d2d4 c5d4:g c2c3 d4c3:g d1d3 d8a5:g d3g3 a5e5:g
+b e2e4 e7e5:t g1f3 d7d5:g f3g5 h7h5:g d2d4 d5e4:g f1a6 f8b4:g
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t f1d3 c7c5:g h1g1 d7d5:g d3f1 b7b5:g d1d4 d5e4:g d4d1
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g7g6 e4e5:g h7h5 h2h4:g g6g5 g1h3:g
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c3b5 f6h5:g b5c3 c7c5:g d1d3 h8g8:g c1h6 f8d6:g e1d2 e8e7:g
+w e2e4:t c7c5 d2d4:t d8a5 b1c3:g a5c3 b2c3:g c5c4 f1d3:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 f8b4:g b1d2 b4d2:g d1d2 c8f5:g d2f4 d5c4:g e2e3 d8d1:g
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 a7a5:g b1c3 f8d6:g c3a4 f7f6:g
+b e2e4 c7c5:t g1f3 b8c6:g f1c4 e7e6:g c4e2 f8d6:g c2c4
+w e2e4:t e7e5 g1f3:t b7b5 h2h4:g f7f6 b1a3:g b8c6
+w e2e4:t e7e5 g1f3:t g8f6 f1c4:g f6e4 h2h4:g c7c6 c2c3:g b8a6 c4f7:g e8f7 b2b4:g
+w e2e4:t e7e5 g1f3:t f7f5 e4f5:g c7c6 b2b3:g d7d6 c1b2:g d8g5 f1d3:g g8e7
+b e2e4 c7c5:t b2b3 b8c6:g c2c3 h7h5:g d1h5 c6e5:g h5f7 e5f7:g g1e2 d7d5:g
+b e2e4 d7d5:g f1b5 c8d7:g e1e2 a7a6:g g1f3 h7h5:g b5c4 f7f5:g c4d3
+b d2d4 g8f6:t f2f3 d7d6:g g2g3 b8c6:g d4d5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t e8e7 a2a4:g a8b8 c4f7:g d7d6 f7e8:g c8e6
+b d2d4 e7e5:x d4e5 b8c6:t c1f4 h7h6:g f2f3 f8c5:g d1d5 a7a5:g d5e4 g7g5:g e4g6
+w e2e4:t c7c5 d2d4:t h7h6 c2c4:g f7f5 d1f3:g d8a5 f3c3:g a5b4 c1h6:g b4c3
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6 e4e5:g h8g8 e1e2:g e8e7 d1d3:g f6e4 c1h6:g b8a6
+b e2e4 e7e5:t b1c3 g8f6:t f1d3 h7h5:g c3e2 d7d5:g d3b5 d8d7:g g2g4 d5e4:g b5d7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t f7f5 e1d2:g g8h6 c3d4:g g7g5 d2e3:g a7a5 f2f4:g b8a6
+b d2d4 d7d5:t f2f3 a7a6:g c1d2 c8h3:g d1c1 d8d7:g d2e3
+w e2e4:t g8f6 f2f4:g h7h6 d2d3:g f6d5 e4d5:g c7c6
+b d2d4 e7e5:x d4e5 d7d6:t d1d6 b7b5:g b1a3 c7d6:g a3b5 d6e5:g f2f4 g7g6:g
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d4 f8b4:g e1e2 b4a3:g b2b3 c7c6:g d5c6 a3d6:g c2c3
+b d2d4 d7d5:t c2c4 c8e6:g d1a4 b8c6:g e1d2 a7a5:g c4c5 e6f5:g d2c3 f5c8:g c1d2
+w d2d4:t d7d5 c2c4:t g8h6 f2f4:g d8d6 d1c2:g d6d8 c2e4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b3:g g7g5 g2g3:g c5b4 c4e2:g
+b e2e4 d7d5:g h2h4 b7b6:g g2g3 a7a5:g e4d5
+w e2e4:t e7e5 g1f3:g e8e7 c2c4:g e7e6 h2h4:g e6d6
+b e2e4 e7e5:t g1h3 b7b5:g b1a3 f8c5:g c2c4 d8f6:g f1e2
+w e2e4:t e7e6 g2g3:g e6e5 c2c4:g b8a6 f1d3:g h7h6 g3g4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:g b5e2 f8c5:g d2d3 f6e4:g g2g4 c6a5:g d1d2 e4f2:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f8b4 a2a4:g b4a5 a1a2:g b8c6 d2d4:g f6g8 c4f7:g e8f7 d4e5:g
+w e2e4:t f7f5 d1f3:g f5e4 b1c3:g h7h5 e1e2:g a7a5 f3h5:g h8h5 c3a4:g h5h6
+w e2e4:t e7e5 g1f3:t c7c6 f3e5:g f8a3 f2f4:g a3b4 e5d7:g
+w d2d4:t d7d5 c2c4:t g7g6 b1a3:g c7c6 g1f3:g h7h6 f3g5:g h6g5 e1d2:g f8h6 b2b4:g h8h7
+b e2e4 e7e5:t f2f4 d7d5:g d1h5 c7c5:g g1h3 d5e4:g c2c4 e5f4:g b1a3 d8d2:g e1d2 g8e7:g d2e2
+b d2d4 f7f5:g g1h3 d7d5:g b1a3 g8f6:g h1g1 f6e4:g
+w e2e4:t e7e5 g1f3:t c7c5 c2c4:g f7f5 f3e5:g f8d6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4f1 f8a3:g c2c4 d7d5:g e4d5 a3b4:g h2h4 a8b8:g
+b e2e4 c7c5:t d2d4 c5d4:t e1d2 g7g5:g c2c3 d7d6:g f2f3 c8e6:g a2a3 d4d3:g
+b e2e4 e7e5:t b1c3 d8e7:g e1e2 e7c5:g e2f3
+b d2d4 e7e5:x b1a3 a7a5:g g1h3 g8f6:g h1g1 d7d5:g a3b5 a8a6:g
+w e2e4:t c7c5 f2f4:g c5c4 f1d3:g g7g5 f4f5:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g b7b6 d1d4:g f8c5 d4d7:g d8d7 f1a6:g c6d8 b1d2:g c5e3
+w e2e4:t e7e5 g1f3:t b7b5 d2d3:g c7c5 h2h4:g h7h6
+w e2e4:t d7d5 c2c3:g h7h6 a2a4:g b8a6 f1e2:g c7c5
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t g8h6 f1c4:g d7d6 g1f3:g h6g4 a3b4:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8d6 b2b4:g h7h6 f1e2:g h6h5 f3e5:g g7g6
+b e2e4 c7c5:t d2d4 f7f5:g b1d2 d7d5:g
+b d2d4 e7e5:x d4e5 g7g5:g c1g5 f8c5:g b2b4
+w e2e4:t e7e5 d2d4:t b7b5 c1f4:g e5f4 e4e5:g d7d6 f1b5:g b8c6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t e1d2 f6d5:g a2a3 f7f5:g b2b3 d8a5:g d2d3 d5f4:g c1f4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t f7f6 d1d3:g f8b4 c2c3:g
+b e2e4 c7c5:t d2d4 c5d4:t d1d4 b8a6:g d4d5 d8a5:g d5a5
+w e2e4:t e7e5 d2d4:t e5d4 f2f3:g g8e7 d1d4:g e7g8 d4a4:g f8c5 c1e3:g g7g6 b2b4:g f7f5
+b d2d4 d7d5:t f2f3 c7c6:g c1e3 b7b5:g e3g5 e7e6:g g5d2 h7h6:g d2c3
+w e2e4:t d7d6 b1c3:g b7b6 f1b5:g b8c6 h2h4:g c8e6 h1h3:g d8b8
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c1g5 d5c4:g c3b1 d8d4:g d1c1
+w e2e4:t f7f6 d1h5:g g7g6 e1d1:g e7e6 c2c4:g d7d6 a2a4:g f8g7 a1a3:g a7a5
+b d2d4 d7d5:t c2c4 e7e5:g d1b3 g8e7:g c4c5 f7f5:g b3b5 d8d7:g h2h4
+b e2e4 d7d5:g e4d5 g8f6:t g1h3 g7g5:g f1d3 f6e4:g c2c4
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 g8h6:g h2h3 d8h4:g d4b3 c6a5:g a2a3 h6f5:g
+b e2e4 d7d5:g e4d5 g8f6:t a2a3 c7c6:g d5d6 e7d6:g d1f3
+w e2e4:t e7e5 g1f3:t d7d6 d2d4:g e8e7 c1f4:g c8f5 c2c4:g e5f4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t g1f3 f8d6:g d1d3 b7b5:g c4b5 c7c5:g
+w e2e4:t b8c6 h2h3:g e7e5 d2d4:g f8a3 b1d2:g a7a6 d2b1:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g f8e7 c3d4:g c6b8 f1c4:g e7c5 d4c5:g f7f6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8e7 f2f3:g e8f8 c1d2:g b7b6 c3d4:g a7a5
+w e2e4:t g8f6 f2f3:g f6g8 b2b3:g e7e6 c2c4:g f7f6 b1c3:g f8a3
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 f3g5:g f8h6 h2h4:g b8c6 c2c4:g c6e7 g5h3:g c7c6 h3g5:g h6g5
+w e2e4:t e7e5 c2c4:g e8e7 g1e2:g g8f6
+w e2e4:t c7c5 d2d4:t e7e5 c1f4:g f7f6 d4c5:g h7h6
+w e2e4:t e7e6 a2a4:g c7c6 e1e2:g d8f6 b1c3:g f6f2 e2f2:g f8c5 f2f3:g
+b e2e4 e7e5:t g1f3 b8c6:t d2d4 e8e7:g g2g4 g8f6:g a2a4 c6d4:g c1g5 d4e6:g
+w e2e4:t e7e5 g1f3:t f8b4 h1g1:g d8g5 f1c4:g g5h6
+w e2e4:t g7g5 g1e2:g d7d6 g2g4:g c8d7 h2h4:g b8c6 f2f4:g
+b e2e4 e7e5:t g1f3 b8c6:t f1a6 c6b8:g b2b3 b7a6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d5d6 c7d6:g h1g1 f7f5:g f3g5 b8d7:g g5e4 f5f4:g e4d6
+b e2e4 e7e5:t g1f3 b8c6:t f1e2 c6b4:g f3h4 h7h5:g e2f1 b4c2:g d1c2 d8h4:g e1e2
+w e2e4:t c7c5 b2b4:g c5b4 b1a3:g d7d5 f2f3:g d5e4 f1b5:g b8c6 b5a4:g f7f5 a3c4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8a3 c4f7:g e8f7 b2a3:g
+w e2e4:t e7e5 g1f3:t f7f5 a2a4:g g7g6 g2g3:g d7d6
+w e2e4:t e7e5 d2d4:t f8b4 c2c3:g h7h6 f1e2:g b4c3 b1d2:g
+b d2d4 g8f6:t c2c4 c7c5:g g2g3 a7a5:g a2a3 b7b5:g d1d3 g7g5:g d3d1 f6g4:g h2h4
+w e2e4:t e7e5 f2f4:g d8h4 g2g3:g b8c6 g1f3:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t g1h3 c3b2:g e1e2 b2c1q:g g2g4 g7g6:g e2f3 g8f6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1a6 d8a5:g e1f1 e8d8:g g2g3 d7d5:g d1d4 f7f5:g c1h6 d8c7:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8e7:g h1g1 h7h6:g h2h4 d7d6:g h4h5 a7a5:g f3e5
+w e2e4:t e7e5 b1c3:t g8f6 c3d5:g b7b5 f2f4:g a7a6
+w d2d4:t e7e5 c1d2:g h7h5 d4d5:g b7b5 h2h4:g b8c6 b1c3:g g8e7
+w e2e4:t c7c5 d2d4:t e7e5 d4e5:g b8a6 b2b4:g a6b4
+w d2d4:t d7d5 a2a4:g c8h3 g2h3:g g7g5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t b7b6 c4d5:g f8a3 b2a3:g c6d4 b1c3:g e8f8 h2h4:g c7c6 h4h5:g d4e2
+b d2d4 e7e5:x d4e5 b8c6:t d1d3 g8e7:g d3e3 d7d5:g c1d2 a7a5:g e3c3
+w e2e4:t e7e5 g1e2:g f8a3 b1a3:g b8c6 g2g4:g
+w e2e4:t e7e5 g1f3:t f8b4 f3d4:g b4f8 f1a6:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b8c6 g2g3:g c6b4 c2c4:g a8b8 c4c5:g d7d5 g3f4:g
+b d2d4 d7d5:t b1c3 c7c6:g c1d2 g8f6:g e2e3 c8h3:g b2b3 f6g4:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t a7a6 d1d5:g f8a3 d5b7:g c8h3
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 g7g6:g c1d2 g8f6:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d8f6 c2c4:g a7a6 g2g3:g b8c6
+w e2e4:t c7c6 d1h5:g d8c7 h5f7:g e8f7 f1b5:g f7g6
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g f1d3 b7b5:g g2g3 b5c4:g e1f1 d8d5:g d3c4 f6e4:g d1b3
+w e2e4:t c7c5 f1a6:g b8a6 e1e2:g g8h6 e2f3:g h6g8 h2h4:g d8b6 a2a4:g b6d6
+b e2e4 e7e5:t d1h5 g8f6:g a2a4 f6d5:g h5h4 f8b4:g c2c3 d8h4:g g1f3 b4d6:g
+b e2e4 e7e5:t b2b4 c7c6:g c2c4 a7a5:g d1b3 d8f6:g b3b2 f6f2:g e1f2 e8e7:g
+b e2e4 e7e5:t d2d4 b7b5:g c1g5 g8e7:g f2f4 d7d6:g e1d2 a7a5:g
+w e2e4:t e7e5 g1f3:t f8d6 f1a6:g b7a6 d2d4:g d8g5 g2g4:g g5f6 d4e5:g f6g5 c1d2:g g5f5
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 f6e4:g b2b4 a7a5:g f2f4
+w e2e4:t e7e5 g1f3:t f8e7 a2a3:g b7b6 f3e5:g c8b7 b2b3:g
+b e2e4 e7e5:t f1e2 b7b5:g e2d3 f8c5:g
+b e2e4 e7e5:t d1h5 b8c6:g a2a3 c6d4:g b1c3 d4c6:g f2f3 a7a5:g c3b5
+w e2e4:t a7a5 f1e2:g a8a7 b2b4:g g7g5
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g c6e7 c3c4:g c7c5 b2b3:g b7b6 e1e2:g c8a6 f3g5:g d8c8
+w e2e4:t d7d6 a2a4:g a7a6 g1h3:g g8f6
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t b8a6 d1h5:g c8h3 b2b4:g a6b4 f2f3:g b7b5 h5h7:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t c6b8 c4f7:g e8f7 c2c4:g h7h6 d2d4:g d8e8 h2h4:g f8e7
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:g h7h6 c4f7:g e8f7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f6:g b5c6 f6f5:g c2c3 g8f6:g
+w e2e4:t h7h5 d2d4:g h5h4 d1e2:g h8h6 g2g3:g f7f5 c1h6:g g7g6
+b e2e4 e7e5:t b1a3 f7f5:g d2d4 f5e4:g f1d3 f8a3:g d3e2
+b e2e4 c7c5:t c2c4 f7f6:g b1a3 d7d5:g a3b5 d5e4:g b5d6
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t c1f4 c8a6:g g2g4 g7g6:g f4b8 e7e5:g a2a3 f6g4:g
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1f4 g4h2:g h1h2 e8e7:g h2h4 f7f6:g h4h5 f6e5:g d1d6 e7f7:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d4c3 d1a4:g a7a5 f1d3:g e8e7 h2h3:g f7f6 b1c3:g b7b6 e1d2:g
+w e2e4:t g8f6 f1a6:g b8a6 d2d4:g f6e4
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8g5 b2b4:g g5d2 b1d2:g c6d8 f3h4:g
+w e2e4:t a7a5 g1h3:g h7h5 f1a6:g a8a7
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b4a3 c2c4:g e7e5 d2d3:g
+w e2e4:t d7d5 g1f3:g b8d7 g2g4:g d7b6 f3e5:g b6c4
+b e2e4 e7e5:t c2c3 f7f5:g g2g4 d7d6:g d1b3 d8h4:g a2a4 h4g4:g f1d3
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8h4 f3h4:g a8b8 h4g6:g d7d5 a2a4:g e5d4 d1h5:g f8b4 e1e2:g
+w e2e4:t b8c6 d1f3:g c6b4 f3g3:g b4c2 e1d1:g g7g6
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 g8e7:g d2d4 f7f5:g d4e5 e8d7:g d1f3 e7d5:g b1a3 d8h4:g
+b d2d4 e7e5:x e2e3 f8d6:g f2f3 d6c5:g c1d2 e8f8:g g2g4 f7f5:g
+w e2e4:t e7e5 g1f3:t d8f6 h1g1:g f6f3 h2h4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8h6 b1d2:g f8c5 f1a6:g e8f8 b2b3:g d4c3
+b e2e4 e7e5:t d2d4 a7a5:g d4e5 b8c6:g d1d4 e8e7:g f1e2 c6b8:g
+b e2e4 d7d5:g e4d5 g8f6:t f1e2 b8a6:g b1a3 c8e6:g d5d6 f6e4:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g e7e6 d1d4:g g8f6 d4a7:g f6g4 f1b5:g g4h6
+w e2e4:t g7g6 h2h4:g f8h6 f1c4:g h6d2
+b e2e4 d7d5:g e4d5 g8f6:t f1b5 c8d7:g c2c3 f6g4:g b5d7 e8d7:g
+b e2e4 d7d5:g e4d5 d8d7:g d1g4 c7c5:g g4e6 f7f5:g e6g6
+b d2d4 g8f6:t a2a4 f6d5:g c1h6 d5f4:g g1f3 f4g2:g f1g2 d7d5:g h6f4 d8d6:g
+b e2e4 e7e5:t g1f3 g8f6:t b1c3 f6g8:g f3d4 f7f6:g d4e6 d7e6:g d1g4 b7b6:g f1e2
+w d2d4:t d7d5 c2c4:t h7h6 c4d5:g b8c6 d5c6:g g7g5
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t e1e2 h7h5:g f3e5 h8h6:g c2c3 f8b4:g f2f3 g7g5:g c4e6 c6d4:g
+w e2e4:t h7h6 a2a4:g b8c6 f2f3:g c6b8 c2c3:g c7c5 b2b4:g d7d5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g8f6 d1e2:g f8d6 c3d4:g d6b4 e1d1:g f6d5 e2d3:g
+w e2e4:t e7e5 g1f3:t f8c5 f1d3:g e8f8 d3e2:g d8e8 b2b4:g c5f2 e1f1:g a7a6
+b d2d4 d7d5:t d1d2 c8e6:g d2a5 f7f5:g e1d1
+b e2e4 c7c5:t b1c3 d7d5:g g1f3 d5d4:g f3e5 b8c6:g a2a3 d4c3:g
+w e2e4:t c7c5 d2d4:t h7h5 d4c5:g d8b6 d1h5:g b6a6 h5g6:g a6e6 c1g5:g
+b d2d4 d7d5:t b1c3 b8c6:g c1g5 a7a6:g c3a4
+w d2d4:t d7d5 c2c4:t a7a5 h2h4:g e7e5 d1a4:g b8d7 a4d7:g d8d7 b2b4:g d7e7 d4e5:g
+w e2e4:t e7e5 g1f3:t e8e7 d2d4:g f7f5 e4f5:g b7b6 c1f4:g c7c5 f4e5:g
+b e2e4 e7e5:t g1e2 a7a6:g a2a3 f8c5:g b2b3 b7b5:g e2f4 c5d6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1a6 f7f5:g d1e2 c6a5:g e2d3 d8h4:g d3c3 h4f2:g e1f2 b7b5:g
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t g1f3 c7c6:g c1g5 d5f4:g c2c4 d8b6:g
+w e2e4:t e7e5 f2f4:g b8c6 f4e5:g f8c5 d2d4:g e8f8 d4d5:g c5g1 d1e2:g
+w e2e4:t h7h6 f2f4:g f7f5 g1h3:g b8c6
+w e2e4:t c7c5 b2b4:g f7f6 a2a3:g e8f7 d1e2:g c5c4 e2c4:g f7g6 b1c3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 f2f3:t f6g4 f1b5:g b8d7 b5c4:g a7a6
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g7g5:g b1c3 d7d6:g f3d4 c6b8:g c3e2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t c8f5 c1b2:g b4a3 f2f3:g
+b d2d4 d7d5:t g1f3 f7f5:g f3e5 d8d6:g c1e3 a7a5:g b2b3 c7c5:g b1d2 c5d4:g e5g6
+w e2e4:t b7b6 f1e2:g h7h6 g2g4:g b8a6 a2a4:g c8b7 b2b4:g a8b8 h2h4:g a6b4
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 b2b4:g a7a6 f1a6:g e8e7 a2a4:g b7b6 a6e2:g
+w e2e4:t e7e5 g1f3:t g8h6 f1c4:g c7c5 c4f7:g h6f7 d2d4:g d8e7 c1f4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t e8e7 f1c4:g g7g6 c1e3:g f7f6 c4g8:g b8a6 e1f1:g
+b e2e4 e7e5:t a2a4 b7b5:g h2h4 g7g5:g d1g4 b5b4:g
+w e2e4:t a7a6 b2b3:g h7h6 g2g3:g g8f6 c2c4:g c7c5 d2d4:g
+b e2e4 e7e5:t d2d3 g7g5:g f2f3 a7a5:g b1c3
+b d2d4 g8f6:t c2c4 c7c5:g c1h6 a7a5:g e2e4 g7g5:g f2f3 f6e4:g d1c1 a5a4:g e1e2 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 g7g5:g f3e5 d7d5:g d1f3 f8b4:g c3d5
+w d2d4:t b7b6 e2e4:g b8a6 e4e5:g e7e6 g1f3:g b6b5 c1e3:g f8e7
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t h2h4 d7d5:g b5c6 b7c6:g f3d4 c8f5:g e4d5 f5c2:g d1h5
+b d2d4 f7f5:g c1e3 d7d6:g b1c3 b8c6:g e3d2 g7g5:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t a7a6 f1c4:g d8h4 f3h4:g e8e7 c2c3:g g8h6
+b e2e4 e7e5:t b1a3 d8f6:g d1g4 f6f2:g e1d1 f2d4:g g4d7 c8d7:g f1b5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8d6 b2b3:g a7a5 d2d4:g c6d4 h2h4:g g7g6 c4f1:g d4c2
+w e2e4:t e7e5 f2f4:x f8e7 d2d3:g d7d6 f4e5:g g8f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g e7e6 f2f4:g g8f6 g1f3:g d8c7 h1g1:g f8c5
+b e2e4 e7e5:t d2d4 b8a6:g d1f3 g8e7:g h2h3 a6c5:g g1e2 f7f5:g e2g1 c5d3:g f3d3
+b e2e4 e7e5:t g1f3 b8c6:t b2b3 d7d5:g f1c4 d8h4:g f3h4 d5c4:g e1g1
+w d2d4:t f7f5 g1f3:g h7h5 c2c4:g b7b6
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t d2d4 c6b8:g b5c6 f8a3:g b2a3 d8e7:g g2g4 e5d4:g e1g1
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 c6e5:g b2b3 c7c6:g f1e2 a7a6:g e2f3 f8a3:g
+w e2e4:t c7c5 b2b3:g g8h6 e4e5:g b7b5 e5e6:g
+w e2e4:t c7c5 h2h4:g d7d5 d1h5:g b8d7 h5f7:g e8f7 h1h2:g d7e5 f1b5:g
+w e2e4:t g8f6 a2a3:g f6g8 h2h4:g c7c5 b2b4:g d8c7
+w e2e4:t b8a6 c2c4:g b7b6 c4c5:g d7d6 d1a4:g d8d7 a4d4:g d7d8 g1h3:g d6d5
+w e2e4:t b7b5 h2h4:g a7a5 c2c4:g h7h5 d2d4:g d7d6 g1f3:g c7c6 d1c2:g
+b e2e4 e7e5:t g1f3 a7a5:g f3g5 d8g5:g f2f4 e5f4:g f1b5 g5f5:g e4f5
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f1:g h7h6 e1e2:g d7d5 e2d3:g
+w e2e4:t e7e5 g2g3:g f8a3 f2f4:g e5f4 b2a3:g f4g3 h2h4:g b7b6 f1g2:g
+w e2e4:t b8c6 h2h3:g c6b8 a2a4:g c7c6 a1a3:g c6c5 f2f3:g g8h6
+w d2d4:t d7d5 c2c4:t c8h3 d1d3:g h3g4 c1e3:g g4e2 a2a4:g d5c4
+w e2e4:t e7e5 g1f3:t d7d5 b1a3:g f8d6 f1b5:g e8e7 c2c4:g c8h3 g2h3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t d1e2 g8e7:g d5d6 e8d7:g g2g3 b7b6:g b1c3 c7d6:g f3h4
+b e2e4 e7e5:t g1f3 b8c6:g f1c4 g8f6:g d1e2 b7b5:g f3e5
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t e8e7 e1f1:g d8e8 c3a4:g f6e4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 d2d3:t c6a5 a2a4:g f5f4 a1a2:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 b2b4:g d8e7 c4e6:g c6a5 b4a5:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g f7f6 b2b4:g d7d5 f2f4:g b8d7 d1d4:g b7b6 e1d2:g
+b e2e4 e7e5:t f1c4 f8d6:g c4e2 e8e7:g e2d3 b8c6:g f2f3 c6b4:g c2c3 d6c5:g a2a3
+b d2d4 d7d5:t e2e3 c8e6:g e3e4 a7a5:g c1d2 b7b6:g g2g3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f7f5 c4e6:g a7a6 f3e5:g a6a5
+w e2e4:t c7c6 d2d4:g d7d6 c1h6:g g7h6 b1d2:g c6c5 g1f3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b8d7 h1g1:g b7b5 c4f7:g e8f7 h2h4:g b5b4 g1h1:g g8f6
+w e2e4:t e7e5 g1f3:t d8h4 d2d4:g h4f2 e1f2:g f7f6 f3g5:g
+w e2e4:t c7c5 b2b4:g d7d5 b1c3:g b7b6 f1e2:g c8b7
+b e2e4 c7c5:t d2d3 d8b6:g h2h3 d7d5:g a2a4 e7e5:g
+b d2d4 g8f6:t a2a4 d7d6:g b1a3 e7e5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t f3d4 e8e7:g h2h4 d8e8:g b5a4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f7f6 d1h5:g e8e7 h5g4:g g7g6 c3d4:g f6f5 f2f4:g d8e8 g4g6:g
+w e2e4:t f7f6 f2f4:g d7d5 a2a4:g d5e4 g1h3:g
+w e2e4:t h7h5 b2b4:g b8c6 b1a3:g e7e5 c2c3:g f7f6 g2g4:g f8b4
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e1d2 f8b4:g d2d3 g8e7:g d1c2
+w d2d4:t e7e5 d4d5:g c7c6 c1d2:g g8h6 d5c6:g a7a5 e2e4:g b7b6
+b e2e4 e7e5:t g1h3 a7a5:g b1c3 f8e7:g c3b1 a8a6:g h3g1 h7h5:g f1a6 b7b5:g
+b d2d4 e7e5:x d4e5 d7d6:t f2f3 d8f6:g g1h3 e8d8:g
+w e2e4:t f7f6 a2a4:g h7h5 d1h5:g h8h5 f1b5:g g8h6 b5d7:g b8d7 c2c4:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 d1h5:g g7g5 c1g5:g c7c5 g1h3:g g8e7 h5e2:g c3b2
+w d2d4:t g8f6 h2h4:g a7a6 c2c4:g f6d5 f2f3:g f7f6 b1a3:g
+b e2e4 c7c5:t d2d4 c5d4:t f1c4 f7f5:g d1d4 f5e4:g a2a4 a7a5:g c1h6 e7e5:g c4d5
+w e2e4:t c7c5 d2d4:t g8h6 d1d2:g d8a5 c2c3:g f7f6
+b e2e4 c7c5:t c2c3 g7g5:g g1f3 c5c4:g f3g5 f7f5:g
+b e2e4 c7c5:t d2d4 c5d4:g e1d2 d7d5:g f2f3 h7h5:g f1e2 f7f5:g g1h3 g8h6:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 b2b4:g b7b5 d1e2:g d8f6 c1a3:g f8c5 g2g4:g c5b6 h2h4:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f8e7 e1f1:g b7b5 f3e5:g b8a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 c4e6:g c6b8 c2c4:g e8f8 g2g4:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t g8f6 d1f3:g b8d7 f3e4:g d7b8 e4d3:g b7b5 a1b1:g
+b e2e4 e7e5:t g1f3 h7h5:g b2b4 g8f6:g b1a3 c7c6:g c1b2 g7g5:g f3g5 f6e4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 e1f1:g a7a6 c4f7:g e8f7 d1e1:g c6a5 b1c3:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t b8c6 f1c4:g f8b4 b1a3:g d7d5 a3b5:g d8g5 e4d5:g b4d2 d1d2:g
+b e2e4 c7c5:t d2d4 c5d4:t g1f3 b8a6:g c1e3 g7g5:g f3d4
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t b7b5 a2a4:t b5a4 g1h3:g d8d4 e3d4:g b8d7 a1a4:g c7c5 e1d2:g c4c3 d2e3:g
+w e2e4:t g8f6 d2d4:g f6h5 f2f4:g c7c5 b2b3:g d8a5
+w e2e4:t e7e5 f2f4:g c7c5 b1c3:g d8h4 e1e2:g h4f6 a1b1:g e8e7 g1h3:g g7g6
+w e2e4:t e7e5 g1f3:t b8c6 g2g3:g h7h5 d2d3:g c6b4
+b d2d4 d7d5:t c2c4 e7e6:t d1d2 a7a6:g a2a3 a6a5:g d2g5 g8h6:g c1f4 a5a4:g g5d5
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d2 c8d7:g d2c3 c7c5:g c1d2 e8f8:g d2e3 f7f5:g e3f4 d6f4:g
+w e2e4:t e7e5 g1f3:t f7f5 e4f5:g h7h6 d2d4:g d8h4 c1d2:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b7b6 d1d4:g b8c6 d4e3:g g8h6
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t d5c4 g1h3:g d8d4 f2f4:g d4e3 a2a4:g g8h6
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t g8h6 c4f7:g e8f7 c1h6:g g7h6 f3d2:g d4d3 f2f4:g f8g7
+w d2d4:t d7d5 c2c4:t g8h6 c4d5:g d8d5 g2g4:g e7e6
+b e2e4 c7c5:t h2h3 g7g6:g c2c3 c5c4:g f1c4 f8g7:g b1a3 g8h6:g f2f4 h8g8:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t a2a4 g8h6:g b2b3 c8f5:g h2h3 f8b4:g c1d2 b4d2:g d1d2 d8f6:g
+w d2d4:t d7d5 c2c4:t c8e6 c1g5:g f7f6 g5e3:g
+w e2e4:t b8a6 h2h3:g g8h6 b2b4:g a6b4
+w e2e4:t e7e5 f2f4:g b8a6 a2a4:g b7b5 f1b5:g h7h6
+b d2d4 g8f6:t c2c4 e7e5:g d4e5 f6g4:t c1d2 b8c6:g a2a3 g4e5:g a1a2 a7a5:g d2c1 h8g8:g c1f4 e5c4:g
+w e2e4:t d7d6 f1d3:g b8c6 b1a3:g c6e5 g1h3:g e5d3 e1e2:g
+b e2e4 d7d5:g e4d5 g8f6:t d1e2 d8d6:g g1h3 d6e6:g g2g3 h7h5:g
+w e2e4:t f7f6 d1e2:g f6f5 e2h5:g g7g6
+w d2d4:t d7d5 h2h4:g g7g5 c2c3:g a7a5 h4g5:g c7c5 h1h7:g
+b d2d4 e7e5:x e2e3 e5e4:g f1a6 f8e7:g g2g3
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t c1d2 d5f6:g f1c4 a7a6:g d2g5 h7h6:g d4d5 b7b6:g
+w e2e4:t e7e5 f1e2:g f8a3 e2a6:g h7h6 e1e2:g h6h5 e2d3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t f7f6 c4g8:g h7h5 f3d4:g g7g6 c2c4:g h8g8 b1c3:g b7b5 c3b5:g
+w e2e4:t a7a6 d1e2:g e7e6 e2e3:g e8e7 e3a3:g d7d6 a3a6:g e7f6 a6d6:g c7d6
+b d2d4 g8f6:t c2c4 e7e5:g b1a3 c7c5:g c1h6 g7h6:g g1h3
+w e2e4:t e7e5 g1f3:t d7d6 b2b3:g c8g4 f3e5:g b8d7 h2h3:g
+w e2e4:t e7e5 g1f3:t d8f6 h2h3:g f6d6 d2d4:g c7c5 b2b4:g f7f5 f3g5:g c5c4 d1d2:g
+w e2e4:t d7d6 f1c4:g f7f6 c4e6:g b7b6 e6g8:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t g8f6 c1g5:g f8b4 f3d2:g f6g4 d4d5:g d8g5
+w e2e4:t c7c5 d2d4:t b8c6 g2g4:g g7g5 g1f3:g c6d4 f1b5:g d4c2 d1c2:g a7a6 c2c4:g
+b e2e4 e7e5:t b1c3 g8f6:t g2g3 g7g5:g c3d5 c7c5:g d5f4 g5f4:g f1d3 f4g3:g d3c4 d8e7:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8d6 f3h4:g a7a6 f1c4:g g8h6 b1c3:g g7g5
+b d2d4 f7f5:g e2e4 f5e4:t d1f3 d7d5:g f3h5 g7g6:g
+w e2e4:t g7g5 d2d4:g h7h6 f2f3:g d7d5 g1h3:g c8f5 c2c4:g d5e4 f1d3:g g8f6
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g a7a6 f2f4:g a6a5 d1g4:g f7f6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g8f6 c4f7:g e8f7 b2b4:g f8c5 a2a4:g c5b4 h2h3:g b4c5
+b e2e4 c7c5:t f1b5 b7b6:g b5a6 f7f5:g a6b5 b8a6:g g1f3 f5e4:g c2c3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t d2d3 f8c5:g e4f5 g8f6:g b1c3 a7a5:g f3h4 c5f2:g e1f2 h7h5:g
+w d2d4:t d7d5 c2c4:t a7a6 c1h6:g g8h6 b2b4:g h8g8 g1f3:g g7g5
+b e2e4 c7c5:t g1f3 a7a5:g f1e2 e7e5:g e1g1
+b e2e4 c7c5:t g1f3 d8a5:g c2c3 d7d5:g a2a4 b7b5:g b1a3 d5e4:g
+w e2e4:t e7e5 g1e2:g h7h5 b1a3:g b8c6 f2f3:g f8d6 d2d4:g d6b4 d1d2:g
+w e2e4:t e7e5 g1f3:t f7f6 h2h3:g f8b4 a2a3:g e8f8 c2c4:g b4e7 d2d4:g e5d4 f3d4:g d8e8
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 b8c6:t h1g1 d7d5:g h2h4 b7b6:g
+w e2e4:t e7e5 d1f3:g f7f5 f3d1:g f8e7 f1d3:g g7g6 e1f1:g e7h4 e4f5:g e8f8
+w e2e4:t h7h5 d2d4:g g7g5 f1e2:g e7e6 d4d5:g
+w e2e4:t g7g6 d1e2:g g8f6 e2c4:g f6h5 c4e6:g b8c6 e6d7:g
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 b7b6:g e4d5 d8d5:g d2d4 a7a6:g d1e2 d5a2:g e2a6 f7f5:g
+w e2e4:t e7e5 g1f3:t d8h4 d2d4:g h7h6 e1d2:g a7a5 d4e5:g
+b e2e4 e7e5:t f2f4 d7d5:g f4e5 b7b6:g e4d5 h7h5:g c2c3 b8a6:g d2d4 d8d5:g f1c4 d5e5:g
+b d2d4 d7d5:t f2f4 c8f5:g d1d3 e7e5:g d3h3 b7b5:g h3e3
+b e2e4 e7e5:t f1d3 a7a5:g g1h3 a8a6:g d1g4 b7b6:g
+w e2e4:t b8c6 b2b4:g c6b8 h2h4:g b7b6 f1a6:g b8a6
+w e2e4:t e7e5 g1f3:t f8b4 f1c4:g b4d2 d1d2:g d8h4 d2d7:g e8f8
+b e2e4 c7c5:t f2f4 b8a6:g g2g4 f7f5:g c2c4 g8h6:g d1f3 h6g4:g f3g4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t c1g5 a7a5:g a2a3 d7d5:g b1c3 b8a6:g
+w d2d4:t e7e5 a2a3:g f7f6 c1e3:g e5d4 d1d4:g h7h6 f2f4:g b8a6 d4d2:g
+w e2e4:t d7d5 c2c4:g d5e4 d2d4:g c7c6 b1a3:g d8d4 f2f4:g d4d2
+b e2e4 e7e5:t g1f3 b8c6:t f3e5 c6d4:g c2c4 f8d6:g d1h5 d4b3:g
+w e2e4:t c7c5 b2b4:g h7h6 g1f3:g e7e6 g2g3:g e6e5 b4c5:g f8c5 c2c4:g e8f8 h2h4:g
+b e2e4 c7c5:t b2b4 f7f6:g f2f3 a7a5:g
+w d2d4:t d7d5 c2c4:t f7f6 b2b4:g e8f7 d1b3:g
+w e2e4:t e7e5 g1f3:t c7c5 f3d4:g c5c4 b1c3:g a7a5
+w e2e4:t c7c5 b2b4:g f7f5 h2h3:g b7b6 d1h5:g g7g6 c2c4:g b6b5
+w e2e4:t e7e5 f2f4:g d8h4 g2g3:g e8e7 f4f5:g d7d5 h2h3:g c7c6 d2d4:g
+b e2e4 e7e5:t d2d4 f8b4:g e1e2 e5d4:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d5 e7g5:g f3h4 g5d2:g d5d2 g7g5:g d2d1 f8b4:g b1d2 b4d2:g c1d2
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1b3 f7f6:g b1a3 g7g5:g a3b5 g8h6:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t c7c5 d2d4:g g4h5 d1d3:g d8f6 a1b1:g e5d4 e1f1:g b8d7 c4b5:g
+b e2e4 d7d5:g g1e2 a7a5:g d2d4 f7f6:g c1g5 c8e6:g f2f4
+b d2d4 f7f5:g c1f4 g7g5:g c2c3 b7b5:g g2g4 c7c5:g
+w d2d4:t d7d5 c2c4:t e7e5 b2b4:g d8d6 b4b5:g d6d7 f2f4:g d5c4 g1f3:g f8d6 e2e3:g d6a3
+b e2e4 e7e5:t f2f4 d7d5:g e4d5 e5e4:g d2d3 b7b6:g c2c3 c7c5:g c3c4 g7g5:g f4g5
+w e2e4:t e7e5 g1f3:t c7c5 b2b3:g a7a6 a2a4:g h7h5 f3e5:g g8h6 f2f3:g d7d5
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8e6 d1d2:g a7a5 g2g4:g
+w e2e4:t f7f5 c2c4:g d7d6 f2f4:g b8c6 e4f5:g c6b4 d1a4:g
+w e2e4:t e7e5 c2c4:g h7h5 b2b4:g d7d6 f2f4:g f8e7 d2d4:g a7a6 d1a4:g c8d7
+b e2e4 e7e5:t f2f4 d7d5:g d1g4 e5f4:g d2d4 c7c5:g g1f3 g8h6:g f1b5 d8d7:g
+b d2d4 e7e5:x c2c3 b7b6:g g1h3 f8d6:g d1a4
+w e2e4:t b8c6 f2f3:g d7d6 b2b4:g b7b6 f3f4:g g7g6 d2d4:g
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8b4 g2g4:g c6b8 f3e5:g d7d5 g4g5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 b2c3:g b8c6 f1d3:g f8a3 g1f3:g g7g5 c1g5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 c1d2:g e8f8 d1g4:g b4c3 g4h5:g b7b5 h2h4:g d7d5 b1c3:g
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t b8a6 d1d5:g g8f6 d5e6:g c8e6 f2f4:g f6g4
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t b8c6 g2g4:g d8d6 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 f1c4:t d8e7 b1d2:g d7d6 c4e2:g
+b e2e4 d7d5:g g2g4 b8c6:g b1a3 d5e4:g f1g2 c8g4:g
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 f8b4:g f3g1 a7a6:g g1f3 f6g8:g c3e2 g8h6:g
+w e2e4:t e7e5 d2d4:t b8c6 b1c3:g g7g5 d4d5:g f7f6 g1e2:g a8b8 a2a4:g f8d6
+w e2e4:t e7e5 g1f3:t b8c6 a2a3:g f8e7 f1d3:g c6b4 a3b4:g e7d6 g2g4:g d6e7
+w e2e4:t e7e5 f2f4:g e5f4 b2b4:g a7a5 g1e2:g a8a7
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t c4e6 d7d5:g h1g1 c8e6:g b1c3
+b e2e4 e7e5:t b1c3 b8c6:g c3b1 f8b4:g g1f3
+b e2e4 c7c5:t d2d4 c5d4:t c2c4 b8a6:g c1h6 a6b8:g f2f4 d8a5:g b2b4
+b e2e4 c7c5:t h2h4 e7e5:g d1g4 d8b6:g g4f3
+w e2e4:t e7e5 g1f3:t g8f6 f1c4:g f6g4 b1c3:g g4h6 c4f7:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8h4 d1d4:g h7h5 b2b4:g f8c5 d4g7:g f7f6
+b d2d4 d7d5:t c1g5 a7a6:g b2b3 b8c6:g g2g4 c6b4:g d1d3 b4d3:g
+w e2e4:t c7c5 b2b4:g e7e5 d2d3:g f8e7 c2c4:g e8f8 e1e2:g f8e8 c1f4:g
+b e2e4 e7e5:t g1f3 g8h6:g b2b4 f7f5:g c2c3 d7d5:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d7d5 d1a4:t g7g6 a4c6:g c8d7 c6e6:g f7e6 a2a4:g d5e4
+b e2e4 c7c5:t g1e2 g8f6:g e2f4 h7h5:g f4h3 d8c7:g g2g4 h5g4:g a2a3
+w e2e4:t c7c5 a2a4:g b8c6 e4e5:g c6d4
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g b8c6 f2f3:g c8g4 c1h6:g d8d7 h6e3:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t c8e6 f1b5:g b8d7 g1h3:g d8c8 d2d3:g e6d5
+w e2e4:t f7f6 f2f4:g h7h5 g1e2:g g8h6
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g a7a6 e4e5:g b8c6 d1d6:g c3b2 d6e6:g f7e6 c4b3:g c6a7 b3e6:g
+w e2e4:t e7e5 g1f3:t f8a3 f1c4:g d7d6 b1a3:g g8h6 c4f7:g
+b e2e4 d7d5:g f2f4 c8h3:g g2h3 e7e6:g a2a3 d8f6:g
+w e2e4:t g8h6 e4e5:g h6g8 b1c3:g b7b6 d1f3:g b8a6
+w e2e4:t c7c5 a2a4:g g8f6 a1a2:g f6g4 g1e2:g
+b d2d4 g8f6:t c2c4 c7c5:g e2e3 b8c6:g d4d5 d8a5:g e1e2 c6e5:g d1e1 d7d6:g e1d2 a5c3:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f7f6 h2h3:g c6b8 f1a6:g d7d6
+w e2e4:t e7e5 f2f4:g g8e7 a2a4:g f7f5 f1e2:g a7a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t g7g5 f3d4:g f8c5 d4e2:g c6a5
+b e2e4 e7e5:t g1f3 b8c6:t e1e2 g8h6:g g2g3 d7d5:g e2d3 f8c5:g c2c4 c6e7:g d3c3
+b e2e4 c7c5:t g1f3 d7d6:t b1c3 c5c4:g e4e5 d8c7:g
+b d2d4 g8f6:t e2e3 f6e4:g d1d2 b8c6:g
+b e2e4 c7c5:t d2d4 c5d4:t f1d3 d8a5:g c2c3 a5b6:g c1e3 a7a5:g c3d4 g7g5:g e1d2
+b e2e4 e7e5:t g1f3 d7d6:g c2c3 c8g4:g d2d4 h7h6:g h2h3 g4h3:g b1a3
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 d7d5:g f3g1 d8f6:g g1e2 f6f2:g e1f2 f8c5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g g8f6 h2h3:g b8a6 c4d5:g c3b2 f2f4:g f6g8
+b d2d4 d7d5:t c2c4 c8e6:g c4c5 b8d7:g e2e3 b7b6:g d1d3 c7c6:g e1e2 a8c8:g e2d1
+b d2d4 e7e5:x a2a4 f8e7:g c1h6 c7c5:g f2f3 e7d6:g d1c1 d8c7:g a4a5 g7g5:g
+b e2e4 c7c5:t f2f3 d7d5:g h2h3 d5e4:g f1a6 e4f3:g a6c4 a7a6:g
+w e2e4:t b8a6 b2b3:g g7g5 f2f4:g d7d6 f1d3:g e8d7
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t d7d6 e4e5:g c8f5 d2d4:g d8c8 b1a3:g
+w e2e4:t e7e5 f2f4:x e5f4 g1f3:t g7g5 f1c4:x a7a6 c4b3:g d7d6 b1a3:g b8c6 e1f1:g d8d7 e4e5:g e8d8 d1e1:g
+w e2e4:t e7e5 d2d4:t f8b4 e1e2:g b4d2 e2d2:g g8h6
+w e2e4:t e7e6 g1h3:g a7a6 g2g4:g d8f6
+w e2e4:t c7c5 b2b4:g g8f6 b4c5:g g7g6 a2a3:g a7a5 h2h4:g f8g7 f1c4:g
+b e2e4 c7c5:t f1b5 g7g6:g b5d7 b8d7:g e4e5
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g a8b8 d2d4:g d7d5 e4d5:g c6d4
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d2 f7f6:g d2b4 c6b4:g f3g5
+b d2d4 g8f6:t c2c4 b7b5:g e2e4 f6e4:g d4d5 h7h6:g g2g3 e4f6:g d1g4
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t g2g4 h7h5:g c3b5 e7e5:g d1e2 e5d4:g e1d2 d7d5:g
+w e2e4:t c7c5 e4e5:g e7e6 b2b4:g a7a5 a2a4:g d7d5
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 a7a6:g c1f4 d4c3:g d1d2 c3b2:g e4e5 f7f6:g d2a5 g8h6:g f1a6
+w e2e4:t e7e5 d2d4:t c7c5 f1d3:g d8b6 c1d2:g c5d4 b1a3:g g8f6 h2h4:g f6e4
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8g4 b1c3:t d8g5 c3b5:g f8e7 c4f1:g e8d7
+b e2e4 e7e5:t g1h3 d8e7:g d2d3 d7d5:g b1a3
+w d2d4:t d7d5 c2c4:t d8d6 g2g4:g f7f6 h2h4:g d6b6 b1a3:g c7c5 d1d3:g
+w d2d4:t d7d5 e2e4:x d5e4 c2c3:g g8f6 g1e2:g c8e6 h2h4:g b7b6
+w e2e4:t e7e5 f2f4:x g7g6 f1a6:g b7b5 f4e5:g f8g7 g1e2:g g7f8
+b e2e4 e7e5:t d1h5 f8e7:g h2h4 e7h4:g d2d3 b8c6:g h1h4 a7a5:g h5e5
+b e2e4 e7e5:t b2b3 f7f5:g a2a4 b8c6:g d2d4 e5d4:g f1b5 d8h4:g c1f4 a7a5:g
+b e2e4 e7e5:t h2h3 f7f5:g f1c4 g8f6:g c4e6 b7b5:g b1c3 b5b4:g
+w e2e4:t e7e5 g1f3:t g8f6 f3g5:g a7a5 g5h7:g f8b4 h7f6:g d8f6 f2f4:g f6h4 g2g3:g
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t f8d6 f1b5:g f7f5 d2d3:g d6b4 c1d2:g g8h6 d3d4:g h8g8
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t a7a5 f1b5:g b8c6 f2f4:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g c1g5 a7a5:g f3d4 f7f6:g b2b3 e7e5:g h2h3
+w e2e4:t e7e5 g1f3:t f8b4 f3e5:g a7a6 b1c3:g c7c6
+w e2e4:t e7e5 g1f3:t f7f6 d2d4:g b8c6 h2h3:g f8d6 c2c4:g d6e7
+b e2e4 c7c5:t b2b3 b8a6:g g1f3 h7h6:g e1e2 a8b8:g c1b2 g7g5:g d2d3 f7f5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1e2:g c8h3 a2a4:g d6d5 f3g1:g h3c8 h2h3:g c7c6
+w e2e4:t e7e5 h2h4:g f7f6 g2g4:g h7h5 d2d3:g
+b d2d4 e7e5:x d4e5 d7d6:t b1d2 b7b6:g a2a4 g7g5:g a1a2
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t b8a6 f1a6:g b4a3 d1h5:g
+b d2d4 d7d5:t c2c4 e7e5:g b2b3 d5c4:g c1h6 f8d6:g f2f3 e5d4:g h6g5 c4b3:g g5h4 b8c6:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t h7h5 h1g1:g d8g5 g2g3:g f8b4 b1c3:g g5h6 c1h6:g b4c3 b2c3:g
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t c8h3 f2f4:g f7f6 d1h5:g e8d7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g g8h6 b2b3:g d4d3 g2g4:g h6g4 c1e3:g d7d6
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 e5d4:g f2f4 f8a3:g e1e2 a8b8:g
+w e2e4:t c7c5 b2b4:g c5b4 a2a3:t d7d5 e4d5:t d8d5 a3b4:g d5d6 g1h3:g b8c6 d1f3:g d6f4 f3d3:g c8d7
+b e2e4 c7c5:t a2a4 d8a5:g b2b4 a5b4:g f1a6 b4e4:g g1e2
+b e2e4 e7e5:t f2f4 d8h4:g g2g3 h4g3:g h2g3
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t b2c3 d8b6:g f1d3 b6d4:g c1e3 d4e4:g g2g3 g8h6:g
+w e2e4:t e7e5 g1f3:t g7g6 f1c4:g g6g5 f3e5:g f7f5 d1f3:g g8f6 c4f1:g f8c5 e1e2:g
+w d2d4:t d7d5 c2c4:t d5c4 d1a4:g b8c6 a4c4:g c6a5 c4f7:g e8d7 b1c3:g
+b e2e4 d7d5:g g1e2 a7a5:g e2c3 c7c6:g f1c4
+b e2e4 e7e5:t h2h4 d7d5:g e1e2 c8g4:g e2e1 f8c5:g
+w d2d4:t b8c6 h2h4:g h7h6 d4d5:g d7d6 c1h6:g c6e5 b1c3:g f7f6
+b e2e4 c7c5:t b1a3 f7f5:g f2f4 h7h5:g f1e2 a7a5:g a3c4 b8a6:g
+b e2e4 c7c5:t g1f3 g7g6:g f1d3 h7h6:g a2a4 e7e5:g
+b d2d4 f7f5:g c2c4 e8f7:g b1a3 e7e5:g h2h3 b8c6:g c4c5 g7g5:g
+w e2e4:t e7e5 d2d4:t h7h5 b1c3:g f8a3 f1b5:g c7c5 b5d7:g
+b d2d4 f7f5:g d4d5 c7c6:g e2e4 b7b5:g d1d2 g7g5:g
+w e2e4:t e7e5 b1c3:t d8f6 a2a3:g f8d6 h2h3:g a7a6 d1h5:g d6e7 f2f4:g e8f8 g1f3:g
+w e2e4:t e7e5 d2d4:g f8b4 c2c3:g b4c3 b1c3:g g8f6 a1b1:g f6e4 d4e5:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g b8c6 c1d2:g d8h4 c4f7:g e8e7 g2g4:g h4h5 f7c4:g c3b2
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t d8f6 d1d2:g g7g6 f1d3:g f8d6 d3c4:g
+w e2e4:t e7e5 b1c3:t a7a5 g2g4:g d8h4 a1b1:g b7b5 b2b3:g b8a6 d2d3:g
+w e2e4:t e7e5 g1f3:t d8g5 h2h4:g f7f6 b2b4:g g5h6 f3e5:g c7c6 g2g4:g h6d2
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g f8a3 b2c3:g e8f8 c1d2:g a3d6
+w e2e4:t e7e5 g1f3:t f7f6 g2g4:g f8a3 f3e5:g c7c6 e5d7:g a3d6 d7b8:g e8e7
+w e2e4:t h7h5 d1h5:g b8c6 b1a3:g d7d5 d2d4:g d5e4 g2g4:g
+w d2d4:t d7d5 c2c4:t c8f5 e2e4:g d5e4 g2g3:g h7h5 d1e2:g d8d5 e1d1:g f5h7
+b e2e4 c7c5:t g1f3 d7d6:t d2d4 c5d4:t f3d4 f7f6:g b2b3 b8d7:g d4f3
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b7b5:t f2f3 b8c6:g b2b3 d8a5:g b1d2 b5c4:g e2e3 a5d8:g f1e2
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d1f3 f6d7:g b1c3 c7c5:g f1d3 b7b6:g d3g6
+w e2e4:t c7c5 g2g4:g b8a6 h2h3:g a6b8 f1b5:g a7a5 b5e2:g h7h5
+w e2e4:t c7c6 g2g4:g b8a6 f1h3:g e7e6 g1f3:g d8e7 d2d4:g e7b4
+b d2d4 d7d5:t g1f3 c8h3:g b2b4 g7g6:g g2h3
+b e2e4 e7e5:t g1f3 b8c6:t f3d4 d8h4:g f1b5 h4g4:g a2a4
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f1e2 g7g6:g h2h4 c8g4:g d5d6 a7a6:g f3h2 h7h6:g e2f1 d8e7:g
+b d2d4 g8f6:t c2c4 e7e5:g c1f4 f8c5:g d4c5 b8a6:g d1d3
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d8b6 c1e3:g g8h6 e3d4:g
+b e2e4 e7e5:t g1f3 b7b5:g f3e5 d7d5:g f1d3 d8h4:g d3b5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t f8b4 c3b4:g a7a6 f1a6:g b8a6 c1g5:g a6c5
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t e5d4 c2c3:g d7d6 g2g4:g a7a5 d1e2:g d8g5 h2h3:g g8f6
+b e2e4 e7e5:t g1f3 g8f6:t d2d4 e5d4:t d1d4 f6e4:g g2g4 g7g6:g d4a7 d8e7:g f3e5
+b d2d4 f7f5:g e2e4 f5e4:t h2h3 e4e3:g f1b5 g8f6:g b5f1 e7e6:g d1d2 d8e7:g f1d3
+b e2e4 e7e5:t g1h3 e8e7:g e1e2 a7a5:g h3g5 f7f5:g e2d3
+w d2d4:t d7d5 e2e4:x d5e4 b1c3:t d8d4 a2a4:g d4f2 e1f2:g f7f6 g1f3:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3g5 c8g4:g f1b5 e8e7:g d1g4 e7d6:g g4f4 d6c5:g
+w e2e4:t c7c6 b1c3:g g8h6 g2g4:g c6c5 e1e2:g b8c6 b2b4:g h8g8 b4c5:g
+w e2e4:t e7e5 g1f3:t g8h6 f3e5:g d7d6 e5f7:g c8g4 f1b5:g e8f7 f2f4:g
+w e2e4:t e7e5 f1d3:g h7h6 c2c4:g d8h4 a2a3:g b7b5 c4c5:g h4e4 d3e4:g
+b e2e4 c7c5:t g1h3 e7e5:g a2a4 a7a6:g h3g1 d8e7:g g1e2
+b e2e4 e7e5:t g1f3 g8f6:t f3e5 d7d5:g f1d3 c7c6:g e5c6 c8e6:g e1g1 g7g6:g d3e2 h7h6:g
+b e2e4 e7e5:t e1e2 f7f5:g e4f5 d7d5:g a2a4
+b e2e4 d7d5:g f2f3 c8g4:g a2a3 g4f3:g d1f3 f7f5:g c2c3 c7c5:g h2h4 e8f7:g
+w e2e4:t c7c5 f2f4:g b8c6 f1b5:g a7a6 h2h4:g d7d5 a2a4:g c8f5 b5c6:g
+w e2e4:t g7g5 d2d3:g f7f5 d1h5:g
+w e2e4:t e7e5 g1f3:t f8e7 d2d3:g e7h4 c1g5:g d8g5 c2c4:g c7c6 d3d4:g b7b6 f3g5:g
+b e2e4 e7e5:t f2f4 f8d6:g d1f3 h7h5:g g1e2 c7c6:g c2c3 d6a3:g f4f5 a3b2:g
+b e2e4 c7c5:t f1d3 g8f6:g g1h3 f6g4:g b1a3 a7a5:g d3c4 d7d6:g h1f1
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d7d5 e4e5:g b7b5 f3d4:g f8b4 e1e2:g d8g5 c2c4:g
+b d2d4 g8f6:t c2c4 e7e5:g h2h4 f6g4:g d4e5 a7a5:g c1g5
+w e2e4:t e7e5 g1f3:t f8e7 f3e5:g e7c5 c2c4:g g8h6 e1e2:g
+b d2d4 d7d5:t c2c4 e7e5:g a2a3 d5c4:g b1c3 f7f5:g c3a4 b8c6:g d1d2 e5d4:g
+b d2d4 f7f5:g e2e4 f5e4:t d1d2 c7c6:g h2h3 e7e6:g g1e2 d8a5:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t d8e7 f2f3:g f6g8 g2g4:g b7b5 f3f4:g g8f6
+b d2d4 e7e5:x d4e5 d7d6:t c1e3 d6e5:g g1h3 d8d2:g b1d2 g8e7:g d1c1 g7g5:g d2b1 f7f5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c8d7 d1d3:g g8f6 b1c3:g c4d3 b2b4:g e7e5 c3e4:g e5d4 e4g5:g
+w d2d4:t d7d5 c2c4:t d5c4 e2e3:t c7c6 g2g3:g g7g6 f2f4:g h7h5 b2b4:g d8d6
+b e2e4 d7d5:g e4d5 g8f6:t d2d4 f6d5:t e1e2 a7a6:g e2d3 h7h6:g g2g4
+w e2e4:t e7e5 g1f3:t f8b4 b2b3:g g8e7 c2c3:g c7c6 f3e5:g b4c3
+b e2e4 e7e5:t g1f3 g7g6:g e1e2 f8d6:g c2c4 g8h6:g d1e1
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t a7a5 b1c3:g d7d5 f3g5:g c8e6 c4a6:g a8a6 c3b1:g
+w d2d4:t d7d5 e2e4:g c8e6 e4d5:g g8f6
+w e2e4:t e7e5 g1f3:t d7d6 b1c3:g c7c5 d2d4:g g8h6 g2g3:g b8a6
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g d8h4 f1e2:g f8c5 f3h4:g c6b4 a2a3:g g8e7 f2f3:g b4d5 b2b4:g e7g8
+b d2d4 e7e5:x d4e5 d7d6:t e5d6 f8d6:t d1d6 c7c5:g d6e7 e8e7:g g2g4 d8b6:g
+w e2e4:t c7c5 d2d4:t g7g6 c2c3:g a7a5 c1h6:g g8h6 a2a3:g h6g8 f2f3:g
+b e2e4 d7d5:g f1b5 b8d7:g g2g3 c7c6:g b1a3 d5e4:g b5e2 a8b8:g e2f3
+b d2d4 f7f5:g e2e4 f5e4:t d1d3 d7d6:g d3c4 c8g4:g c4e2 g7g5:g g1h3 b8a6:g a2a4 g4h3:g c1f4
+w e2e4:t e7e5 g1f3:t c7c5 d2d4:g d8h4 a2a4:g f7f6 d4e5:g h4e4
+w d2d4:t d7d5 c2c4:t g7g5 c4d5:g c8g4 b1c3:g b7b6 c3a4:g b6b5 e2e3:g g4f3
+w e2e4:t g8f6 b2b4:g c7c6 c2c4:g f6g8 h2h3:g g7g5 b1c3:g d8b6
+w e2e4:t e7e5 f2f4:g e5f4 c2c4:g d8f6 d1b3:g h7h6 h2h4:g
+w e2e4:t h7h5 d1e2:g f7f6 e2h5:g h8h5 d2d3:g d7d5 g2g3:g d5e4 c1e3:g
+b d2d4 e7e5:x d4e5 b8c6:t g1f3 d8e7:g d1d5 a8b8:g e5e6 f7e6:g f3d4
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t d1a4 c7c6:g g2g3 b7b5:g c3b5 f8b4:g b5c3 d8d7:g f2f4
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t g7g6 f1d3:g f8c5 e4e5:g g8e7 c3c4:g b8c6 h2h3:g
+b d2d4 f7f5:g d4d5 c7c5:g c1h6 b7b5:g h6g7 e8f7:g
+w e2e4:t e7e5 g1f3:t f8d6 f3d4:g d6c5 d4f5:g
+b d2d4 e7e5:x d4e5 b8c6:t h2h3 d8h4:g c1g5 h4h3:g e2e4 f7f5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 c6d4:x f3e5 g8e7:g b1a3 g7g6:g e1g1 f8h6:g
+b e2e4 e7e5:t g1f3 d7d5:g e4d5 e5e4:t f3g5 d8d7:g g5e4 h7h5:g d1h5 f8d6:g h5g5 d6f8:g
+w e2e4:t e7e5 g1f3:t h7h6 d2d4:g d8f6 b2b4:g g7g6
+w e2e4:t e7e5 d2d4:t b7b5 h2h4:g f8b4 b1d2:g d7d5 g1f3:g
+b e2e4 c7c5:t g1f3 d7d6:t f1b5 d8d7:g b5c6 f7f6:g c2c3 g7g5:g d1b3 b7c6:g f3d4 d7g4:g b3a4
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 c7c5:g b1c3 c8h3:g d1c2 h3g2:g a2a3
+w e2e4:t e7e5 d2d4:t e5d4 h2h4:g f7f5 d1h5:g e8e7
+w e2e4:t e7e5 g1f3:t d8h4 f3h4:g f8b4 b1a3:g b4d2
+w e2e4:t c7c5 d2d4:t b7b6 f1c4:g b8c6 f2f4:g c5d4 d1f3:g g7g6 c4f7:g e8f7 h2h4:g
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t d1d5 f7f5:g d5g8 d8c7:g g8e6
+w e2e4:t e7e5 f2f4:x b8c6 f4e5:g d8h4 g2g3:g h4h5
+b d2d4 f7f5:g e2e4 f5e4:t b1c3 g8f6:t c1d2 d7d5:g f1c4 d5c4:g c3e2 g7g5:g b2b4 h7h5:g d2e3 b7b5:g e2f4
+b e2e4 c7c5:t d1f3 d8b6:g f3f7 e8d8:g c2c3 b6h6:g f7f3
+b e2e4 e7e5:t f2f4 d7d5:g f1b5 b8c6:g b5c6 b7c6:g b2b3 f7f6:g g1e2
+b e2e4 e7e5:t b1c3 f8d6:g f1b5 g8f6:g b5c6
+b e2e4 d7d5:g f1c4 h7h5:g d1g4 e7e6:g g4g5
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t d4c3 d1e2:g f7f5 e2c4:g b7b6 c4e2:g f5e4 e2c2:g a7a5
+b e2e4 e7e5:t g1f3 g8f6:t f1b5 e8e7:g b5c6 b7b5:g a2a4
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8e7 d2d4:t h7h5 b2b4:g c6d4 b4b5:g g8f6 b1c3:g e7f8 c1e3:g f8d6
+b d2d4 g8f6:t g2g4 g7g6:g c1f4 e7e6:g h2h3 c7c5:g f4d6 f8d6:g h3h4
+b e2e4 e7e5:t f2f4 g7g5:g f1b5 c7c6:g b5f1 d8f6:g f1a6
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 h2h4:g h7h5 c4f7:g e8f7
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d5d4:t e2e3 a7a5:g f2f3 e8d7:g g1h3 c7c5:g b2b4 c5b4:g
+w e2e4:t f7f5 f1a6:g b7b5 a2a4:g d7d6 a1a3:g b8a6 g2g4:g
+w e2e4:t g8f6 a2a3:g c7c6 f2f4:g d7d5
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d4c3 f1c4:g b7b6 d1a4:g g8f6 c4b3:g f8e7 b3e6:g f6e4 b1c3:g
+w e2e4:t d7d5 b2b4:g c8e6 b1c3:g e6c8 e4d5:g c7c5 b4c5:g d8a5 c3a4:g f7f6
+b e2e4 c7c5:t g1f3 d7d6:t f3g5 d8a5:g b1c3 b7b5:g d1f3 e7e5:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t g8f6 e2e4:g e8d7 b2b4:g b7b5 f1e2:g c7c5 g2g4:g f8e7
+w e2e4:t e7e5 f2f4:g c7c6 d1g4:g b7b5 g4d7:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8f5 e4f5:g d8f6 h2h4:g f6f5 h1h3:g f8e7 b1a3:g b8c6
+b e2e4 e7e5:t b1c3 g8f6:t g1f3 h7h6:g d1e2 f6h7:g f3g1 f7f6:g e1d1 h8g8:g h2h3
+w e2e4:t a7a5 b2b3:g d7d6 g1f3:g b8d7 a2a4:g c7c6 c1b2:g c6c5 f1a6:g
+w e2e4:t c7c5 d2d4:t g7g5 g1e2:g d7d6 c1g5:g e7e5
+w e2e4:t e7e5 f2f4:x c7c6 f1c4:g g8e7 a2a4:g
+b e2e4 d7d5:g f1e2 d5e4:g e2a6 b8a6:g g1e2 d8d3:g
+w d2d4:t f7f5 f2f4:g g7g5 e1d2:g g5f4
+b e2e4 e7e5:t g1f3 a7a5:g e1e2 f8a3:g b1c3 c7c5:g c3b1 a8a6:g b2a3 a6a8:g f3e5
+b e2e4 c7c5:t d2d4 c5d4:t d1d2 d4d3:g d2c3 d3d2:g
+w e2e4:t g7g5 d1h5:g c7c5 h5h7:g b7b6 a2a4:g e7e5 h7f7:g e8f7 f2f3:g
+w e2e4:t d7d5 d1f3:g h7h5 f3h5:g c7c6 f2f3:g h8h5
+w e2e4:t e7e5 f2f3:g d7d6 a2a3:g e8e7 d1e2:g c8e6 d2d3:g d8c8
+w e2e4:t b8c6 g2g4:g c6d4 h2h4:g d4b3 f2f4:g b3c1 f1h3:g e7e5
+w e2e4:t e7e5 f2f4:x d7d6 e1e2:g g8f6 c2c3:g a7a6
+b e2e4 e7e5:t b2b3 g7g5:g c1a3 f8a3:g f1e2 g8e7:g e2c4 e8g8:g d1e2
+w e2e4:t e7e5 f2f4:g d8e7 c2c4:g b8a6 a2a3:g e7h4 g2g3:g
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:t b7b6 a2a4:g c8b7 f2f4:g d8c7 h2h4:g c7d6 c3d4:g b7c6 d1d3:g
+w e2e4:t e7e5 f1d3:g f8d6 g2g4:g b7b6 g1e2:g c8b7 e2d4:g c7c5 f2f4:g g7g5
+w e2e4:t c7c6 d2d3:g h7h5 f2f4:g a7a6 f4f5:g c6c5 c2c4:g b8c6
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t g7g5 h2h4:g f8b4 d1e2:g b4a3 f3g5:g d7d5 g5f7:g b8c6
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t f8b4 d1d2:g b8c6 g1h3:g c8d7 d2c3:g g7g5 c3b4:g g8f6 g2g4:g
+w e2e4:t e7e5 g1f3:t g8f6 f3d4:g f8b4 d1f3:g f6g4 f1b5:g d8e7
+w e2e4:t c7c6 e1e2:g b7b6 g2g3:g h7h5 b2b4:g b8a6 e2e3:g
+w e2e4:t e7e5 g1f3:t b8c6 c2c3:g f8c5 b2b4:g d7d6 d2d3:g c5f2 e1f2:g d8d7 c1a3:g g7g5 f1e2:g
+w e2e4:t g8f6 g2g3:g f6e4 h2h4:g g7g6 f1c4:g f8g7 c4d3:g g7f8 d3b5:g
+b e2e4 e7e5:t g1f3 b8c6:t f1c4 g8f6:t g2g4 f6h5:g c4f1 f8e7:g g4h5 g7g6:g c2c4 d7d6:g a2a3 c6d4:g
+b e2e4 e7e5:t h2h4 c7c6:g d2d3 d8a5:g b1c3 g8e7:g g1h3 g7g5:g c1f4
+b e2e4 d7d5:g g1h3 c8h3:g g2g3 h3e6:g b2b4 d5e4:g b1a3
+w d2d4:t d7d5 c2c4:t a7a6 g2g4:g g8h6 c4d5:g h6g8 f1g2:g c8g4 d1a4:g c7c6 g2f1:g
+w e2e4:t e7e5 g1f3:t g8f6 c2c4:g f6e4 d1e2:g f8a3 f3h4:g
+w d2d4:t a7a5 b2b4:g g7g6 c1f4:g f7f5 a2a4:g b8c6 g1h3:g b7b5
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 a7a6:t b5a4 d8f6:g a4b5 f6d8:g b5d3 d8h4:g f3h4 c6d4:g g2g3 g7g6:g d1g4
+w d2d4:t d7d5 c2c4:t a7a6 e2e4:g b7b6 e4d5:g e7e5 d1a4:g e8e7
+w d2d4:t d7d5 e2e4:g b8d7 d1d2:g g8f6 g1h3:g d7e5 d2e3:g e5d3 e1d2:g
+w d2d4:t d7d5 c2c4:t e7e6 b1c3:t f8a3 d1a4:g b8c6 e1d1:g a3e7 c1f4:g
+w e2e4:t b8c6 b1a3:g d7d5 g2g4:g e7e5 e1e2:g c6d4 e2e1:g
+w e2e4:t e7e5 d2d4:t e5d4 c2c3:t d8g5 c3d4:g b8a6 c1g5:g c7c5 g5e3:g f8d6 g1h3:g f7f5 d1h5:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t b7b6 f3e5:g d8g5 c2c3:g g5d2 e1d2:g f7f6 c4g8:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g g1f3 f6d5:g a2a3 d5f4:g d1c2
+b d2d4 d7d5:t c2c4 e7e6:t b1c3 g8f6:t c4c5 f8d6:g d1b3 f6g4:g
+b e2e4 c7c5:t c2c4 d7d6:g d2d3 c8e6:g d1h5
+w e2e4:t e7e5 f2f4:g e5f4 g1f3:t d7d6 f1b5:g c7c6 b5a6:g c8h3 g2h3:g e8e7
+w e2e4:t e7e5 g1h3:g d7d5 b1c3:g a7a6 d2d4:g a6a5 c3b5:g d8e7
+b d2d4 e7e5:x f2f3 f7f5:g c1d2 f5f4:g
+b e2e4 e7e5:t d2d4 h7h5:g f2f4 h8h7:g
+w e2e4:t c7c5 b1c3:g f7f5 f1b5:g f5e4 b5d7:g d8d7 d1g4:g b7b6
+w e2e4:t e7e5 g1f3:t f8b4 g2g4:g h7h5 c2c4:g h5h4 f3h4:g
+b d2d4 g8f6:t a2a3 f6e4:g e2e3 h7h5:g f1a6 b7b5:g g1e2 e7e6:g e1g1
+w d2d4:t d7d5 c1d2:g g8f6 d2f4:g c8f5 c2c3:g f6e4 f4g3:g f5h3 g2h3:g
+w e2e4:t e7e5 g1f3:t d7d6 f1c4:t c8d7 c4f7:g e8f7 d1e2:g h7h6 a2a3:g f7f6 e2a6:g b8a6 c2c3:g a6c5
+b e2e4 c7c5:t d2d4 c5d4:t f2f4 d8c7:g g1f3 d4d3:g f3d4
+b e2e4 c7c5:t d2d4 c5d4:t c2c3 d4c3:t a2a4 a7a6:g d1d6 c3b2:g d6b8 h7h6:g f1a6
+b d2d4 e7e5:x d4e5 b8c6:t b1c3 b7b5:g c1f4 a7a5:g f4h6 d7d5:g g2g4
+w d2d4:t d7d5 c2c4:t e7e5 d4e5:t d5d4 d1d4:g f8c5 d4d7:g e8d7 e1d1:g b7b6 f2f4:g c5d6 e5e6:g
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 f7f5:t b1c3 d8h4:g f3e5 h4f2:g e1f2 c6d8:g c3d5 g8h6:g c2c4
+b e2e4 c7c5:t h2h4 f7f6:g e4e5 g7g5:g
+b e2e4 d7d5:g e4d5 g8f6:t c2c4 e7e6:g d5e6 f7e6:g d1e2 f6h5:g
+w e2e4:t h7h6 f1d3:g b8c6 g2g4:g d7d6 f2f3:g a7a6 c2c4:g
+w e2e4:t f7f6 d1e2:g b7b6 f2f4:g c7c6 b1c3:g b8a6
+b d2d4 d7d5:t e1d2 c7c5:g g1h3 e7e5:g a2a4
+b e2e4 d7d5:g f1e2 d5d4:g e2f1 e7e6:g g2g4 g7g6:g b1c3
+w e2e4:t e7e5 g1f3:t b8c6 f1c4:t f8c5 a2a4:g g8f6 f3e5:g d7d5 b2b3:g d5e4 e1g1:g
+w e2e4:t e7e5 g1f3:t d7d5 e4d5:g g8e7 c2c3:g
+w d2d4:t f7f5 d4d5:g h7h6 f2f3:g f5f4 e2e4:g e8f7 d1d2:g
+b e2e4 c7c5:t g1f3 c5c4:g d2d3 f7f6:g d1e2 e7e5:g f3e5 c4d3:g e2h5 e8e7:g
+b d2d4 d7d5:t g1f3 h7h6:g f3g1 e7e5:g c1h6 g7g6:g b1c3
+b e2e4 e7e5:t g1f3 b8c6:t f1b5 g8f6:t c2c3 c6a5:g d1a4 g7g5:g g2g3 f8d6:g
+w e2e4:t e7e5 b1c3:t g8f6 f1c4:t f6g4 f2f3:g g7g6 a1b1:g g4h2 d2d3:g a7a6 c1g5:g b7b6 d1d2:g
+b e2e4 c7c5:t g1f3 d7d6:t f3h4 b7b5:g b2b4 e7e5:g f1c4 f8e7:g
+b d2d4 d7d5:t c2c4 e7e5:g d4e5 d8h4:g e1d2 c7c5:g b2b4 c5b4:g c1a3 b4b3:g a3f8
+w e2e4:t f7f5 d1h5:g g7g6 g2g3:g g8h6 h5f5:g h6f5 e4f5:g h7h6 c2c4:g
+w e2e4:t e7e5 g1f3:t b8c6 d2d4:t f8a3 d4d5:g e8e7 g2g4:g g7g5 c1g5:g e7f8
+b d2d4 g8f6:t c2c4 c7c5:g d4d5 b8c6:g d1d3 f6e4:g c1d2
+b e2e4 c7c5:t b2b4 g8h6:g a2a3 f7f6:g f1d3 e7e6:g c2c4 d8e7:g d1e2 b7b5:g e2f3
+b e2e4 e7e5:t g1f3 b8c6:t f3h4 a8b8:g b2b4 d8h4:g d1g4 a7a6:g a2a3 h4f2:g e1f2 h7h5:g
+w e2e4:t d7d6 b2b4:g c7c5 d2d4:g d6d5 a2a4:g g7g5 e1d2:g b7b5 f1b5:g d8d7
+w e2e4:t c7c5 d2d4:t c5d4 c2c3:g d7d6 f1b5:g d8d7 f2f4:g
+w e2e4:t e7e5 b1c3:t f8b4 f1b5:g b4c5 a1b1:g a7a5 h2h4:g c5a3 d1h5:g g8h6 h5e5:g e8f8
+`;
+    const CUSTOM_TROLL_DATA = (() => {
+        const out = [];
+        const count = {w: 0, b: 0};
+        for (const row of CUSTOM_TROLL_RAW.split('\n')) {
+            const t = String(row || '').trim();
+            if (t.length < 3) continue;
+            const sp = t.indexOf(' ');
+            if (sp < 0) continue;
+            const side = t[0] === 'b' ? 'b' : 'w';
+            const n = ++count[side];                                   // T:N is the Nth custom move for that colour
+            out.push([side, 'Custom troll #' + n, t.slice(sp + 1), n]);
+        }
+        return out;
+    })();
+
     const gambits = (() => {
-        let map = null, posSet = null, lines = 0, entries = 0;
+        let built = null;
         const KEY = (board, turn) => board.join('') + turn;
-        function build() {
-            map = new Map();
-            posSet = new Set();
-            for (const [side, name, moves] of GAMBIT_DATA) {
-                lines++;
-                let board = START_BOARD.slice(), turn = 'w', ply = 0;
-                for (const tok of moves.split(' ')) {
-                    const [uci, kind] = tok.split(':');
-                    const k = KEY(board, turn);
-                    posSet.add(k);
-                    if (kind && turn === side) {
-                        let arr = map.get(k);
-                        if (!arr) map.set(k, arr = []);
-                        if (!arr.some((x) => x.move === uci)) {
-                            arr.push({move: uci, name, kind, ply});
-                            entries++;
-                        }
-                    }
-                    board = applyUci(board, uci);
-                    turn = other(turn);
-                    ply++;
+        /** "e2e4:t c7c5" -> [{uci: 'e2e4', kind: 't'}, {uci: 'c7c5', kind: ''}] */
+        function parseMoves(moves) {
+            const out = [];
+            for (const tok of String(moves || '').split(' ')) {
+                if (!tok) continue;
+                const i = tok.indexOf(':');
+                out.push({uci: i >= 0 ? tok.slice(0, i) : tok, kind: i >= 0 ? tok.slice(i + 1) : ''});
+            }
+            return out;
+        }
+        /** Adds one line to the book. Curated lines also fill the positions and the opening name; custom lines fill customMap. */
+        function addLine(st, side, name, moves, n) {
+            const custom = n > 0;
+            st.lines++;
+            if (!custom) st.curatedCount++;
+            const toks = parseMoves(moves);
+            const li = st.parsed.length;
+            let board = START_BOARD.slice(), turn = 'w';
+            for (let i = 0; i < toks.length; i++) {
+                const tk = toks[i];
+                const k = KEY(board, turn);
+                if (!custom) {
+                    st.posSet.add(k);
+                    if (!st.nameAt.has(k)) st.nameAt.set(k, name);
+                    let lst = st.pass.get(k);
+                    if (!lst) st.pass.set(k, lst = []);
+                    lst.push({line: li, at: i});
                 }
-                posSet.add(KEY(board, turn));
+                if (tk.kind && turn === side) {
+                    const target = custom ? st.customMap : st.map;
+                    let arr = target.get(k);
+                    if (!arr) target.set(k, arr = []);
+                    if (!arr.some((x) => x.move === tk.uci && x.name === name)) {      // the same move can belong to several openings: one entry for each
+                        arr.push({move: tk.uci, name, kind: tk.kind, n: n || 0});
+                        st.entries++;
+                    }
+                }
+                board = applyUci(board, tk.uci);
+                turn = other(turn);
+            }
+            if (!custom) {
+                const end = KEY(board, turn);
+                st.posSet.add(end);
+                if (!st.nameAt.has(end)) st.nameAt.set(end, name);
+                let lst = st.pass.get(end);
+                if (!lst) st.pass.set(end, lst = []);
+                lst.push({line: li, at: toks.length});
+                st.parsed.push({side, name, toks});
             }
         }
-        const ensure = () => { if (!map) build(); };
+        function build() {
+            const st = {map: new Map(), customMap: new Map(), posSet: new Set(), nameAt: new Map(), pass: new Map(),
+                parsed: [], lines: 0, curatedCount: 0, entries: 0, customBuilt: false};
+            for (const [side, name, moves] of GAMBIT_DATA) addLine(st, side, name, moves, 0);
+            built = st;
+        }
+        const ensure = () => { if (!built) build(); };
+        /** The 10,000 custom moves are loaded only when the Troll Gambit needs them (so the normal book stays fast). */
+        function ensureCustom() {
+            ensure();
+            if (built.customBuilt) return;
+            built.customBuilt = true;
+            for (const [side, name, moves, n] of CUSTOM_TROLL_DATA) addLine(built, side, name, moves, n);
+        }
+        const unique = (arr) => {
+            const seen = new Set();
+            const out = [];
+            for (const x of arr) {
+                if (seen.has(x.move)) continue;
+                seen.add(x.move);
+                out.push(x);
+            }
+            return out;
+        };
         return {
-            /**
-             * The book moves for the side to move; mode 1 (Traps) uses only the moves that cost next to nothing, mode 2 (Troll Gambit) all of them.
-             * @param maxMove for the Troll Gambit: only moves that stand at move number `maxMove` or earlier (0 = no limit)
-             */
-            candidates(board, turn, mode, maxMove) {
+            /** The curated book moves for the side to move; mode 1 (Traps) uses only the moves that cost next to nothing, mode 2 (Troll Gambit) all of them.
+             *  `pick` = one opening name from names(): only the lines of that opening are used (empty = the whole book). */
+            candidates(board, turn, mode, pick) {
                 if (!mode) return [];
                 ensure();
-                let arr = map.get(KEY(board, turn)) || [];
-                if (mode >= 2 && maxMove > 0) arr = arr.filter((x) => Math.floor(x.ply / 2) + 1 <= maxMove);
-                return mode >= 2 ? arr.slice() : arr.filter((x) => x.kind === 't');
+                let arr = built.map.get(KEY(board, turn)) || [];
+                arr = unique(pick ? arr.filter((x) => x.name === pick) : arr);
+                return mode >= 2 ? arr : arr.filter((x) => x.kind === 't');
+            },
+            /** The custom Troll Gambit moves (T:1..T:10000) for this position. n > 0: only the line numbered n; 0: any custom move. */
+            customCandidates(board, turn, mode, n) {
+                if (!mode) return [];
+                ensureCustom();
+                let arr = built.customMap.get(KEY(board, turn)) || [];
+                if (n > 0) arr = arr.filter((x) => x.n === Number(n));
+                return unique(arr);
+            },
+            /** Every curated opening in the book with the side that plays it, sorted by name: [{name, side: 'w' | 'b'}]. */
+            names() {
+                ensure();
+                const seen = new Set(), out = [];
+                for (const [side, name] of GAMBIT_DATA) {
+                    if (seen.has(name)) continue;
+                    seen.add(name);
+                    out.push({name, side});
+                }
+                return out.sort((a, b) => a.name.localeCompare(b.name));
+            },
+            /** The curated opening name of this position, or '' when no opening line passes through it. */
+            openingName(board, turn) {
+                ensure();
+                return built.nameAt.get(KEY(board, turn)) || '';
             },
             isBook(board, turn) {
                 ensure();
-                return posSet.has(KEY(board, turn));
+                return built.posSet.has(KEY(board, turn));
             },
-            stats() {
+            /**
+             * The full move number (1 = the first White move) at which the Troll Gambit (a sharp g/x book move of `mySide`) will
+             * start from this position, following the curated book lines that pass through it. 0 = the position is not in the opening book.
+             * Live: the enemy's move changes which lines match, so the number is worked out again from the new position.
+             * @param mySide the colour the Troll Gambit is played for ('w' or 'b')
+             */
+            trollStartMove(board, turn, mySide) {
                 ensure();
-                return {lines, entries, positions: posSet.size};
+                const passes = built.pass.get(KEY(board, turn));
+                if (!passes) return 0;
+                let best = 0, fallback = 0;
+                for (const {line, at} of passes) {
+                    const ln = built.parsed[line];
+                    if (mySide && ln.side !== mySide) continue;
+                    let found = 0;
+                    for (let j = at; j < ln.toks.length; j++) {
+                        const kd = ln.toks[j].kind;
+                        if (kd === 'g' || kd === 'x') { found = Math.floor(j / 2) + 1; break; }
+                    }
+                    if (found) {
+                        if (!best || found < best) best = found;
+                    } else {
+                        const here = Math.floor(at / 2) + 1;                         // no sharp move left in this line: the trap is now
+                        if (!fallback || here < fallback) fallback = here;
+                    }
+                }
+                return best || fallback || 0;
+            },
+            /** The custom move numbered n (1..10000). */
+            customInfo(n) {
+                ensure();
+                const row = CUSTOM_TROLL_DATA[Number(n) - 1];
+                return row ? {n: Number(n), side: row[0], name: row[1], moves: row[2]} : null;
+            },
+            customCount() { return CUSTOM_TROLL_DATA.length; },
+            stats() {
+                const b = built;
+                return {
+                    lines: GAMBIT_DATA.length + CUSTOM_TROLL_DATA.length,
+                    entries: b ? b.entries : 0,
+                    positions: b ? b.posSet.size : 0,
+                    curated: GAMBIT_DATA.length,
+                    custom: CUSTOM_TROLL_DATA.length,
+                    customLoaded: !!(b && b.customBuilt)
+                };
             }
         };
     })();
@@ -1920,8 +12025,8 @@
      * @param lines the engine's lines (best first) of this position
      * @returns {move, line, name, kind} or null
      */
-    function gambitChoice(board, turn, mode, lines, rnd, maxMove) {
-        const cands = gambits.candidates(board, turn, mode, maxMove);
+    function gambitChoice(board, turn, mode, lines, rnd, pick) {
+        const cands = gambits.candidates(board, turn, mode, pick);
         if (!cands.length || !lines || !lines.length) return null;
         const top = lineScore(lines[0]);
         if (top >= 400 || top <= -200) return null;
@@ -2011,38 +12116,38 @@
 
     // ====================================================================== settings
     const DEFAULTS = {
-        enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false, gambit: 1, predict: true, hideArrows: true, icons: true, anEngine: 'lite', anTime: 5, anLines: 3, troll: 0,
+        enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false, autoDelay: 300,
+        gambit: 1, gambitName: '', trollOn: false, trollPick: 0, predict: true, hideArrows: true, review: true, reviewEngine: 'lite', reviewTime: 5, reviewVars: 3, deviceMode: 'auto',
+        sound: false, opening: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
     const THINK_MS = [200, 900, 2500, 7000];
     const THINK_NAMES = ['Instant', 'Fast', 'Normal', 'Deep'];
     const BLOCK_NAMES = ['OFF', 'On', 'Black'];
     const GAMBIT_NAMES = ['OFF', 'Traps', 'Troll Gambit'];
-    // the analysis settings of chess.com (Settings > Engine > Analysis): the engine, the longest time for one position, the number of variations
-    const AN_ENGINES = [['lite', 'Stockfish 19 Lite (1.6 MB)'], ['full', 'Stockfish 19 (95 MB)'], ['off', 'Engine off']];
-    const AN_TIMES = [3, 5, 10, 20, 30, 0];                                  // seconds; 0 = unlimited (until the position changes)
-    const anTimeName = (s) => (s ? s + ' s' : 'Unlimited');
     const RATING_CYCLE = ['auto', '800', '1200', '1600', '2000', '2400'];
-    const SF_NAME = 'Stockfish 19', PAT_NAME = 'Patricia 5.1';
-    const REPO = 'hhhhhahajnzannzj/chess-helper';
-    // Stockfish 19 (the npm package "stockfish" 19.0.2, built by chess.com's Stockfish.js). The package is bigger than 150 MB, which the jsDelivr
-    // limit may refuse, so unpkg and a copy of the lite build in this project's repository follow.
-    const SF_FILES = [
-        ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
+    const AUTO_DELAYS = [0, 100, 200, 300, 500, 1000, 1500, 2000, 3000];
+    const REVIEW_ENGINES = ['lite', 'full', 'off'];
+    const REVIEW_ENGINE_NAMES = {lite: 'Stockfish 19 Lite', full: 'Stockfish 19 (full)', off: 'Engine off'};
+    const REVIEW_TIMES = [3, 5, 10, 20, 30, 0];                       // 0 = unlimited (searches to depth 20)
+    const REVIEW_VARS = [1, 2, 3, 4, 5];
+    const DEVICE_MODES = ['auto', 'pc', 'mobile'];
+    const SF_NAME = 'Stockfish 19', SF_FULL_NAME = 'Stockfish 19 (full)', PAT_NAME = 'Patricia 5.1';
+    const SF_FILES = [                                                 // unpkg first: jsDelivr refuses the npm stockfish package (over its 150 MB package size limit)
         ['https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm'],
-        ['https://raw.githubusercontent.com/' + REPO + '/main/userscript/engines/stockfish-19-lite-single.js', 'https://raw.githubusercontent.com/' + REPO + '/main/userscript/engines/stockfish-19-lite-single.wasm'],
-        ['https://raw.githubusercontent.com/' + REPO + '/userscript-2.3/userscript/engines/stockfish-19-lite-single.js', 'https://raw.githubusercontent.com/' + REPO + '/userscript-2.3/userscript/engines/stockfish-19-lite-single.wasm']
+        ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm']
     ];
-    const SF_FULL_FILES = [                                                      // the 95 MB build (single thread): only unpkg can serve a file this big
+    const SF_FULL_FILES = [                                            // the same full Stockfish 19 build chess.com offers (about 95 MB)
         ['https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-single.js', 'https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-single.wasm'],
         ['https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-single.js', 'https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-single.wasm']
     ];
+    const REPO = 'hhhhhahajnzannzj/chess-helper';
+
     const PAT_FILES = [
         'https://raw.githubusercontent.com/' + REPO + '/main/userscript/engines/patricia-5.1.wasm',
         'https://cdn.jsdelivr.net/gh/' + REPO + '@main/userscript/engines/patricia-5.1.wasm',
         'https://raw.githubusercontent.com/' + REPO + '/human-like/userscript/engines/patricia-5.1.wasm',
-        'https://cdn.jsdelivr.net/gh/' + REPO + '@human-like/userscript/engines/patricia-5.1.wasm',
-        'https://raw.githubusercontent.com/' + REPO + '/userscript-2.3/userscript/engines/patricia-5.1.wasm'
+        'https://cdn.jsdelivr.net/gh/' + REPO + '@human-like/userscript/engines/patricia-5.1.wasm'
     ];
     const CLOUD_EVAL = 'https://lichess.org/api/cloud-eval';
 
@@ -2080,18 +12185,14 @@
         const old = store.get('think', null);
         if (typeof old === 'number' && old >= 0 && old <= 2) settings.thinkLevel = old + 1;
     }
-    if (store.get('icons', null) === null) {                           // 2.2 called this setting "review"
-        const oldIcons = store.get('review', null);
-        if (typeof oldIcons === 'boolean') settings.icons = oldIcons;
+    if (store.get('trollOn', null) === null && parseTrollStart(store.get('trollStart', '')) > 0) {   // 2.4 and older: a typed "troll:3" means the toggle is ON
+        settings.trollOn = true;
+        store.set('trollOn', true);
     }
-    if (!AN_ENGINES.some((x) => x[0] === settings.anEngine)) settings.anEngine = 'lite';
-    if (!AN_TIMES.includes(settings.anTime)) settings.anTime = 5;
-    settings.anLines = Math.max(1, Math.min(5, Math.round(settings.anLines) || 3));
-    settings.troll = Math.max(0, Math.min(60, Math.round(settings.troll) || 0));
-    settings.automove = false;                                         // Auto move starts OFF on every page (it is never remembered)
+    // Auto move is remembered like every other switch; it starts OFF only on the very first run.
     const save = (k, v) => {
         settings[k] = v;
-        if (k !== 'automove') store.set(k, v);
+        store.set(k, v);
     };
     /** The rating the helper plays like: a rating picked by hand, or (auto) the one read from the page; 0 = unknown. */
     const eloNumber = (pageRating) => {
@@ -2099,19 +12200,57 @@
         return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
     };
 
+    /** "troll:3" (or "3", "troll 3") -> 3; blank or anything else -> 0. Kept only to read an old 2.4 setting (the toggle replaces it). */
+    function parseTrollStart(text) {
+        const m = /^\s*(?:troll\s*:?\s*)?(\d{1,3})\s*$/i.exec(String(text || ''));
+        const n = m ? parseInt(m[1], 10) : 0;
+        return n >= 1 && n <= 200 ? n : 0;
+    }
+
+    /** The chess website of this page: 'chess.com', 'lichess.org' or 'other' (from the address, or the board's own elements). */
+    function detectSiteKind(host, chessComDom, lichessDom) {
+        const h = String(host || '').toLowerCase();
+        if (/(^|\.)chess\.com$/.test(h) || chessComDom) return 'chess.com';
+        if (/(^|\.)lichess\.org$/.test(h) || lichessDom) return 'lichess.org';
+        return 'other';
+    }
+    function siteKind() {
+        let cc = false, li = false;
+        try { cc = !!document.querySelector('wc-chess-board, chess-board'); } catch (e) { /* no document */ }
+        try { li = !!document.querySelector('cg-board, .cg-wrap'); } catch (e) { /* no document */ }
+        return detectSiteKind((typeof location !== 'undefined' && location.hostname) || '', cc, li);
+    }
+
+    /** "mobile" or "pc": phones and tablets get the mobile layout, computers the PC one. */
+    function detectDevice(ua, coarse) {
+        const s = String(ua || '');
+        if (/Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile|Silk|Kindle|Windows Phone/i.test(s)) return 'mobile';
+        if (coarse) return 'mobile';
+        return 'pc';
+    }
+    function deviceKind() {
+        if (settings.deviceMode === 'pc' || settings.deviceMode === 'mobile') return settings.deviceMode;
+        let coarse = false;
+        try {
+            coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+                ((navigator.maxTouchPoints || 0) > 1 && /Macintosh/i.test(navigator.userAgent || ''));
+        } catch (e) { /* no media query */ }
+        return detectDevice((typeof navigator !== 'undefined' && navigator.userAgent) || '', coarse);
+    }
+
     // ====================================================================== the engines (Stockfish 19 and Patricia 5.1 in WebAssembly)
     const unsafeWin = () => (typeof unsafeWindow !== 'undefined' && unsafeWindow) || window;
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     const errText = (e) => String((e && (e.message || e.reason || e.type)) || e || 'unknown error').slice(0, 160);
 
-    function gmGet(url, type, onProgress, timeoutMs) {
+    function gmGet(url, type, onProgress) {
         return new Promise((resolve, reject) => {
             const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
                 : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null);
             if (gm) {
                 try {
                     gm({
-                        method: 'GET', url, responseType: type === 'text' ? 'text' : 'arraybuffer', timeout: timeoutMs || 120000,
+                        method: 'GET', url, responseType: type === 'text' ? 'text' : 'arraybuffer', timeout: 120000,
                         onprogress: (p) => { if (onProgress && p && p.lengthComputable) onProgress(p.loaded / p.total); },
                         onload: (r) => (r.status >= 200 && r.status < 300 && r.response ? resolve(r.response) : reject(new Error('HTTP ' + r.status + ' from ' + new URL(url).host))),
                         onerror: () => reject(new Error('network error (' + new URL(url).host + ')')),
@@ -2160,13 +12299,13 @@
     };
 
     /** Downloads one file from the first host that answers (with a cache). */
-    async function fetchFile(key, urls, type, onProgress, timeoutMs) {
+    async function fetchFile(key, urls, type, onProgress) {
         const hit = await idbCache.get(key);
         if (hit && (type === 'text' ? typeof hit === 'string' && hit.length > 1000 : hit.byteLength > 100000)) return hit;
         const errors = [];
         for (const u of urls) {
             try {
-                const data = await gmGet(u, type, onProgress, timeoutMs);
+                const data = await gmGet(u, type, onProgress);
                 if (type !== 'text' && !(data && data.byteLength > 100000)) throw new Error('empty answer from ' + new URL(u).host);
                 idbCache.put(key, data);
                 return data;
@@ -2179,9 +12318,8 @@
 
     /** A UCI engine behind a "transport" {post(line), terminate(), onLine}. Analyses run one after the other. */
     class UciEngine {
-        constructor(label, transport, hashMb) {
+        constructor(label, transport) {
             this.label = label;
-            this.hash = hashMb || 64;
             this.t = transport;
             this.waiters = [];
             this.cur = null;
@@ -2217,7 +12355,7 @@
             const ok = this.waitFor((l) => l === 'uciok', 20000, 'uci');
             this.t.post('uci');
             await ok;
-            await this.setOption('Hash', this.hash);
+            await this.setOption('Hash', 64);
             const ready = this.waitFor((l) => l === 'readyok', 20000, 'isready');
             this.t.post('isready');
             await ready;
@@ -2237,7 +12375,7 @@
             if (this.cur) this.t.post('stop');
         }
 
-        /** @param req {fen, movetime, multipv, mate} -> {best, lines:[{multipv, cp, mate, pv, depth}], label} */
+        /** @param req {fen, movetime, depth, multipv, mate} -> {best, lines:[{multipv, cp, mate, pv, depth}], label} */
         analyze(req) {
             const run = () => {
                 if (req.cancelled && req.cancelled()) {                       // the position is no longer the one that was asked about: nothing is started
@@ -2252,10 +12390,10 @@
         }
 
         async _analyze(req) {
-            const lines = new Map(), byMove = new Map();
+            const lines = new Map();
             let depthSeen = 0, nodes = 0, nps = 0;
             const t0 = Date.now();
-            let lastInfo = 0, lastLines = 0;
+            let lastInfo = 0;
             const done = new Promise((resolve) => {
                 this.cur = (l) => {
                     if (l.indexOf('info ') === 0) {
@@ -2268,16 +12406,10 @@
                         const old = lines.get(info.multipv);
                         if (bound && old) return;
                         lines.set(info.multipv, info);
-                        const om = byMove.get(info.move);
-                        if (!om || info.depth >= om.depth) byMove.set(info.move, info);
                         depthSeen = Math.max(depthSeen, info.depth);
                         const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
                         if (mn && info.multipv === 1) nodes = Number(mn[1]);
                         if (mp && info.multipv === 1) nps = Number(mp[1]);
-                        if (req.onLines && Date.now() - lastLines > 400 && lines.size) {                // live lines of a long analysis
-                            lastLines = Date.now();
-                            try { req.onLines(Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv), {depth: depthSeen, nodes, nps, ms: Date.now() - t0}); } catch (e) { /* optional */ }
-                        }
                         if (req.onInfo && info.multipv === 1 && Date.now() - lastInfo > 150) {          // live progress: the best move so far and the depth
                             lastInfo = Date.now();
                             try { req.onInfo({depth: info.depth, nodes, nps, ms: Date.now() - t0, move: info.move, cp: info.cp, mate: info.mate}); } catch (e) { /* the progress is optional */ }
@@ -2290,15 +12422,11 @@
             try {
                 await this.setOption('MultiPV', Math.max(1, req.multipv || 1));
                 this.t.post('position fen ' + req.fen);
-                this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
-                const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
+                const goCmd = req.mate ? 'go mate ' + req.mate : (req.depth ? 'go depth ' + Math.max(1, Math.min(60, Math.round(req.depth))) : 'go movetime ' + Math.max(10, Math.round(req.movetime || 1000)));
+                this.t.post(goCmd);
+                const guard = req.depth ? 900000 : ((req.movetime || 1000) + 12000);
+                const best = await Promise.race([done, delay(guard).then(() => { throw new Error('the engine did not finish'); })]);
                 let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
-                if (list.length > 1 || (req.multipv || 1) > 1) {        // a depth that was not finished leaves older lines under the ranks the new ones took: every move keeps its deepest line (the lines of the deepest depth first, in their rank)
-                    const maxD = Math.max(...list.map((l) => l.depth));
-                    const all = Array.from(byMove.values());
-                    list = all.filter((l) => l.depth === maxD).sort((a, b) => a.multipv - b.multipv).concat(all.filter((l) => l.depth < maxD).sort((a, b) => lineScore(b) - lineScore(a)));
-                    list = list.slice(0, Math.max(1, req.multipv || 1));
-                }
                 const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
                 const ms = Date.now() - t0;
                 if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate
@@ -2356,25 +12484,18 @@
         return new Worker(url);
     }
 
-    /**
-     * Stockfish 19 (single thread) inside a Web Worker: the lite build (1.6 MB) or the full build (95 MB, the big network).
-     * @param variant 'lite' | 'full'
-     */
-    async function startStockfish(note, variant, hashMb) {
-        const full = variant === 'full';
-        const files = full ? SF_FULL_FILES : SF_FILES;
-        const kJs = full ? 'sf19full.js' : 'sf19.js', kWasm = full ? 'sf19full.wasm' : 'sf19.wasm';
-        const what = full ? 'Stockfish 19 (95 MB)' : 'Stockfish 19';
+    /** Stockfish 19 (single thread) from unpkg/jsDelivr inside a Web Worker: the lite build (about 2 MB) or the full build (about 95 MB). */
+    async function startStockfishFiles(note, label, files, keys, sizeText) {
         const errors = [];
-        note('Downloading ' + what + (full ? ' (95 MB, once: it can take a minute)' : ' (2 MB)') + '...');
+        note('Downloading ' + label + ' (' + sizeText + ')...');
         let js, wasm;
         const dl = [];
         for (const [jsUrl, wasmUrl] of files) {
             try {
-                js = await fetchFile(kJs, [jsUrl], 'text');
-                wasm = await fetchFile(kWasm, [wasmUrl], 'bin', (p) => note('Downloading ' + what + '... ' + Math.round(p * 100) + ' %'), full ? 900000 : 120000);
+                js = await fetchFile(keys[0], [jsUrl], 'text');
+                wasm = await fetchFile(keys[1], [wasmUrl], 'bin', (p) => note('Downloading ' + label + '... ' + Math.round(p * 100) + ' %'));
                 break;
-            } catch (e) { dl.push(errText(e)); js = wasm = null; }
+            } catch (e) { dl.push(errText(e)); }
         }
         if (!js || !wasm) throw new Error(dl.join(' | '));
         const wasmUrl = URL.createObjectURL(new Blob([wasm], {type: 'application/wasm'}));
@@ -2382,12 +12503,11 @@
         for (const how of ['script', 'page']) {
             let w = null;
             try {
-                note('Starting ' + what + ' (' + how + ' worker)...');
+                note('Starting ' + label + ' (' + how + ' worker)...');
                 w = await makeWorker(jsUrl, how);
-                const eng = new UciEngine(full ? 'Stockfish 19 (full)' : (variant === 'lite' ? SF_NAME : what), workerTransport(w), hashMb);
-                await Promise.race([workerAlive(w, full ? 60000 : 25000).then(() => new Promise(() => {})), eng.init()]);
+                const eng = new UciEngine(label, workerTransport(w));
+                await Promise.race([workerAlive(w, 25000).then(() => new Promise(() => {})), eng.init()]);
                 eng.mode = how + ' worker';
-                eng.variant = full ? 'full' : 'lite';
                 return eng;
             } catch (e) {
                 errors.push(how + ' worker: ' + errText(e));
@@ -2396,6 +12516,8 @@
         }
         throw new Error(errors.join(' | '));
     }
+    const startStockfish = (note) => startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
+    const startStockfishFull = (note) => startStockfishFiles(note, SF_FULL_NAME, SF_FULL_FILES, ['sf19full.js', 'sf19full.wasm'], '95 MB');
 
     function patriciaWorkerSource() {
         return makePatricia.toString() + '\n' +
@@ -2498,8 +12620,8 @@
     /** Starts every engine at most once; remembers why one failed (the panel shows it). */
     const Engines = {
         sf: {state: 'idle', engine: null, error: '', note: '', promise: null},
+        sfFull: {state: 'idle', engine: null, error: '', note: '', promise: null},
         pat: {state: 'idle', engine: null, error: '', note: '', promise: null},
-        an: {state: 'idle', engine: null, error: '', note: '', promise: null, variant: ''},        // the analysis engine: a second Stockfish, set up like chess.com's analysis
         cloud: new CloudEngine(),
         onChange() {},
         get(kind) {
@@ -2507,8 +12629,7 @@
             if (slot.promise) return slot.promise;
             slot.state = 'loading';
             const note = (n) => { slot.note = n; this.onChange(); };
-            const starting = kind === 'pat' ? startPatricia(note) : kind === 'an' ? startStockfish(note, slot.variant || 'lite', 32) : startStockfish(note, 'lite', 64);
-            slot.promise = starting.then((eng) => {
+            slot.promise = (kind === 'sf' ? startStockfish(note) : kind === 'sfFull' ? startStockfishFull(note) : startPatricia(note)).then((eng) => {
                 slot.state = 'ready';
                 slot.engine = eng;
                 slot.note = 'ready (' + eng.mode + ')' + (eng.idName ? ' · the engine says: "' + eng.idName + '"' : '');
@@ -2523,20 +12644,6 @@
             });
             slot.promise.catch(() => {});
             return slot.promise;
-        },
-        /** The analysis engine for the engine that is chosen in the settings ('lite' or 'full'; 'off' gives null). A changed choice starts the other build. */
-        analysis(variant) {
-            if (variant === 'off') return Promise.resolve(null);
-            const slot = this.an;
-            if (slot.variant !== variant) {
-                if (slot.engine) slot.engine.terminate();
-                slot.state = 'idle';
-                slot.engine = null;
-                slot.promise = null;
-                slot.error = '';
-                slot.variant = variant;
-            }
-            return this.get('an');
         },
         retry(kind) {
             const slot = this[kind];
@@ -2626,9 +12733,19 @@
     async function decideInner(ctx) {
         const o = ctx.opts, board = ctx.board;
         const low = o.timeLeft !== null && o.timeLeft !== undefined && o.timeLeft < 8;             // almost no time: the best move, as fast as possible
-        const T = thinkTime(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, o.think))], o.timeLeft);
+        const rawT = thinkTime(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, o.think))], o.timeLeft);
+        // Auto move ON with a chosen delay: the search is fitted inside that delay, so the move is played at the chosen speed
+        // (the aggressive path runs two searches in a row, the Human-Like path one and a half, so they share the budget).
+        let T = rawT;
+        if (o.autoGuard > 0) {
+            const share = o.aggressive ? 0.62 : (o.human ? 0.54 : 1);
+            T = Math.max(50, Math.min(rawT, Math.floor(o.autoGuard * share)));
+        }
         const human = o.human && !low;
         const elo = human ? o.elo : 0;
+        // Troll Gambit toggle ON: the Troll Gambit book line is played (even with Traps and gambits OFF). The window's top box
+        // shows the move number where the sharp gambit of the book line starts (gambits.trollStartMove).
+        const trollOn = !!o.trollOn && !low;
         const trail = [];
         const sink = {};                                                     // the lines and the numbers (depth, nodes...) of the main analysis
         const rq = (r) => Object.assign({cancelled: ctx.cancelled, onInfo: ctx.onInfo}, r);
@@ -2636,7 +12753,7 @@
             lines: sink.lines || null, info: sink.info || null}, extra || {});
 
         // ---- Aggressive (Patricia 5.1): her attacking move, when Stockfish agrees it is safe; otherwise a healthy check; otherwise the best move
-        if (o.aggressive && !human) {
+        if (o.aggressive && !human && !trollOn) {
             let pat = null, sf = null;
             try {
                 pat = await runEngines(['pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.6), multipv: 3}), trail);
@@ -2648,7 +12765,7 @@
                 if (pm) return done(pm.move, 'mate', 'Aggressive: forced mate in ' + pm.mate + (pm.mate === 1 ? ' move!' : ' moves!'), pat.res.lines[0], {engine: pat.engine});
             }
             try {
-                sf = await runEngines(pat ? ['sf'] : ['sf', 'cloud'], rq({fen: ctx.fen, movetime: T, multipv: 8}), trail, sink);
+                sf = await runEngines(pat ? ['sf'] : ['sf', 'cloud'], rq({fen: ctx.fen, movetime: T, multipv: Math.max(8, o.three && !low ? 64 : 0)}), trail, sink);
             } catch (e) {
                 if (!pat) throw e;
                 trail.push('Stockfish 19 could not check it: ' + errText(e));
@@ -2677,8 +12794,19 @@
         }
 
         // ---- the normal and the Human-Like paths start from the same list of candidate moves
-        const bookCands = (o.gambit && !low) ? gambits.candidates(board, ctx.turn, o.gambit, o.troll || 0) : [];
-        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3)));
+        const bookMode = trollOn ? 2 : o.gambit;
+        let bookCands = (bookMode && !low) ? gambits.candidates(board, ctx.turn, bookMode, o.gambitName) : [];
+        // Troll Gambit ON + a custom move number typed in the T: box: play that custom move (T:N) when the board follows its line;
+        // when the opponent left that line, the curated book (or any custom move) follows as the fallback.
+        const customPick = trollOn && !low ? (Number(o.trollPick) || 0) : 0;
+        if (customPick) {
+            const cp = gambits.customCandidates(board, ctx.turn, 2, customPick);
+            if (cp.length) bookCands = cp;
+        }
+        if (trollOn && !low && !bookCands.length) bookCands = gambits.customCandidates(board, ctx.turn, 2, 0);
+        // with Best / Mid / Worst boxes ON, the same search asks for every legal move (multipv 64): the three boxes then come
+        // back together with the best move (no second "rank" search that lags behind).
+        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3)), o.three && !low ? 64 : 0);
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
@@ -2696,7 +12824,7 @@
         let cands = lines.map(toCand);
         if (human && lines.length >= 3 && winPct(lineScore(lines[0])) >= 78 && ctx.meter.n >= 2 && ctx.meter.mean() > ACC.HIGH - 3) {
             try {                                                                      // clearly winning and too accurate so far: a wider list has room for a bigger (still safe) slip
-                const wide = await runEngines(['sf', 'pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: 20}), trail, sink);
+                const wide = await runEngines(['sf', 'pat'], rq({fen: ctx.fen, movetime: Math.round(T * 0.7), multipv: Math.max(20, o.three && !low ? 64 : 0)}), trail, sink);
                 if (wide.res.lines.length > lines.length) {
                     lines = wide.res.lines;
                     cands = lines.map(toCand);
@@ -2709,11 +12837,21 @@
         if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
+        if (trollOn && bookCands.length && !mateC) {                                       // the Troll Gambit box is active: play the trap line from the book
+            const legal = bookCands.filter((c) => { const m = parseUci(c.move); return m && board[m.from] !== '.' && colorOf(board[m.from]) === ctx.turn; });
+            if (legal.length) {
+                const withLine = legal.map((c) => ({c, l: lines.find((x) => x.move === c.move)})).filter((x) => x.l && lineScore(x.l) > -MATE_SCORE + 200);
+                const pool = withLine.length ? withLine : legal.map((c) => ({c, l: lines[0]}));
+                const hit = pool[Math.floor(rnd() * pool.length)];
+                return done(hit.c.move, 'gambit', 'Troll Gambit: ' + hit.c.name + ' — the trap line is on the board',
+                    hit.l, {engine: got.engine, book: hit.c.name});
+            }
+        }
         if (bookCands.length && !mateC) {                                                  // a trap or a gambit from the book, when the live engine agrees it is safe
-            const bk = gambitChoice(board, ctx.turn, o.gambit, lines, rnd, o.troll || 0);
+            const bk = gambitChoice(board, ctx.turn, bookMode, lines, rnd, o.gambitName);
             if (bk) {
                 const same = lines[0] && lines[0].move === bk.move;                  // the book move is also the engine's first choice: nothing risky about it
-                const what = same ? 'Book move' : (bk.kind === 't' ? 'Trap' : (o.gambit >= 2 ? 'Troll Gambit' : 'Gambit'));
+                const what = same ? 'Book move' : (bk.kind === 't' ? 'Trap' : (bookMode >= 2 ? 'Troll Gambit' : 'Gambit'));
                 return done(bk.move, 'gambit', what + ': ' + bk.name + (same ? ' (also the best move)' : bk.kind === 't' ? ' (a sound move that sets a trap)' : ' (a pawn or a little more for fast play; the engine checked it)'),
                     bk.line, {engine: got.engine, book: bk.name});
             }
@@ -2743,73 +12881,36 @@
     }
 
 
-    // ====================================================================== the rating of one move (the icon next to the piece)
+    // ====================================================================== game review ("Game Review"): every move rated like chess.com's Game Review
+    // The 11 classes of chess.com's new Game Review (the new one is Tricky: a move that is not the engine's first choice but a trap).
     const REVIEW_CLASSES = ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'];
-    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great move', tricky: 'Tricky', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
+    const REVIEW_LABELS = {brilliant: 'Brilliant', great: 'Great', tricky: 'Tricky', best: 'Best', excellent: 'Excellent', good: 'Good', book: 'Book', inaccuracy: 'Inaccuracy', mistake: 'Mistake', miss: 'Miss', blunder: 'Blunder'};
     /** The colours of the review icons (the same ones chess.com uses) and of the three move colours on the board. */
-    const REVIEW_COLORS = {brilliant: '#1baca6', great: '#5c8bb0', tricky: '#7b61e8', best: '#81b64c', excellent: '#96bc4b', good: '#96af8b', book: '#a88865', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
+    const REVIEW_COLORS = {brilliant: '#26c2a3', great: '#749bbf', tricky: '#8d6ee8', best: '#81b64c', excellent: '#81b64c', good: '#95b776', book: '#d5a47d', inaccuracy: '#f7c631', mistake: '#ffa459', miss: '#ff7769', blunder: '#fa412d'};
     const MOVE_COLORS = {best: '#22a7ff', mid: '#f5c518', worst: '#ff4d5e'};
     const REVIEW_MARKS = {brilliant: '!!', great: '!', tricky: '!?', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
-     * Rates one move.
-     * @param i {winBefore, winAfter (both for the side that moved), playedIsBest, secondWin (win chance of the 2nd best move or null), sacrifice (bool)}
+     * Rates one move (chess.com's Game Review rules).
+     * @param i {winBefore, winAfter (both for the side that moved), playedIsBest, secondWin (win chance of the 2nd best move or null),
+     *           sacrifice (bool), afterSpread (win chance gap between the opponent's best and 2nd best reply after the move, or null)}
      */
     function classifyMove(i) {
         const loss = Math.max(0, i.winBefore - i.winAfter);
-        // chess.com rates a move by the expected points it gives away: Best 0, Excellent up to 0.02, Good up to 0.05, Inaccuracy up to 0.10, Mistake up to 0.20, Blunder more.
-        // The win chance here is in percent, so the limits are 2, 5, 10 and 20. (Their expected-points curve itself is not published: this one is an approximation.)
-        if (i.playedIsBest || loss <= 0.05) {
+        if (i.playedIsBest || loss <= 0.5) {
             if (i.sacrifice && i.winAfter >= 45 && i.winBefore < 92) return 'brilliant';
             if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 15 && i.winBefore < 97) return 'great';
             return 'best';
         }
-        if (loss <= 2) return 'excellent';
+        // Tricky: not the engine's first move, a small loss, and the opponent now has only one good reply (a trap like the Siberian Trap).
+        if (i.afterSpread !== null && i.afterSpread !== undefined && i.afterSpread >= 12 && loss <= 6 && i.winAfter >= 35) return 'tricky';
+        if (loss <= 2.5) return 'excellent';
         if (loss <= 5) return 'good';
         if (loss <= 10) return 'inaccuracy';
         if (loss > 20) return 'blunder';
         return i.winBefore >= 65 ? 'miss' : 'mistake';
     }
 
-    // ---------------------------------------------------------------------- "Tricky": a good or inaccurate move that puts the opponent in a hard spot
-    /**
-     * chess.com (help page "How are moves classified"): a Tricky move is "a Good move or an Inaccuracy that puts your opponent in a hard spot": a sacrifice or a tactical
-     * threat (a fork, a checkmate threat) that most players would not play, and not a retreat or a simple recapture. chess.com does not publish how it measures this, so the
-     * script uses its own tests, all of them made with the engine:
-     *   - the move is rated Good or Inaccuracy,
-     *   - it is not a quiet retreat and not a simple recapture,
-     *   - it is a sacrifice (it gives away material that is not won back at once) OR a threat (if the opponent passed, the mover would gain at least 10 % win chance: the Mistake limit of chess.com),
-     *   - the opponent is in a hard spot: he has only one reply that keeps the game (the second best reply is at least 10 % worse for him, so it would be a Mistake).
-     * @param i {cls, retreat, recapture, sacrifice (bool), threat (percent points or null), hardSpot (percent points between his best and second best reply, or null)}
-     */
-    function isTricky(i) {
-        if (i.cls !== 'good' && i.cls !== 'inaccuracy') return false;
-        if (i.retreat || i.recapture) return false;
-        const tactic = !!i.sacrifice || (i.threat !== null && i.threat !== undefined && i.threat >= 10);
-        const hard = i.hardSpot !== null && i.hardSpot !== undefined && i.hardSpot >= 10;
-        return tactic && hard;
-    }
-    /** A quiet move of a piece back towards its own side without a capture or a check. */
-    function isRetreat(board, uci, mover) {
-        const mv = parseUci(uci);
-        if (!mv || board[mv.from] === '.' || board[mv.from].toLowerCase() === 'p') return false;
-        if (board[mv.to] !== '.' || givesCheck(board, uci)) return false;
-        return mover === 'w' ? rankOf(mv.to) < rankOf(mv.from) : rankOf(mv.to) > rankOf(mv.from);
-    }
-    /** The move takes back on the square where the opponent has just taken. */
-    function isRecapture(prevBoard, prevUci, board, uci) {
-        const a = prevUci ? parseUci(prevUci) : null, b = parseUci(uci);
-        return !!(a && b && prevBoard[a.to] !== '.' && b.to === a.to && board[b.to] !== '.');
-    }
-    /** The position after the move with the mover to move again (a "null move"): what would he threaten? Not possible when the opponent is in check. */
-    function nullThreatFen(fenAfter, mover) {
-        const f = String(fenAfter).split(' ');
-        if (f.length < 4) return null;
-        f[1] = mover;
-        f[3] = '-';
-        return f.join(' ');
-    }
-    // ====================================================================== Analysis game: every move of the game rated, like the review of chess.com
     /** A rough "game rating" from the accuracy (only an estimate: the real sites use their own tables). */
     function ratingFromAccuracy(acc) {
         const t = [[100, 3000], [95, 2600], [90, 2300], [85, 2000], [80, 1700], [75, 1450], [70, 1200], [60, 800], [50, 500], [0, 100]];
@@ -2821,37 +12922,51 @@
         }
         return 100;
     }
-    const REVIEW_BAD = {inaccuracy: 1, mistake: 1, miss: 1, blunder: 1};
-    const REVIEW_KEY = {brilliant: 1, great: 1, tricky: 1, inaccuracy: 1, mistake: 1, miss: 1, blunder: 1};
 
     /**
      * Reviews a whole game.
      * @param game       {positions: [{fen, board, turn}], moves: [uci]} (moves[i] leads from positions[i] to positions[i + 1])
-     * @param analyzeFn  async (fen, multipv, movetime, pos) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
-     * @param opts       {movetime, nullMs, onProgress(done, total), cancel(), cached(pos) -> an earlier evaluation or null, isBook(pos, ply)}
+     * @param analyzeFn  async (fen, multipv, movetime) -> {lines:[{cp, mate, move, pv}]} (scores for the side to move) or {over: 'mate'|'stalemate'}
+     * @param opts       {movetime, totalMs (whole-game time budget; when set, every position gets a share of what is left, so the
+     *                    review ends within it), depth, variations (number of lines, 1..5, like chess.com's "Number of variations"),
+     *                    onProgress(done, total), cancel(), cached(pos) -> an earlier evaluation or null, isBook(pos, ply)}
      */
     async function reviewGame(game, analyzeFn, opts) {
         const o = opts || {};
         const n = game.moves.length;
+        const variations = Math.max(1, Math.min(5, o.variations || 2));
+        const spreadOf = (lines) => (lines && lines.length >= 2 ? Math.max(0, winPct(lineScore(lines[0])) - winPct(lineScore(lines[1]))) : null);
+        const totalMs = o.totalMs && o.totalMs > 0 ? o.totalMs : 0;
+        const t0 = Date.now();
+        const cachedOf = (pos) => (o.cached ? o.cached(pos) : null);
+        let todo = 0;                                                       // positions that still need a search (for sharing the budget)
+        if (totalMs) for (let i = 0; i <= n; i++) if (!cachedOf(game.positions[i])) todo++;
         const ev = [];                                                      // evaluation of every position (index 0..n)
         for (let i = 0; i <= n; i++) {
             if (o.cancel && o.cancel()) throw new Error('cancelled');
             const pos = game.positions[i];
-            const hit = o.cached ? o.cached(pos) : null;                     // a position that was searched deeply while playing is not searched again
+            const hit = cachedOf(pos);                                      // a position that was searched deeply while playing is not searched again
             if (hit) {
-                ev.push({over: null, win: hit.win, cp: hit.cp, mate: hit.mate, best: hit.best, second: hit.second === undefined ? null : hit.second, pv: hit.pv || []});
+                ev.push({over: null, win: hit.win, cp: hit.cp, mate: hit.mate, best: hit.best, second: hit.second, pv: hit.pv || [], spread: hit.spread === undefined ? null : hit.spread, depth: hit.depth || 0});
                 if (o.onProgress) o.onProgress(i + 1, n + 1);
                 continue;
             }
-            const r = await analyzeFn(pos.fen, 2, o.movetime || 300, pos);
+            let ms = o.movetime || 300;
+            if (totalMs) {
+                const left = totalMs - (Date.now() - t0);
+                ms = Math.max(10, Math.floor(left / Math.max(1, todo)));
+                todo--;
+            }
+            const r = await analyzeFn(pos.fen, Math.max(variations, 2), ms, pos, o.depth || 0);
             if (r && r.over) {
-                ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: []});
+                ev.push({over: r.over, win: r.over === 'mate' ? 0 : 50, best: null, second: null, pv: [], spread: null, depth: 0});
             } else {
                 const lines = (r && r.lines) || [];
                 const l0 = lines[0], l1 = lines[1];
                 ev.push({
                     over: null, win: l0 ? winPct(lineScore(l0)) : 50, cp: l0 ? l0.cp : null, mate: l0 ? l0.mate : null,
-                    best: l0 ? l0.move : null, second: l1 ? winPct(lineScore(l1)) : null, pv: l0 && l0.pv ? l0.pv.slice(0, 6) : []
+                    best: l0 ? l0.move : null, second: l1 ? winPct(lineScore(l1)) : null, pv: l0 && l0.pv ? l0.pv.slice(0, 6) : [],
+                    spread: spreadOf(lines), depth: (r && r.depth) || o.depth || 0
                 });
             }
             if (o.onProgress) o.onProgress(i + 1, n + 1);
@@ -2861,91 +12976,114 @@
         const counts = {w: {}, b: {}};
         for (const c of REVIEW_CLASSES) counts.w[c] = counts.b[c] = 0;
         for (let i = 0; i < n; i++) {
-            if (o.cancel && o.cancel()) throw new Error('cancelled');
-            const mover = game.positions[i].turn, opp = other(mover);
+            const mover = game.positions[i].turn;
             const before = ev[i], after = ev[i + 1];
             const winBefore = before.win;
             const winAfter = after.over === 'mate' ? 100 : (after.over === 'stalemate' ? 50 : 100 - after.win);       // the next position is scored for the other side
             const played = game.moves[i];
-            const b0 = game.positions[i].board;
-            let sacrifice = false, giveAway = false;
+            let sacrifice = false;
             if (i + 2 <= n) {                                                // material of the mover compared with the other side, before and after the reply
-                const b2 = game.positions[i + 2].board;
+                const b0 = game.positions[i].board, b2 = game.positions[i + 2].board, opp = mover === 'w' ? 'b' : 'w';
                 const d0 = materialOf(b0, mover) - materialOf(b0, opp), d2 = materialOf(b2, mover) - materialOf(b2, opp);
                 sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
-                giveAway = d0 - d2 >= 2;
             }
             const loss = Math.max(0, winBefore - winAfter);
-            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice});
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice, afterSpread: after.spread});
             if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
-            let threat = null, hardSpot = null, tricky = false;
-            if ((cls === 'good' || cls === 'inaccuracy') && !after.over) {
-                const retreat = isRetreat(b0, played, mover);
-                const recapture = i > 0 && isRecapture(game.positions[i - 1].board, game.moves[i - 1], b0, played);
-                hardSpot = after.second !== null && after.second !== undefined ? after.win - after.second : null;
-                if (!retreat && !recapture && hardSpot !== null && hardSpot >= 10) {
-                    if (!giveAway && o.nullMs && !givesCheck(b0, played)) {                  // would the mover threaten something if the opponent passed?
-                        const nf = nullThreatFen(game.positions[i + 1].fen, mover);
-                        if (nf) {
-                            const r = await analyzeFn(nf, 1, o.nullMs, game.positions[i + 1]);
-                            const l0 = r && r.lines && r.lines[0];
-                            if (l0) threat = winPct(lineScore(l0)) - winAfter;
-                        }
-                    }
-                    tricky = isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot});
-                }
-                if (tricky) cls = 'tricky';
-            }
             const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
             sums[mover] += acc;
             cnt[mover]++;
             counts[mover][cls]++;
-            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: b0, best: before.best, pv: before.pv,
-                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate, threat, hardSpot});
+            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv,
+                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate});
         }
         const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
         const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
         return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
     }
-    /** The moves that the review steps through: the bad ones and the special ones (Brilliant, Great, Tricky). */
-    function keyMoments(res) {
-        return res.plies.filter((p) => REVIEW_KEY[p.cls]);
-    }
-    /** The readable report ("Copy report"). */
+    /** The readable report ("Copy report", from 2.3): accuracy, move counts and the key moments of a Game Review. */
     function reviewReport(res, scoreText) {
-        const lines = ['Game review (Stockfish 19, the script\'s own review: chess.com and Lichess may rate a move differently)'];
+        const lines = ["Game review (Stockfish 19, the script's own review: chess.com and Lichess may rate a move differently)"];
         if (scoreText) lines.push('Result: ' + scoreText);
-        const acc = (v) => (v === null ? '-' : v.toFixed(1));
+        const acc = (v) => (v === null || v === undefined ? '-' : v.toFixed(1));
         lines.push('Accuracy: White ' + acc(res.accuracy.w) + ' · Black ' + acc(res.accuracy.b));
         lines.push('Game rating (an estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?'));
         for (const side of ['w', 'b']) lines.push((side === 'w' ? 'White: ' : 'Black: ') + REVIEW_CLASSES.map((c) => REVIEW_LABELS[c] + ' ' + res.counts[side][c]).join(' · '));
-        const km = keyMoments(res);
+        const km = (res.plies || []).filter((p) => p.cls === 'blunder' || p.cls === 'mistake' || p.cls === 'miss' || p.cls === 'brilliant' || p.cls === 'great' || p.cls === 'tricky');
         lines.push(km.length ? 'Key moments:' : 'No key moments: every move was close to the best.');
         for (const p of km) {
-            const mark = REVIEW_MARKS[p.cls];
-            let t = '  ' + Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + shortMove(p.board, p.move) + mark + '  ' + REVIEW_LABELS[p.cls];
-            if (REVIEW_BAD[p.cls]) t += ', gives away ' + p.loss.toFixed(0) + ' % win chance';
-            if (REVIEW_BAD[p.cls] && p.best && p.best !== p.move) t += '; better: ' + shortMove(p.board, p.best);
+            const mark = REVIEW_MARKS[p.cls] || '';
+            let t = '  ' + Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + (sanOf(p.board, p.move) || p.move) + mark + '  ' + REVIEW_LABELS[p.cls];
+            if (p.loss >= 1) t += ', gives away ' + p.loss.toFixed(0) + ' % win chance';
+            if (p.best && p.best !== p.move && p.cls !== 'book' && p.cls !== 'best') t += '; better: ' + (sanOf(p.board, p.best) || p.best);
             lines.push(t);
         }
         return lines.join('\n');
     }
-    /** A short written form of a move (Nf3, exd5, O-O): without the check signs and without the "which piece" part, enough to read a list. */
-    function shortMove(board, uci) {
+
+    // ====================================================================== exact Auto move timing and small helpers
+    /**
+     * How long the Auto move still has to wait. The delay the person chose is the exact time from the moment the new position
+     * appeared on the board (so it includes the search and the board check, never more): no random or Human-Like extra wait.
+     */
+    function autoWaitMs(delayMs, elapsedMs) {
+        const d = Math.max(0, Number(delayMs) || 0);
+        const e = Math.max(0, Number(elapsedMs) || 0);
+        return Math.max(0, Math.round(d - e));
+    }
+    /** The engine search budget that fits inside the chosen Auto move delay (0 = no cap). */
+    function autoThinkBudget(delayMs, elapsedMs) {
+        const d = Number(delayMs) || 0;
+        if (!(d > 0)) return 0;
+        return Math.max(60, Math.round(d - Math.max(0, Number(elapsedMs) || 0)) - 30);
+    }
+    /** The number typed in the T: box: "T:123", "123", "troll 123" -> 1..10000; blank or anything else -> 0 (auto). */
+    function parseTrollPick(text) {
+        const m = /^\s*(?:t\s*:?\s*|troll\s*:?\s*)?(\d{1,5})\s*$/i.exec(String(text || ''));
+        const n = m ? parseInt(m[1], 10) : 0;
+        return n >= 1 && n <= 10000 ? n : 0;
+    }
+    /** One move in short chess notation from a board position (an approximation, the same idea as lineText). */
+    function sanOf(board, uci) {
         const mv = parseUci(uci);
-        if (!mv) return uci;
-        const pc = (board[mv.from] || 'p').toLowerCase();
-        if (pc === 'k' && Math.abs(fileOf(mv.to) - fileOf(mv.from)) === 2) return fileOf(mv.to) > fileOf(mv.from) ? 'O-O' : 'O-O-O';
-        const take = board[mv.to] !== '.' || (pc === 'p' && fileOf(mv.from) !== fileOf(mv.to));
-        const target = sqName(mv.to) + (mv.promo ? '=' + mv.promo.toUpperCase() : '');
-        if (pc === 'p') return (take ? sqName(mv.from)[0] + 'x' : '') + target;
-        return pc.toUpperCase() + (take ? 'x' : '') + target;
+        if (!mv) return '';
+        const pc = board[mv.from];
+        if (!pc || pc === '.') return '';
+        const kind = pc.toLowerCase();
+        const cap = board[mv.to] !== '.' || (kind === 'p' && fileOf(mv.from) !== fileOf(mv.to));
+        let t;
+        if (kind === 'k' && Math.abs(fileOf(mv.to) - fileOf(mv.from)) === 2) t = fileOf(mv.to) > fileOf(mv.from) ? 'O-O' : 'O-O-O';
+        else t = (kind === 'p' ? (cap ? FILES[fileOf(mv.from)] : '') : kind.toUpperCase()) + (cap ? 'x' : '') + sqName(mv.to) + (mv.promo ? '=' + mv.promo.toUpperCase() : '');
+        if (kingAttacked(applyUci(board, uci), other(colorOf(pc)))) t += '+';
+        return t;
+    }
+    /** The recorded moves as PGN move text: "1. e4 e5 2. Nf3 ..." (plus the result when it is known). */
+    function pgnTextOf(game, resultText) {
+        const g = game || {};
+        const positions = g.positions || [], moves = g.moves || [];
+        if (!moves.length) return '';
+        let board = positions[0] && positions[0].board ? positions[0].board.slice() : START_BOARD.slice();
+        let turn = positions[0] && positions[0].turn ? positions[0].turn : 'w';
+        const parts = [];
+        let num = 1;
+        for (let i = 0; i < moves.length; i++) {
+            const san = sanOf(board, moves[i]) || moves[i];
+            if (turn === 'w') parts.push(num + '. ' + san);
+            else if (i === 0) parts.push(num + '... ' + san);
+            else parts.push(san);
+            board = applyUci(board, moves[i]);
+            turn = other(turn);
+            if (turn === 'w') num++;
+        }
+        if (resultText) parts.push(resultText);
+        return parts.join(' ');
     }
 
     const CORE = {START_BOARD, idx, fileOf, rankOf, sqName, sqFromName, colorOf, other, sameBoard, kingAttacked, moverOf, moverFromLast, boardIsSane,
         PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, variantFromText, variantFromBoard, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
         winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
-        autoPolicy, gambits, gambitChoice, GAMBIT_DATA, classifyMove, isTricky, isRetreat, isRecapture, nullThreatFen, reviewGame, ratingFromAccuracy, keyMoments, reviewReport, shortMove, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
+        humanEloFor, effectiveElo, parseTrollStart, parseTrollPick, autoWaitMs, autoThinkBudget, sanOf, pgnTextOf, detectDevice, detectSiteKind,
+        gambits, gambitChoice, GAMBIT_DATA, reviewGame, classifyMove, ratingFromAccuracy, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, REVIEW_COLORS, MOVE_COLORS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
     if (typeof module !== 'undefined' && module.exports) {           // Node tests
         module.exports = CORE;
@@ -2961,11 +13099,15 @@
         if (parent) parent.appendChild(e);
         return e;
     };
-    /** Draws the icon of a move class (a coloured disc with a sign) into `parent`, centred on cx, cy with the radius r. */
+    /**
+     * Draws the icon of a move class into `parent`, centred on cx, cy with the radius r.
+     * The chess.com Game Review badges are flat coloured circles with a bold white glyph (no outline): the new Tricky one is
+     * the purple "!?" disc, the same set shown in the 9388.jpg screenshot.
+     */
     function drawBadge(parent, cls, cx, cy, r) {
         const col = REVIEW_COLORS[cls] || '#888';
         const g = svgEl('g', {'data-badge': cls}, parent);
-        svgEl('circle', {cx, cy, r, fill: col, stroke: '#ffffff', 'stroke-width': r * 0.16}, g);
+        svgEl('circle', {cx, cy, r, fill: col}, g);
         const u = r / 10;                                                 // the sign is drawn in a 20 x 20 box around the centre
         const t = (txt, size) => {
             const e = svgEl('text', {x: cx, y: cy + size * 0.36, 'text-anchor': 'middle', 'font-size': size, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: '#fff'}, g);
@@ -2975,7 +13117,7 @@
         switch (cls) {
             case 'brilliant': t('!!', u * 11); break;
             case 'great': t('!', u * 13); break;
-            case 'tricky': t('!?', u * 11); break;
+            case 'tricky': t('!?', u * 10.5); break;                      // the new chess.com classification: a trap move
             case 'best': {
                 const pts = [];
                 for (let i = 0; i < 10; i++) {
@@ -3027,17 +13169,14 @@
             svgEl('line', {x1: x1 + ux * 0.28, y1: y1 + uy * 0.28, x2: ex, y2: ey, stroke: col, 'stroke-width': main ? 0.17 : 0.13, 'stroke-linecap': 'round', opacity: main ? 0.92 : 0.82, 'data-line': m.kind}, svg);
             const px = -uy, py = ux;
             svgEl('polygon', {points: [x2 - ux * 0.08, y2 - uy * 0.08, ex + px * head, ey + py * head, ex - px * head, ey - py * head].join(','), fill: col, opacity: main ? 0.96 : 0.86, 'data-arrow': m.kind}, svg);
-            if (m.label) {                                  // the label: a dark box next to the destination square, big enough to read on a phone
-                const w = 1.4, h = m.sub ? 0.7 : 0.42;
-                const px0 = Math.min(Math.max(tx + 0.5 - w / 2, 0.02), 8 - w - 0.02);
-                let py0 = ty - h - 0.02 - stacked * (h + 0.03);                 // above the square when there is room, else below it
-                if (py0 < 0.02) py0 = Math.min(ty + 1.02 + stacked * (h + 0.03), 8 - h - 0.02);
+            if (m.label) {                                  // the label: a dark box on top of the destination square, big enough to read
+                const py0 = Math.min(Math.max(ty + 0.02 + stacked * 0.44, 0.02), 7.52);
                 const g = svgEl('g', {'data-pill': m.kind}, svg);
-                svgEl('rect', {x: px0, y: py0, width: w, height: h, rx: 0.1, fill: '#0b0f16', 'fill-opacity': 0.95, stroke: col, 'stroke-width': 0.06}, g);
-                const t1 = svgEl('text', {x: px0 + w / 2, y: py0 + (m.sub ? 0.32 : 0.31), 'text-anchor': 'middle', 'font-size': 0.31, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
+                svgEl('rect', {x: tx + 0.03, y: py0, width: 0.94, height: m.sub ? 0.42 : 0.3, rx: 0.08, fill: '#0b0f16', 'fill-opacity': 0.94, stroke: col, 'stroke-width': 0.045}, g);
+                const t1 = svgEl('text', {x: tx + 0.5, y: py0 + 0.24, 'text-anchor': 'middle', 'font-size': 0.25, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
                 t1.textContent = m.label;
                 if (m.sub) {
-                    const t2 = svgEl('text', {x: px0 + w / 2, y: py0 + 0.58, 'text-anchor': 'middle', 'font-size': 0.21, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
+                    const t2 = svgEl('text', {x: tx + 0.5, y: py0 + 0.38, 'text-anchor': 'middle', 'font-size': 0.115, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
                     t2.textContent = m.sub;
                 }
             }
@@ -3056,9 +13195,7 @@
             }
             for (const b of state.badges) {                  // the icon of the move that was just played, beside the piece (top right corner of its square)
                 const [x, y] = cell(b.sq, state.flipped);
-                const g = drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
-                if (b.prov) g.setAttribute('opacity', '0.75');                   // provisional: from the quick pass, the long analysis may still change it
-                g.setAttribute('data-prov', b.prov ? '1' : '0');
+                drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
             }
         }
         function place() {
@@ -3105,11 +13242,17 @@
         };
     })();
 
-    // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, OFF at every start)
-    // ONLY for offline boards, puzzles, analysis boards and games against the computer (autoPolicy); never against a person.
-    // It sends the same mouse / pointer / touch events a finger would: "click the piece, click the square", then "drag the piece", then a touch tap.
-    // On a Lichess game against the computer it can also send the move through the page's own connection. After every try it looks at the
-    // board again and only counts the move as played when the board really changed. One move is never sent twice.
+    // ====================================================================== Auto move: plays the suggested move on the page by itself (opt-in, remembered across pages)
+    // It works on every page where the helper finds a board (no page restriction). The website is detected first (chess.com,
+    // lichess.org or another chess site) because each site handles input differently:
+    //   - chess.com: the board's own game object (wc-chess-board.game.move) first; then the board's pointerdown/pointerup at the
+    //     square centres (the way the site itself reads a click); then mouse / pointer / touch events.
+    //   - lichess.org: the board (Chessground) refuses every event a script makes (its input starts with "if (!e.isTrusted) return"),
+    //     so the move goes through the page's own connection first (the WebSocket JSON message {"t":"move","d":{"u":...}} that the
+    //     page itself sends), then through a socket object on the page, then clicks as a last try.
+    //   - other sites: mouse click, board click, drag, touch tap, with full pointer / mouse / touch event sequences.
+    // After every try it looks at the board again and only counts the move as played when the board really changed. One move is
+    // never sent twice.
     const automove = (() => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const T0 = Date.now();
@@ -3117,40 +13260,38 @@
         /** One line of the Auto move log (shown in the helper window when "Hide debug" is off, and in the browser console as "debug"). */
         const alog = (m) => {
             logLines.push(((Date.now() - T0) / 1000).toFixed(1) + 's ' + m);
-            if (logLines.length > 40) logLines.shift();
+            if (logLines.length > 60) logLines.shift();
             try { console.debug('[Chess Helper] auto move: ' + m); } catch (e) { /* no console */ }
         };
         let busy = false;
         let lastTry = {key: '', t: 0};
 
-        // ---- is this page one where Auto move may play?
-        function opponentFacts() {
-            let top = null;
+        // ---- capture the page's WebSocket objects (document-start): Lichess moves are sent as JSON on its own socket.
+        // It is the page's real WebSocket (wrapped transparently: prototype and statics are kept), so everything else works as before.
+        const WS_HOOK = (() => {
             try {
-                top = document.querySelector('.ruser-top, .player-component.player-top, #board-layout-player-top, [class*="player-top" i], .board-layout-top, [data-player="top"]');
-            } catch (e) { top = null; }
-            if (!top) return null;
-            const text = (top.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-            const ut = top.querySelector('.utitle, [class*="title" i]');
-            return {
-                name: text, botWord: /\b(bots?|engine|computer|stockfish|komputer|lawan bot|level\s*\d+)\b/i.test(text),
-                profileLink: !!top.querySelector('a[href*="/@/"], a[href*="/member/"]'),
-                botTitle: !!(ut && /^bot$/i.test((ut.textContent || '').trim()))
-            };
-        }
-        let attestedKey = '';
-        const pageKey = () => location.hostname + location.pathname;
-        /** The person said: the opponent on THIS page is the computer. Only for this page; it ends when the page address changes. */
-        function attest(yes) {
-            attestedKey = yes ? pageKey() : '';
-        }
-        function policy() {
-            try {
-                return autoPolicy({protocol: location.protocol, hostname: location.hostname, pathname: location.pathname, attested: !!attestedKey && attestedKey === pageKey(), opponent: opponentFacts()});
-            } catch (e) {
-                return {ok: false, kind: null, why: 'The page could not be checked (' + errText(e) + ').'};
-            }
-        }
+                const W = unsafeWin();
+                if (!W || W.__chhWsHook) return W ? W.__chhWsHook : null;
+                const Orig = W.WebSocket;
+                if (!Orig) return null;
+                const list = [];
+                const Patched = function (url, protocols) {
+                    const ws = protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+                    list.push({ws, url: String(url || (ws && ws.url) || '')});
+                    if (list.length > 24) list.shift();
+                    return ws;
+                };
+                Patched.prototype = Orig.prototype;
+                for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) { try { Patched[k] = Orig[k]; } catch (e) { /* static */ } }
+                W.WebSocket = Patched;
+                const hook = {list, orig: Orig};
+                W.__chhWsHook = hook;
+                return hook;
+            } catch (e) { return null; }
+        })();
+        const wsHook = () => {
+            try { const W = unsafeWin(); return (W && W.__chhWsHook) || WS_HOOK; } catch (e) { return WS_HOOK; }
+        };
 
         // ---- where the squares are on the screen
         const squareCentre = (rd, idx) => {
@@ -3181,48 +13322,79 @@
             return null;
         }
 
+        // ---- the events a real mouse / finger makes: pointer + mouse (+ touch), with every field a board may look at
         function mouseInit(x, y, buttons, extra) {
-            return Object.assign({bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons}, extra || {});
+            return Object.assign({bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y,
+                pageX: x + (window.scrollX || 0), pageY: y + (window.scrollY || 0), button: 0, buttons}, extra || {});
+        }
+        function addOffsets(ev, target, x, y) {
+            try {
+                const r = target && target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+                const ox = r ? x - r.left : x, oy = r ? y - r.top : y;
+                if (Object.defineProperty) { Object.defineProperty(ev, 'offsetX', {value: ox}); Object.defineProperty(ev, 'offsetY', {value: oy}); }
+            } catch (e) { /* offsets are a bonus */ }
         }
         function fireMouse(target, type, x, y, buttons) {
-            target.dispatchEvent(new MouseEvent(type, mouseInit(x, y, buttons, type === 'click' ? {detail: 1} : {})));
+            const ev = new MouseEvent(type, mouseInit(x, y, buttons, type === 'click' || type === 'dblclick' ? {detail: 1} : {}));
+            addOffsets(ev, target, x, y);
+            target.dispatchEvent(ev);
         }
-        function firePointer(target, type, x, y, buttons) {
+        function firePointer(target, type, x, y, buttons, ptype) {
             if (typeof PointerEvent !== 'function') return;
-            target.dispatchEvent(new PointerEvent(type, mouseInit(x, y, buttons, {pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1, height: 1, pressure: buttons ? 0.5 : 0})));
+            const ev = new PointerEvent(type, mouseInit(x, y, buttons, {pointerId: 1, pointerType: ptype || 'mouse', isPrimary: true, width: 1, height: 1,
+                pressure: buttons ? 0.5 : 0, button: type === 'pointermove' ? -1 : 0}));
+            addOffsets(ev, target, x, y);
+            target.dispatchEvent(ev);
         }
+        const hover = (t, x, y) => {
+            firePointer(t, 'pointerover', x, y, 0); firePointer(t, 'pointerenter', x, y, 0);
+            fireMouse(t, 'mouseover', x, y, 0); fireMouse(t, 'mouseenter', x, y, 0);
+            firePointer(t, 'pointermove', x, y, 0); fireMouse(t, 'mousemove', x, y, 0);
+        };
         const down = (t, x, y) => { firePointer(t, 'pointerdown', x, y, 1); fireMouse(t, 'mousedown', x, y, 1); };
-        const up = (t, x, y) => { firePointer(t, 'pointerup', x, y, 0); fireMouse(t, 'mouseup', x, y, 0); };
+        const up = (t, x, y) => {
+            firePointer(t, 'pointerup', x, y, 0);
+            fireMouse(t, 'mouseup', x, y, 0);
+            // some boards listen on the document or the window instead of the square itself
+            try { document.dispatchEvent(new PointerEvent('pointerup', mouseInit(x, y, 0, {pointerId: 1, pointerType: 'mouse', isPrimary: true}))); } catch (e) { /* no PointerEvent */ }
+            document.dispatchEvent(new MouseEvent('mouseup', mouseInit(x, y, 0)));
+        };
         const move = (t, x, y, buttons) => { firePointer(t, 'pointermove', x, y, buttons); fireMouse(t, 'mousemove', x, y, buttons); };
 
-        async function clickAt(pt, avoid) {
-            const t = targetAt(pt.x, pt.y, avoid);
+        async function clickOn(t, pt) {
             if (!t) return false;
-            move(t, pt.x, pt.y, 0);
+            hover(t, pt.x, pt.y);
             down(t, pt.x, pt.y);
             await sleep(40 + Math.random() * 40);
             up(t, pt.x, pt.y);
             fireMouse(t, 'click', pt.x, pt.y, 0);
             return true;
         }
+        async function clickAt(pt, avoid) {
+            return clickOn(targetAt(pt.x, pt.y, avoid), pt);
+        }
+        async function boardClickAt(pt, boardEl) {
+            return clickOn(boardEl, pt);
+        }
 
-        async function dragAt(a, b, avoid) {
-            const t1 = targetAt(a.x, a.y, avoid);
+        async function dragAt(a, b, avoid, boardEl) {
+            const t1 = boardEl ? boardEl : playerTarget(a, avoid, boardEl);
             if (!t1) return false;
-            move(t1, a.x, a.y, 0);
+            hover(t1, a.x, a.y);
             down(t1, a.x, a.y);
             await sleep(60);
             const steps = 6;
             for (let i = 1; i <= steps; i++) {
                 const x = a.x + (b.x - a.x) * i / steps, y = a.y + (b.y - a.y) * i / steps;
-                const t = targetAt(x, y, avoid) || t1;
+                const t = boardEl ? boardEl : (playerTarget({x, y}, avoid, boardEl) || t1);
                 move(t, x, y, 1);
+                try { document.dispatchEvent(new PointerEvent('pointermove', mouseInit(x, y, 1, {pointerId: 1, pointerType: 'mouse', isPrimary: true}))); } catch (e) { /* no PointerEvent */ }
                 document.dispatchEvent(new MouseEvent('mousemove', mouseInit(x, y, 1)));        // pages that listen on the document (chessground)
                 await sleep(25);
             }
-            const t2 = targetAt(b.x, b.y, avoid);
-            if (!t2) return false;
+            const t2 = boardEl ? boardEl : (playerTarget(b, avoid, boardEl) || t1);
             up(t2, b.x, b.y);
+            try { document.dispatchEvent(new PointerEvent('pointerup', mouseInit(b.x, b.y, 0, {pointerId: 1, pointerType: 'mouse', isPrimary: true}))); } catch (e) { /* no PointerEvent */ }
             document.dispatchEvent(new MouseEvent('mouseup', mouseInit(b.x, b.y, 0)));
             return true;
         }
@@ -3230,26 +13402,124 @@
         function touchPoint(t, x, y) {
             return new Touch({identifier: 7, target: t, clientX: x, clientY: y, pageX: x + window.scrollX, pageY: y + window.scrollY, screenX: x, screenY: y});
         }
-        async function tapAt(pt, avoid) {
-            if (typeof Touch !== 'function' || typeof TouchEvent !== 'function') return false;
-            const t = targetAt(pt.x, pt.y, avoid);
-            if (!t) return false;
+        async function tapOn(t, pt) {
+            if (!t || typeof Touch !== 'function' || typeof TouchEvent !== 'function') return false;
             const tp = touchPoint(t, pt.x, pt.y);
             const init = (touches, changed) => ({bubbles: true, cancelable: true, composed: true, view: window, touches, targetTouches: touches, changedTouches: changed});
+            hover(t, pt.x, pt.y);
             t.dispatchEvent(new TouchEvent('touchstart', init([tp], [tp])));
+            firePointer(t, 'pointerdown', pt.x, pt.y, 1, 'touch');
             await sleep(50);
             t.dispatchEvent(new TouchEvent('touchend', init([], [tp])));
+            try { document.dispatchEvent(new TouchEvent('touchend', init([], [tp]))); } catch (e) { /* no touch here */ }
+            firePointer(t, 'pointerup', pt.x, pt.y, 0, 'touch');
+            return true;
+        }
+        async function tapAt(pt, avoid) {
+            return tapOn(targetAt(pt.x, pt.y, avoid), pt);
+        }
+
+        /** Like targetAt, but with a board element as the fallback when a square's own element is missing. */
+        function playerTarget(pt, avoid, boardEl) {
+            return targetAt(pt.x, pt.y, avoid) || boardEl || null;
+        }
+
+        // ---- site-specific ways to move a piece ---------------------------------------------------------------
+        // chess.com: the board element is a web component with its own game object (game.move); when that is missing the site
+        // reads pointerdown / pointerup on the board element at the square coordinates (the same events its own input handler uses).
+        function chessComGame(rd) {
+            const els = [];
+            if (rd && rd.el) els.push(rd.el);
+            try { for (const e of document.querySelectorAll('wc-chess-board, chess-board')) els.push(e); } catch (e) { /* no board element */ }
+            for (const el0 of els) {
+                let el = el0;
+                for (let k = 0; k < 2 && el; k++) {
+                    let g = null;
+                    try { g = el.game; } catch (e) { g = null; }
+                    if (g && typeof g.move === 'function') return {el, game: g};
+                    try { el = el0.wrappedJSObject || null; } catch (e) { el = null; }
+                    if (k === 0 && el === el0) el = null;
+                }
+            }
+            return null;
+        }
+        function chessComApiMove(rd, from, to, promo) {
+            const found = chessComGame(rd);
+            if (!found) return false;
+            const g = found.game;
+            const uci = sqName(from) + sqName(to) + (promo || '');
+            const obj = {from: sqName(from), to: sqName(to), animate: false, userGenerated: true};
+            if (promo) obj.promotion = promo;
+            const simple = /^\/(play\/computer|analysis)/.test(location.pathname || '');
+            const tries = simple ? [() => g.move(uci), () => g.move(obj)] : [() => g.move(obj), () => g.move(uci)];
+            for (const fn of tries) {
+                try {
+                    const r = fn();
+                    if (r === false) continue;
+                    alog('chess.com board API: game.move(' + (simple ? uci : 'from ' + obj.from + ' to ' + obj.to) + ')');
+                    return true;
+                } catch (e) { alog('chess.com board API threw: ' + errText(e)); }
+            }
+            return false;
+        }
+        /** chess.com's own input: pointerdown at the piece square, pointerup at the destination square, on the board element itself. */
+        async function chessComPointerMove(el, a, b) {
+            if (!el) return false;
+            firePointer(el, 'pointerdown', a.x, a.y, 1, 'mouse');
+            await sleep(35 + Math.random() * 45);
+            firePointer(el, 'pointerup', b.x, b.y, 0, 'mouse');
             return true;
         }
 
-        /** Lichess: the move through the page's own connection (the board itself ignores clicks that a script makes). Only used on a game against the computer. */
-        function lichessSocket() {
-            const W = unsafeWin();
-            for (const k of ['site', 'lichess']) {
-                const o = W[k];
-                if (o && o.socket && typeof o.socket.send === 'function') return o.socket;
+        // Lichess: the page's own connection. The socket message is the JSON the page itself sends for a move.
+        const pageObjects = () => {
+            const W = unsafeWin(), out = [];
+            for (const k of ['site', 'lichess', 'lichessRound', 'round', 'chessground']) {
+                try { if (W && W[k]) out.push(W[k]); } catch (e) { /* not readable */ }
             }
-            return null;
+            return out;
+        };
+        let ackSeq = Math.floor(Math.random() * 400000) + 1000;
+        function lichessRawSend(uci) {
+            const cands = [];
+            const hook = wsHook();
+            if (hook && hook.list) for (const rec of hook.list.slice()) if (rec && rec.ws && rec.ws.readyState === 1) cands.push({ws: rec.ws, url: rec.url || rec.ws.url || ''});
+            for (const o of pageObjects()) {
+                try { if (o && o.socket && o.socket.ws && o.socket.ws.readyState === 1) cands.push({ws: o.socket.ws, url: o.socket.ws.url || ''}); } catch (e) { /* skip */ }
+            }
+            for (const c of cands) {
+                if (!/lichess|\/socket\//i.test(c.url)) continue;
+                try {
+                    c.ws.send(JSON.stringify({t: 'move', d: {u: uci, a: ackSeq++}}));
+                    alog('connection: move sent on the page WebSocket (' + c.url.replace(/^wss?:\/\//, '').split('?')[0] + ')');
+                    return true;
+                } catch (e) { alog('websocket send failed: ' + errText(e)); }
+            }
+            return false;
+        }
+        function lichessSocketSend(from, to, promo) {
+            const uci = sqName(from) + sqName(to) + (promo || '');
+            if (lichessRawSend(uci)) return true;
+            for (const o of pageObjects()) {
+                // a round controller with a move function of its own (it uses the page's own state and sign)
+                try {
+                    if (typeof o.pluginMove === 'function') { o.pluginMove(sqName(from), sqName(to), promo || undefined); alog('connection: sent through the page board controller'); return true; }
+                    if (typeof o.sendMove === 'function') { o.sendMove(sqName(from), sqName(to), promo || undefined, {premove: false}); alog('connection: sent through the page controller'); return true; }
+                } catch (e) { alog('page controller threw: ' + errText(e)); }
+                // the page's socket object (site.socket.send in older Lichess pages and in stand-ins)
+                try {
+                    if (o && o.socket && typeof o.socket.send === 'function') {
+                        const s = o.socket;
+                        const sign = s._sign || (s.ackable && s.ackable._sign) || o._sign || '';
+                        const opts = {ackable: true};
+                        if (sign) opts.sign = sign;
+                        s.send('move', {u: uci}, opts);
+                        alog('connection: sent through the page socket' + (sign ? '' : ' (no sign known)'));
+                        return true;
+                    }
+                } catch (e) { alog('page socket threw: ' + errText(e)); }
+            }
+            return false;
         }
 
         /** Looks for a visible promotion chooser and clicks the wanted piece. null = no chooser found. */
@@ -3314,11 +13584,6 @@
          * @param avoid     an element that must not be clicked (our own window)
          */
         async function play(rd, from, to, promo, expected, avoid) {
-            const pol = policy();
-            if (!pol.ok) {
-                alog('refused: ' + pol.why);
-                return {ok: false, refused: true, reason: 'Auto move is only for offline boards, puzzles, analysis boards and games against the computer. ' + pol.why};
-            }
             if (busy) {
                 alog('refused: a move is being played');
                 return {ok: false, busy: true, reason: 'Auto move is busy with another move.'};
@@ -3332,7 +13597,7 @@
             busy = true;
             lastTry = {key, t: Date.now()};
             try {
-                return await playInner(rd, from, to, promo, expected, avoid, before, pol);
+                return await playInner(rd, from, to, promo, expected, avoid, before);
             } catch (e) {
                 alog('error: ' + errText(e));
                 return {ok: false, reason: 'Auto move failed: ' + errText(e)};
@@ -3342,10 +13607,12 @@
             }
         }
 
-        async function playInner(rd, from, to, promo, expected, avoid, before, pol) {
+        async function playInner(rd, from, to, promo, expected, avoid, before) {
             await ensureVisible(rd);
+            const site = siteKind();
             const a = squareCentre(rd, from), b = squareCentre(rd, to);
-            alog('plan: ' + sqName(from) + sqName(to) + (promo || '') + ' on a ' + rd.kind + ' board, ' + (rd.flipped ? 'Black' : 'White') + ' at the bottom; centres (' + Math.round(a.x) + ',' + Math.round(a.y) + ') -> (' + Math.round(b.x) + ',' + Math.round(b.y) + '); page kind: ' + pol.kind);
+            alog('site: ' + site + ' (' + rd.kind + ' board)');
+            alog('plan: ' + sqName(from) + sqName(to) + (promo || '') + ' on a ' + rd.kind + ' board, ' + (rd.flipped ? 'Black' : 'White') + ' at the bottom; centres (' + Math.round(a.x) + ',' + Math.round(a.y) + ') -> (' + Math.round(b.x) + ',' + Math.round(b.y) + ')');
             const ta = targetAt(a.x, a.y, avoid), tb = targetAt(b.x, b.y, avoid);
             if (!ta || !tb) {
                 alog('the squares are covered: from=' + (ta ? ta.tagName : 'nothing') + ', to=' + (tb ? tb.tagName : 'nothing'));
@@ -3363,25 +13630,57 @@
                 return false;
             };
             const uci = sqName(from) + sqName(to) + (promo || '');
-            const attempts = [];
-            if (rd.kind === 'lichess' && pol.kind === 'bot' && lichessSocket()) {
-                attempts.push(['connection', async () => { lichessSocket().send('move', {u: uci}, {ackable: true}); return true; }]);
-            }
-            attempts.push(['click', async () => {
+
+            // the ways to play the move, in the order that fits this website
+            const clickTry = {name: 'click', run: async () => {
                 if (!(await clickAt(a, avoid))) return false;
                 await sleep(120 + Math.random() * 120);
                 if (await moved()) return 'moved';
                 return clickAt(b, avoid);
-            }]);
-            attempts.push(['drag', async () => dragAt(a, b, avoid)]);
-            attempts.push(['tap', async () => {
+            }};
+            const boardClickTry = {name: 'board-click', run: async () => {
+                if (!rd.el) return false;
+                await boardClickAt(a, rd.el);
+                await sleep(120 + Math.random() * 120);
+                if (await moved()) return 'moved';
+                return boardClickAt(b, rd.el);
+            }};
+            const dragTry = {name: 'drag', run: async () => dragAt(a, b, avoid)};
+            const boardDragTry = {name: 'board-drag', run: async () => dragAt(a, b, avoid, rd.el)};
+            const tapTry = {name: 'tap', run: async () => {
                 if (!(await tapAt(a, avoid))) return false;
                 await sleep(150);
                 if (await moved()) return 'moved';
                 return tapAt(b, avoid);
-            }]);
+            }};
+            const boardTapTry = {name: 'board-tap', run: async () => {
+                if (!rd.el) return false;
+                await tapOn(rd.el, a);
+                await sleep(150);
+                if (await moved()) return 'moved';
+                return tapOn(rd.el, b);
+            }};
+            const connectionTry = {name: 'connection', wait: 2500, run: async () => lichessSocketSend(from, to, promo)};
+            const chessApiTry = {name: 'chess.com board API', wait: 3000, run: async () => chessComApiMove(rd, from, to, promo), noPromoClick: true};
+            const chessPointerTry = {name: 'chess.com pointer', run: async () => chessComPointerMove(rd.el, a, b)};
+            const boardPointerTry = {name: 'board-pointer', run: async () => chessComPointerMove(rd.el, a, b)};
+
+            const mobile = deviceKind() === 'mobile';
+            const attempts = [];
+            if (site === 'lichess.org') {
+                attempts.push(connectionTry, clickTry, dragTry, tapTry, boardPointerTry);
+            } else if (site === 'chess.com') {
+                attempts.push(chessApiTry, chessPointerTry, clickTry, boardClickTry);
+                if (mobile) attempts.push(tapTry, dragTry, boardTapTry, boardDragTry);
+                else attempts.push(dragTry, tapTry, boardDragTry, boardTapTry);
+            } else {
+                if (mobile) attempts.push(tapTry, boardTapTry, clickTry, boardClickTry, dragTry, boardDragTry);
+                else attempts.push(clickTry, boardClickTry, dragTry, boardDragTry, tapTry, boardTapTry, boardPointerTry);
+            }
+
             let first = true;
-            for (const [name, run] of attempts) {
+            for (const at of attempts) {
+                const name = at.name;
                 if (!first && (await moved())) {                                // a slow page: the board changed already, so no more clicks
                     alog('before "' + name + '": the board has changed already');
                     return {ok: true, how: 'the board changed'};
@@ -3389,7 +13688,7 @@
                 first = false;
                 let sent = false;
                 try {
-                    sent = await run();
+                    sent = await at.run();
                 } catch (e) {
                     alog(name + ' threw: ' + errText(e));
                     sent = false;
@@ -3397,13 +13696,13 @@
                 alog(name + ': ' + (sent === 'moved' ? 'the board changed while it was running' : sent ? 'sent' : 'could not be sent'));
                 if (sent === 'moved') return {ok: true, how: 'the board changed'};
                 if (!sent) continue;
-                if (promo) {
+                if (promo && !at.noPromoClick) {
                     await sleep(260);
                     const got = await choosePromotion(promo, avoid);
                     alog('promotion chooser: ' + (got === null ? 'not found' : 'clicked'));
                     if (got === null && promo !== 'q') return {ok: false, reason: 'The promotion piece could not be chosen on this page. Pick it yourself.'};
                 }
-                const res = await waitChange(before, expected, name === 'connection' ? 2500 : 1600);
+                const res = await waitChange(before, expected, at.wait || 1600);
                 alog(name + ': the board ' + (res === 'expected' ? 'shows the move' : res === 'changed' ? 'changed (the opponent may have answered)' : 'did not change'));
                 if (res === 'expected') return {ok: true, how: name};
                 if (res === 'changed') return {ok: true, how: name + ', the board changed'};
@@ -3419,7 +13718,7 @@
                 : 'The page did not accept the clicks (it may only accept real mouse or finger input). Play the move yourself (the arrow shows it).'};
         }
 
-        return {play, policy, attest, squareCentre, targetAt, log: logLines, busy: () => busy};
+        return {play, squareCentre, targetAt, log: logLines, busy: () => busy, site: siteKind};
     })();
     // ====================================================================== "Block other squares": nothing but the box squares can be touched
     const blocker = (() => {
@@ -3643,30 +13942,32 @@
     const FEATURES = [
         ['power', 'Helper ON / OFF'], ['engine', 'Engine: Stockfish 19 / Patricia 5.1'], ['mate', 'Fast Checkmate 100%'], ['draws', 'Avoid draws'],
         ['human', 'Human-Like'], ['hidedebug', 'Hide debug'], ['rating', 'Rating (read from the page)'], ['think', 'Think time'],
-        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'],
-        ['line', 'Show variations (analysis lines)'], ['gambit', 'Traps and gambits'], ['troll', 'Troll Gambit: up to move'], ['predict', 'Predict the opponent'], ['icons', 'Move icons'], ['arrows', 'Hide the site arrows'],
-        ['anengine', 'Analysis engine'], ['antime', 'Analysis max time'], ['anlines', 'Analysis variations'], ['review', 'Analysis game'], ['howto', 'How to use']
+        ['side', 'My piece'], ['both', 'Both sides'], ['auto', 'Auto move'], ['delay', 'Auto move delay'], ['three', 'Best / Mid / Worst boxes'], ['block', 'Block other squares'],
+        ['line', 'Show best line'], ['gambit', 'Traps and gambits'], ['troll', 'Troll Gambit'], ['predict', 'Predict the opponent'], ['icons', 'Move icons'], ['arrows', 'Hide the site arrows'],
+        ['sound', 'Turn sound'], ['opening', 'Show opening'], ['fen', 'Copy FEN'], ['pgn', 'Copy PGN'],
+        ['revset', 'Game Review settings'], ['review', 'Game Review'], ['device', 'Device (PC / Mobile)'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page. Scroll this window if it is long.\n\n' +
         '• It reads the board, whose turn it is, the ratings and the clocks from the page. On YOUR turn the boxes and the arrow show the move; after you play it waits for your opponent.\n' +
         '• Blue = the best move, yellow = a middle move, red = the worst move. Each box has its win chance (or M3 = mate in 3) and "acc" = the accuracy of that move.\n' +
         '• Engine: Stockfish 19 (normal) or Patricia 5.1 (Aggressive: attacks and checks, but only when Stockfish rates the move safe). The line "Engine: ... depth ... nodes" shows the real search.\n' +
-        '• Human-Like OFF: the real engine move, full strength. ON: a Stockfish-guided human: it plays like a person of YOUR rating (read from the page, or set it with the Rating button) and keeps the accuracy of the whole game between 70 and 85 %, without throwing the game away. If your opponent is rated higher than you, it plays 50 points below him instead (you 2000, he 2500: it plays like 2450). The line "Rating: ..." shows what it uses.\n' +
-        '• Traps and gambits: Traps = sound moves from a book that set traps. Troll Gambit = sharp gambits and trap lines from the book. Type a number in the "troll" box next to Fast Checkmate to use the Troll book only up to that move number (empty or 0 = the whole book). Every book move is checked by the live engine first; no gambit is "unstoppable".\n' +
+        '• Human-Like OFF: the real engine move, full strength. ON: a Stockfish-guided human of your rating. When the opponent\'s rating on the page is higher than yours it plays just below the opponent (enemy 2500, you 2000 = plays like 2450). The accuracy of the whole game stays between 70 and 85 %.\n' +
+        '• Traps and gambits: Traps = sound moves from a book that set traps. Troll Gambit = sharp gambits and trap lines from the book. Every book move is checked by the live engine first. "Opening" picks one opening from the book.\n' +
+        '• Troll Gambit: a toggle button (ON / OFF). When it is ON it plays a Troll Gambit book line or trap, e.g. the Smith-Morra Siberian Trap. Besides the openings, the book has 10,000 custom Troll Gambit moves (T:1–T:10000; the number counts the custom moves for your colour). Type T:number in the box under the button (blank = auto) to play that custom move; the top box then shows T:N. Blank: the top box shows "T:N" where N is the move number at which the Troll Gambit will start, worked out again from the book lines for the position on the board (when the opponent plays a different move the number changes).\n' +
         '• Predict the opponent: while the opponent thinks, the engine guesses his move and prepares your answer, so it is shown at once when he plays it.\n' +
-        '• Analysis game: rates every move of the game with Stockfish 19 (about 1 s per move). The card shows the accuracy of both sides and the number of each kind of move (also the new Tricky = a Good move or an Inaccuracy that puts the opponent in a hard spot). Next / Previous step through the key moments: the small board shows the position before the move, red arrow = the move played, blue arrow = the better move. Summary, Copy report, Close review.\n' +
-        '• Move icons: after every move the icon (Brilliant, Great, Tricky, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder) sits next to the piece. A first, lighter icon appears within about half a second; it is replaced by the final rating when the next search is deep enough. The limits follow the chess.com help page; the exact chess.com formula is not published, so an icon can differ from chess.com sometimes.\n' +
-        '• Analysis: "Show variations" lists the best lines of the engine. Analysis engine, Max time and Variations work like the settings of the chess.com analysis board (Stockfish 19 Lite or Stockfish 19 95 MB, 3 to 30 s or Unlimited, 1 to 5 lines). The 95 MB engine is downloaded once, after it asks you. Chess.com may use more threads than a userscript can, so its numbers can differ.\n' +
+        '• Move icons: within about half a second after a move Stockfish rates it and the icon sits next to the piece: Brilliant, Great, Tricky (!?), Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder.\n' +
+        '• Tricky (!?): not the engine\'s first choice, but a trap: the opponent has only one good reply, and the natural reply loses.\n' +
+        '• Game Review (chess.com style): reviews the whole game with Stockfish 19. Set the analysis engine (Stockfish 19 Lite, Stockfish 19 full, Engine off), Max time (3/5/10/20/30 s or Unlimited) and Number of variations (1–5). Max time is the total time for the whole review, not for each move; Unlimited has no time limit and searches every move to a deep fixed depth (20 with Lite, 22 with full), like chess.com\'s unlimited analysis. It shows the 11 move classes, accuracy boxes, a graph and a board you can step through move by move; "Copy report" copies a written summary of the review. Changing the engine (or max time / variations) while a review is shown or running resets the review and starts it again with the new engine; the answers are cached per engine.\n' +
         '• Block other squares (On or Black): while moves are shown, every square except the box squares is covered and cannot be touched, so you cannot misclick. A piece dropped on a covered square goes back to where it came from, and the cover stays however often you try. It is gone only when you play one of the shown moves. Turn the button OFF, or press Alt+H, to free the board. (Lichess ignores moves that a script sends, so there the piece may not go back by itself.)\n' +
-        '• Auto move: plays the suggested move on the board by itself. ONLY for offline boards, puzzles, analysis boards and games against the computer, never against a person. OFF at every start; it asks before it turns on.\n' +
+        '• Auto move: plays the suggested move on the board by itself, on any page with a board. It detects the website (chess.com, lichess.org or another chess site) and moves the piece the way that site accepts it (the board\'s own move on chess.com, the page\'s own connection on Lichess, mouse / pointer / touch events elsewhere). Tap the button to turn it ON or OFF; the switch is remembered on this browser. Delay (0 / 0.1 / 0.2 / 0.3 / 0.5 / 1 / 1.5 / 2 / 3 s) is the exact time from the new position appearing on the board to the move being played: the search is fitted inside it and no random or Human-Like extra time is added.\n' +
+        '• Turn sound: a short two-tone beep when it becomes your turn (tap to turn it ON or OFF).\n' +
+        '• Show opening: shows the name of the opening from the book when the position is in it.\n' +
+        '• Copy FEN / Copy PGN: copies the current position as a FEN, or the moves of the recorded game as PGN text, to the clipboard.\n' +
+        '• Device: a PC or laptop gets the PC layout, a phone gets the mobile layout (bigger buttons, touch first).\n' +
         '• Think time: Instant, Fast, Normal, Deep. With little time on your clock it thinks faster by itself.\n' +
         '• Hide the site arrows: hides the green hint arrow of chess.com.\n' +
         '• Variants (Crazyhouse, Chess960, Horde, King of the Hill, Three-check, Antichess, Atomic, Racing Kings): the engines only know normal chess, so the helper says so instead of suggesting a move that could be illegal. If the page is really normal chess, tap "work anyway".\n' +
-        '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.\n' +
-        'Fair play: use it for analysis, puzzles, practice and games against the computer.';
-
-    const AUTO_NOTICE = 'Auto move plays the suggested move on the board by itself (it clicks the piece and the square).\n\n' +
-        'It works ONLY on offline boards, puzzles, analysis boards and games against the computer. Help from an engine, or auto-play, in a game against a person breaks the rules of chess sites and can get the account closed.';
+        '• ⚙ hides or shows the buttons, long-press ⚙ to choose which buttons are shown.';
 
     const panel = (() => {
         const host = document.createElement('div');
@@ -3683,15 +13984,33 @@
             'button.b,input{all:unset;box-sizing:border-box;background:#323A4D;color:#fff;border-radius:8px;padding:7px 8px;text-align:center;cursor:pointer;min-width:0;font-size:12.5px}' +
             'button.b.on{background:#1B4A24}input{cursor:text;background:#161a24;border:1px solid #3d4660;text-align:left}' +
             '.how{white-space:pre-wrap;font-size:12px;color:#cdd5e6;background:#161a24;border-radius:8px;padding:8px;max-height:260px;overflow-y:auto;overscroll-behavior:contain}.rate{font-size:12px;color:#9fd2ff;background:#161a24;border-radius:8px;padding:6px 8px}' +
-            '.rev{background:#262A36;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:7px}.rev h3{all:unset;display:flex;align-items:center;gap:7px;font-size:14px;font-weight:700;color:#00E000}' +
-            '.rev .grid{display:grid;grid-template-columns:1fr 66px 66px;align-items:center;row-gap:5px;font-size:13px}.rev .grid .h{font-weight:700;text-align:center;color:#fff}.rev .grid .lab{color:#9AA3B5}' +
-            '.rev .grid .c{display:flex;align-items:center;justify-content:center;gap:6px;font-weight:800;font-size:14px}.rev .king{width:34px;height:34px;border-radius:50%;margin:auto;display:flex;align-items:center;justify-content:center;font-size:23px;border:2px solid #555B6B}' +
-            '.rev .tile{background:#3C4150;border-radius:8px;padding:5px 0;text-align:center;font-size:17px;font-weight:800;color:#fff}.rev .rule{grid-column:1/4;height:1px;background:#3C4150;margin:2px 0}' +
-            '.rev .txt{white-space:pre-wrap;font-size:12.5px;background:#2A3042;border-radius:8px;padding:6px}.rev .ctl{display:flex;gap:6px}.rev .ctl>*{flex:1}' +
-            '.pbar{height:8px;border-radius:5px;background:#3C4150;overflow:hidden}.pbar i{display:block;height:100%;background:#00E000}.rev .sm{font-size:11px;color:#9aa4bd}' +
-            '.pick{display:flex;flex-direction:column;gap:4px}.ask{background:#3b2f12;border:1px solid #c58b1c;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px}.ask .t{white-space:pre-wrap;font-size:12px;color:#ffe3a3}</style>' +
-            '<div class="card"><div class="bar" id="drag"><b id="title">♞  Chess Helper</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
-            '<div class="body" id="body"><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div><div id="rev"></div></div></div>';
+            '.pick{display:flex;flex-direction:column;gap:4px}.ask{background:#3b2f12;border:1px solid #c58b1c;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px}.ask .t{white-space:pre-wrap;font-size:12px;color:#ffe3a3}' +
+            '.tbox{margin-bottom:7px;padding:9px 10px;border-radius:9px;background:#132a1b;border:1px solid #2f8f55;color:#9ff0b1;font:800 20px/1.1 system-ui,Arial,sans-serif;text-align:center;letter-spacing:.5px}' +
+            '.opening{font-size:11.5px;color:#9fd2ff;background:#161a24;border-radius:6px;padding:5px 7px}' +
+            '.card.mobile{width:min(300px,96vw)}.card.mobile button.b,.card.mobile input{padding:10px 8px;font-size:13.5px}.card.mobile .status{font-size:14px}' +
+            // chess.com-style Game Review card (colours from the 9388.jpg screenshot: dark #262421 / #312e2b, green #81b64c)
+            '.rev{background:#262421;color:#fff;font:600 13px/1.3 system-ui,Arial,sans-serif;border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:7px}' +
+            '.rev h3{display:flex;align-items:center;gap:6px;margin:0;font-size:15px;font-weight:800;color:#fff}' +
+            '.rev h3 .sp{flex:1}.rev h3 button{all:unset;cursor:pointer;padding:2px 8px;font-size:15px;color:#c3c2c1}' +
+            '.rev .pbar{height:6px;background:#3d3a37;border-radius:3px;overflow:hidden}.rev .pbar i{display:block;height:100%;background:#81b64c}' +
+            '.rev .acc{display:grid;grid-template-columns:1fr 54px 54px;gap:8px;align-items:center;padding-bottom:7px;border-bottom:1px solid #3d3a37}' +
+            '.rev .acc .box{text-align:center;font-size:17px;font-weight:900;border-radius:5px;padding:5px 0}.rev .acc .box small{display:block;font-size:9.5px;font-weight:700;opacity:.75;margin-top:1px}' +
+            '.rev .acc .box.w{background:#fff;color:#262421}.rev .acc .box.b{background:#403d39;color:#fff}.rev .acc .mid{font-size:11px;color:#9a9a97;text-align:center}' +
+            '.rev .tbl{padding:2px 0;border-bottom:1px solid #3d3a37}' +
+            '.rev .tr{display:grid;grid-template-columns:1fr 44px 30px 44px;align-items:center;height:25px}' +
+            '.rev .tr .l{font-weight:700;font-size:12.5px}.rev .tr .n{text-align:center;font-size:15px;font-weight:900}.rev .tr .ic{display:flex;justify-content:center}.rev .tr.zero{opacity:.55}' +
+            '.rev .graph{display:block;width:100%;height:62px;background:#3d3a37;border-radius:4px;cursor:pointer}' +
+            '.rev .ply{white-space:pre-wrap;font-size:12px;font-weight:700;line-height:1.35;display:flex;align-items:center;gap:5px;background:#312e2b;border-radius:5px;padding:6px 8px}' +
+            '.rev .ply .ev{margin-left:auto;font-size:11px;font-weight:600;color:#c3c2c1}' +
+            '.rev .ctl{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}' +
+            '.rev .ctl button{all:unset;box-sizing:border-box;background:#3d3a37;color:#fff;border-radius:5px;height:30px;font:800 15px/1 system-ui,sans-serif;cursor:pointer;text-align:center;box-shadow:0 2px 0 #1e1c1a}' +
+            '.rev .ctl button:active{transform:translateY(1px);box-shadow:none}' +
+            '.rev .next{all:unset;box-sizing:border-box;background:#81b64c;color:#fff;border-radius:5px;height:32px;font:800 14px/1 system-ui,sans-serif;cursor:pointer;text-align:center;box-shadow:0 3px 0 #45753c}' +
+            '.rev .board{position:relative;width:100%;max-width:270px;align-self:center}.rev .board svg{display:block;width:100%;border-radius:4px}' +
+            '.rev .note{font-size:10.5px;color:#9a9a97}' +
+            '</style>' +
+            '<div class="card" id="card"><div class="bar" id="drag"><b id="title">♞  Chess Helper</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
+            '<div class="body" id="body"><div class="tbox" id="tbox" style="display:none"></div><div class="opening" id="opening" style="display:none"></div><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div><div id="rev"></div></div></div>';
         const $ = (id) => root.getElementById(id);
         const el = (tag, cls, text) => {
             const e = document.createElement(tag);
@@ -3699,10 +14018,10 @@
             if (text !== undefined) e.textContent = text;
             return e;
         };
-        const api = {host, onChange() {}, onClose() {}, debugLines: [], engineInfo: () => ''};
+        const api = {host, onChange() {}, onClose() {}, onReview() {}, onCopyFen() {}, onCopyPgn() {}, debugLines: [], engineInfo: () => ''};
+        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0};
         const shown = (k) => settings.shown[k] !== false;
-        let howOpen = false, choosing = false;
-        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', idx: -1, list: []};
+        let howOpen = false, choosing = false, pickingGambit = false;
         let asking = null;                                  // {text, yesLabel, onYes}: a question shown inside the window (a page dialog may be blocked)
 
         const btn = (label, on, fn) => {
@@ -3742,31 +14061,30 @@
                 f.appendChild(p);
                 return;
             }
+            if (pickingGambit) {
+                const p = el('div', 'pick');
+                p.appendChild(el('div', 'dbg', 'Choose the opening to play from the book (W = White plays it, B = Black plays it):'));
+                p.appendChild(btn('Any opening (the whole book)', !settings.gambitName, () => { save('gambitName', ''); pickingGambit = false; changed(); }));
+                for (const {name, side} of gambits.names()) {
+                    p.appendChild(btn(name + ' (' + (side === 'w' ? 'W' : 'B') + ')', settings.gambitName === name, () => {
+                        save('gambitName', name);
+                        pickingGambit = false;
+                        changed();
+                    }));
+                }
+                p.appendChild(btn('Cancel', false, () => { pickingGambit = false; buildFeatures(); }));
+                f.appendChild(p);
+                return;
+            }
             if (!settings.features) return;
             if (shown('power')) f.appendChild(btn('Helper: ' + (settings.enabled ? 'ON' : 'OFF'), settings.enabled, () => { save('enabled', !settings.enabled); changed(); }));
             if (shown('engine')) {
                 f.appendChild(btn(settings.aggressive ? 'Engine: AGGRESSIVE - Patricia 5.1 (tap for NORMAL: Stockfish 19)' : 'Engine: NORMAL - Stockfish 19 (tap for AGGRESSIVE: Patricia 5.1)',
                     settings.aggressive, () => { save('aggressive', !settings.aggressive); changed(); }));
             }
-            let trollBox = null;
-            if (shown('troll')) {
-                trollBox = el('input');
-                trollBox.type = 'text';
-                trollBox.setAttribute('inputmode', 'numeric');
-                trollBox.placeholder = 'troll: move #';
-                trollBox.title = 'Troll Gambit: the book gambits and trap lines are used up to this move number. Empty = the whole book.';
-                trollBox.value = settings.troll ? String(settings.troll) : '';
-                for (const ev of ['keydown', 'keyup', 'keypress']) trollBox.addEventListener(ev, (e) => e.stopPropagation());       // the page must not take the keys
-                trollBox.addEventListener('change', () => {
-                    const n = Math.max(0, Math.min(60, parseInt(trollBox.value.replace(/[^0-9]/g, ''), 10) || 0));
-                    save('troll', n);
-                    if (n > 0 && settings.gambit < 2) save('gambit', 2);                       // a number here means: I want the Troll Gambit
-                    changed();
-                });
-            }
-            const r1 = row(shown('mate') && btn('Fast Checkmate 100%', settings.fastMate, () => { save('fastMate', !settings.fastMate); changed(); }), trollBox);
+            const r1 = row(shown('mate') && btn('Fast Checkmate 100%', settings.fastMate, () => { save('fastMate', !settings.fastMate); changed(); }),
+                shown('draws') && btn('Avoid draws', settings.avoidDraws, () => { save('avoidDraws', !settings.avoidDraws); changed(); }));
             if (r1) f.appendChild(r1);
-            if (shown('draws')) f.appendChild(btn('Avoid draws', settings.avoidDraws, () => { save('avoidDraws', !settings.avoidDraws); changed(); }));
             const r2 = row(shown('human') && btn('Human-Like', settings.human, () => { save('human', !settings.human); changed(); }),
                 shown('hidedebug') && btn('Hide debug', settings.hideDebug, () => { save('hideDebug', !settings.hideDebug); changed(); }));
             if (r2) f.appendChild(r2);
@@ -3782,58 +14100,80 @@
             if (shown('both')) f.appendChild(btn('Both sides: ' + (settings.both ? 'ON (show every turn)' : 'OFF (my turn only)'), settings.both, () => { save('both', !settings.both); changed(); }));
             if (shown('auto')) {
                 f.appendChild(btn('Auto move: ' + (settings.automove ? 'ON (plays my moves)' : 'OFF'), settings.automove, () => {
-                    if (settings.automove) {
-                        save('automove', false);
-                        changed();
-                        return;
-                    }
-                    const pol = api.autoPolicy ? api.autoPolicy() : {ok: false, why: 'Not available.'};
-                    if (!pol.ok && !pol.ask) {                                           // a game against a person: never
-                        api.setStatus('Auto move stays OFF.\n' + pol.why + '\nIt works only on offline boards, puzzles, analysis boards and games against the computer.', null, true);
-                        return;
-                    }
-                    if (!pol.ok) {                                                       // not recognised: the person says what it is
-                        api.ask(pol.why + '\n\nIs your opponent on this page the computer (a bot or an engine), or is this an offline board or a puzzle?\n\nAuto move must never be used against a person: it breaks the rules of chess sites and can get an account closed.',
-                            'Yes, it is the computer / offline', () => {
-                                if (api.attest) api.attest(true);
-                                save('automove', true);
-                                changed();
-                            });
-                        return;
-                    }
-                    api.ask(AUTO_NOTICE, 'Turn Auto move ON', () => {
-                        save('automove', true);
-                        changed();
-                    });
+                    save('automove', !settings.automove);
+                    changed();
                 }));
+            }
+            if (shown('delay')) {
+                const di = Math.max(0, AUTO_DELAYS.indexOf(Number(settings.autoDelay)));
+                f.appendChild(btn('Auto move delay: ' + (settings.autoDelay ? (settings.autoDelay / 1000).toFixed(1) + ' s' : 'none') + ' (tap to change)', false,
+                    () => { save('autoDelay', AUTO_DELAYS[(di + 1) % AUTO_DELAYS.length]); changed(); }));
             }
             if (shown('three')) f.appendChild(btn('Best / Mid / Worst boxes: ' + (settings.three ? 'ON' : 'OFF'), settings.three, () => { save('three', !settings.three); changed(); }));
             if (shown('block')) f.appendChild(btn('Block other squares: ' + BLOCK_NAMES[settings.block], settings.block > 0, () => { save('block', (settings.block + 1) % BLOCK_NAMES.length); changed(); }));
-            if (shown('line')) f.appendChild(btn('Show variations: ' + (settings.lineShown ? 'ON' : 'OFF'), settings.lineShown, () => { save('lineShown', !settings.lineShown); changed(); }));
-            if (shown('gambit')) f.appendChild(btn('Traps and gambits: ' + GAMBIT_NAMES[settings.gambit] + (settings.gambit === 2 && settings.troll ? ' (up to move ' + settings.troll + ')' : '') + ' (tap to change)', settings.gambit > 0, () => { save('gambit', (settings.gambit + 1) % GAMBIT_NAMES.length); changed(); }));
-            const r4 = row(shown('predict') && btn('Predict opponent: ' + (settings.predict ? 'ON' : 'OFF'), settings.predict, () => { save('predict', !settings.predict); changed(); }),
-                shown('icons') && btn('Move icons: ' + (settings.icons ? 'ON' : 'OFF'), settings.icons, () => { save('icons', !settings.icons); changed(); }));
-            if (r4) f.appendChild(r4);
-            if (shown('arrows')) f.appendChild(btn('Hide the site arrows: ' + (settings.hideArrows ? 'ON' : 'OFF'), settings.hideArrows, () => { save('hideArrows', !settings.hideArrows); changed(); }));
-            if (shown('anengine') || shown('antime') || shown('anlines')) {
-                f.appendChild(el('div', 'dbg', 'Analysis (set like chess.com: Settings > Engine > Analysis)'));
-                if (shown('anengine')) {
-                    const cur = AN_ENGINES.findIndex((x) => x[0] === settings.anEngine);
-                    f.appendChild(btn('Analysis engine: ' + AN_ENGINES[cur][1], settings.anEngine !== 'off', () => {
-                        const next = AN_ENGINES[(cur + 1) % AN_ENGINES.length][0];
-                        if (next === 'full') {
-                            api.ask('Stockfish 19 (95 MB) is the big build, the same size chess.com offers for analysis.\n\nIt downloads about 95 MB once (kept in this browser), needs a lot of memory and can make a phone slow or close the page. It runs on one thread, so it is slower than chess.com\'s multi-threaded one. If it cannot be loaded the helper goes back to Lite by itself.', 'Download and use it', () => { save('anEngine', 'full'); changed(); });
-                            return;
-                        }
-                        save('anEngine', next);
-                        changed();
+            if (shown('line')) f.appendChild(btn('Show best line: ' + (settings.lineShown ? 'ON' : 'OFF'), settings.lineShown, () => { save('lineShown', !settings.lineShown); changed(); }));
+            if (shown('gambit')) {
+                f.appendChild(btn('Traps and gambits: ' + GAMBIT_NAMES[settings.gambit] + ' (tap to change)', settings.gambit > 0, () => { save('gambit', (settings.gambit + 1) % GAMBIT_NAMES.length); changed(); }));
+                if (settings.gambit > 0) {
+                    f.appendChild(btn('Opening: ' + (settings.gambitName || 'Any opening') + ' (tap to choose)', !!settings.gambitName, () => {
+                        pickingGambit = !pickingGambit;
+                        buildFeatures();
                     }));
                 }
-                const r5 = row(shown('antime') && btn('Max time: ' + anTimeName(settings.anTime), false, () => { save('anTime', AN_TIMES[(AN_TIMES.indexOf(settings.anTime) + 1) % AN_TIMES.length]); changed(); }),
-                    shown('anlines') && btn('Variations: ' + settings.anLines, false, () => { save('anLines', settings.anLines % 5 + 1); changed(); }));
-                if (r5) f.appendChild(r5);
             }
-            if (shown('review')) f.appendChild(btn(reviewState.busy ? 'Analysis game: reviewing… ' + reviewState.done + '/' + reviewState.total : 'Analysis game', reviewState.busy, () => { if (!reviewState.busy) api.onReview(); }));
+            if (shown('troll')) {                                     // the Troll Gambit toggle (ON / OFF); the T:N box at the top shows where the gambit starts
+                f.appendChild(btn('Troll Gambit: ' + (settings.trollOn ? 'ON' : 'OFF'), settings.trollOn, () => {
+                    save('trollOn', !settings.trollOn);
+                    changed();
+                }));
+                const tp = el('input', '', '');
+                tp.type = 'text';
+                tp.placeholder = 'T:number 1\u201310000 (blank = auto)';
+                tp.value = settings.trollPick ? 'T:' + settings.trollPick : '';
+                tp.addEventListener('change', () => {
+                    save('trollPick', parseTrollPick(tp.value));
+                    changed();
+                });
+                f.appendChild(tp);
+                const tpText = settings.trollOn
+                    ? (settings.trollPick
+                        ? 'T:' + settings.trollPick + ' — plays custom Troll Gambit move #' + settings.trollPick + ' while the board follows its line (top box T:' + settings.trollPick + ').'
+                        : 'Troll Gambit is ON: plays the book trap line (the top box T:N shows the move where the gambit starts). Type T:number for one of the 10,000 custom moves.')
+                    : 'Troll Gambit is OFF.';
+                f.appendChild(el('div', 'dbg', tpText));
+            }
+            const r4 = row(shown('predict') && btn('Predict opponent: ' + (settings.predict ? 'ON' : 'OFF'), settings.predict, () => { save('predict', !settings.predict); changed(); }),
+                shown('icons') && btn('Move icons: ' + (settings.review ? 'ON' : 'OFF'), settings.review, () => { save('review', !settings.review); changed(); }));
+            if (r4) f.appendChild(r4);
+            if (shown('arrows')) f.appendChild(btn('Hide the site arrows: ' + (settings.hideArrows ? 'ON' : 'OFF'), settings.hideArrows, () => { save('hideArrows', !settings.hideArrows); changed(); }));
+            const r5 = row(shown('sound') && btn('Turn sound: ' + (settings.sound ? 'ON' : 'OFF'), settings.sound, () => { save('sound', !settings.sound); changed(); }),
+                shown('opening') && btn('Show opening: ' + (settings.opening ? 'ON' : 'OFF'), settings.opening, () => { save('opening', !settings.opening); changed(); }));
+            if (r5) f.appendChild(r5);
+            const r6 = row(shown('fen') && btn('Copy FEN', false, () => { if (api.onCopyFen) api.onCopyFen(); }),
+                shown('pgn') && btn('Copy PGN', false, () => { if (api.onCopyPgn) api.onCopyPgn(); }));
+            if (r6) f.appendChild(r6);
+            if (shown('revset')) {                                    // the chess.com Game Review settings: engine, max time, variations
+                const ei = Math.max(0, REVIEW_ENGINES.indexOf(settings.reviewEngine));
+                f.appendChild(btn('Review engine: ' + REVIEW_ENGINE_NAMES[settings.reviewEngine] + ' (tap to change)', settings.reviewEngine !== 'off', () => {
+                    save('reviewEngine', REVIEW_ENGINES[(ei + 1) % REVIEW_ENGINES.length]); changed();
+                }));
+                const ti = Math.max(0, REVIEW_TIMES.indexOf(Number(settings.reviewTime)));
+                f.appendChild(btn('Review max time: ' + (settings.reviewTime ? settings.reviewTime + ' s' : 'Unlimited (deep, no time limit)') + ' for the whole game (tap to change)', false, () => {
+                    save('reviewTime', REVIEW_TIMES[(ti + 1) % REVIEW_TIMES.length]); changed();
+                }));
+                const vi = Math.max(0, REVIEW_VARS.indexOf(Number(settings.reviewVars)));
+                f.appendChild(btn('Review variations: ' + settings.reviewVars + ' (tap to change)', false, () => {
+                    save('reviewVars', REVIEW_VARS[(vi + 1) % REVIEW_VARS.length]); changed();
+                }));
+            }
+            if (shown('review')) f.appendChild(btn(reviewState.busy ? 'Game Review: reviewing… ' + reviewState.done + '/' + reviewState.total : 'Game Review', reviewState.busy, () => { if (!reviewState.busy) api.onReview(); }));
+            if (shown('device')) {
+                const dv = settings.deviceMode === 'auto' ? 'Auto (' + deviceKind() + ' layout)' : settings.deviceMode === 'mobile' ? 'Mobile' : 'PC / laptop';
+                f.appendChild(btn('Device: ' + dv + ' (tap to change)', settings.deviceMode !== 'auto', () => {
+                    save('deviceMode', DEVICE_MODES[(Math.max(0, DEVICE_MODES.indexOf(settings.deviceMode)) + 1) % DEVICE_MODES.length]);
+                    changed();
+                }));
+            }
             if (shown('howto')) {
                 f.appendChild(btn('How to use', howOpen, () => { howOpen = !howOpen; buildFeatures(); }));
                 if (howOpen) f.appendChild(el('div', 'how', HOW_TO));
@@ -3842,6 +14182,11 @@
 
         api.ask = (text, yesLabel, onYes) => {
             asking = {text, yesLabel, onYes};
+            api.renderAsk();
+        };
+        api.clearAsk = () => {
+            if (!asking) return;
+            asking = null;
             api.renderAsk();
         };
         api.renderAsk = () => {
@@ -3855,21 +14200,19 @@
             box.appendChild(d);
             if (settings.collapsed) { save('collapsed', false); api.refresh(); }
         };
-        // ---------------------------------------------------------------- Analysis game: the review card (the same plan as the review of the app)
+        // ---------------------------------------------------------------- Game Review: the review card (chess.com style)
         const GLYPH = {k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟'};
-        api.onReview = () => {};
+        const MISTAKES = {mistake: 1, miss: 1, blunder: 1};
         api.reviewProgress = (done, total) => {
             reviewState.busy = true;
             reviewState.done = done;
             reviewState.total = total;
-            if (settings.collapsed) save('collapsed', false);
+            if (settings.collapsed) { save('collapsed', false); }
             api.refresh();
         };
         api.hideReview = () => {
             reviewState.busy = false;
             reviewState.result = null;
-            reviewState.list = [];
-            reviewState.idx = -1;
             api.refresh();
         };
         api.showReview = (result, mine, scoreText) => {
@@ -3877,8 +14220,7 @@
             reviewState.result = result;
             reviewState.mine = mine;
             reviewState.score = scoreText || '';
-            reviewState.list = keyMoments(result);
-            reviewState.idx = -1;
+            reviewState.ply = 0;
             if (settings.collapsed) save('collapsed', false);
             api.refresh();
             try { $('rev').scrollIntoView({block: 'nearest'}); } catch (e) { /* not important */ }
@@ -3889,17 +14231,19 @@
             if (ev.over) return ev.over === 'mate' ? (t === 'b' ? 100 : 0) : 50;
             return t === 'w' ? ev.win : 100 - ev.win;
         };
-        /** The position BEFORE the move (as in the app), the move played in red and, for a bad move, the better move in blue. */
-        function boardSvg(ply, flipped, showBetter) {
+        function boardSvg(ply, flipped) {
             const svg = svgEl('svg', {viewBox: '0 0 8 8'});
             svg.style.cssText = 'width:100%;max-width:280px;align-self:center;border-radius:4px;display:block';
+            const after = applyUci(ply.board, ply.move);
             const cellOf = (i) => [flipped ? 7 - fileOf(i) : fileOf(i), flipped ? rankOf(i) : 7 - rankOf(i)];
             for (let i = 0; i < 64; i++) {
                 const [x, y] = cellOf(i);
                 svgEl('rect', {x, y, width: 1, height: 1, fill: (fileOf(i) + rankOf(i)) % 2 ? '#eeeed2' : '#769656'}, svg);
             }
+            const mv = parseUci(ply.move), bm = ply.best && ply.best !== ply.move ? parseUci(ply.best) : null;
+            for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
             for (let i = 0; i < 64; i++) {
-                const pc = ply.board[i];
+                const pc = after[i];
                 if (pc === '.') continue;
                 const [x, y] = cellOf(i), white = pc === pc.toUpperCase();
                 const t = svgEl('text', {x: x + 0.5, y: y + 0.77, 'text-anchor': 'middle', 'font-size': 0.82, fill: white ? '#fff' : '#1b1b1b', stroke: white ? '#1b1b1b' : '#fff', 'stroke-width': white ? 0.035 : 0.012, 'paint-order': 'stroke', 'font-family': '"Segoe UI Symbol","Noto Sans Symbols 2","DejaVu Sans",sans-serif'}, svg);
@@ -3909,45 +14253,32 @@
                 const [fx, fy] = cellOf(m.from), [tx, ty] = cellOf(m.to);
                 const x1 = fx + 0.5, y1 = fy + 0.5, x2 = tx + 0.5, y2 = ty + 0.5, len = Math.hypot(x2 - x1, y2 - y1) || 1, ux = (x2 - x1) / len, uy = (y2 - y1) / len;
                 const ex = x2 - ux * 0.34, ey = y2 - uy * 0.34;
-                svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.88, 'data-arrow': col}, svg);
-                svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.92}, svg);
+                svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.85}, svg);
+                svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.9}, svg);
             };
-            const mv = parseUci(ply.move), bm = showBetter && ply.best && ply.best !== ply.move ? parseUci(ply.best) : null;
-            if (bm) arrow(bm, '#2f6fd0', 0.13);
-            arrow(mv, '#e0393e', 0.13);
+            if (bm) arrow(bm, '#81b64c', 0.12);
             const [bx, by] = cellOf(mv.to);
             drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
             return svg;
         }
-        const momentText = (p) => {
-            const num = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...') + ' ' + shortMove(p.board, p.move) + REVIEW_MARKS[p.cls];
-            let t = num + '   (' + (p.mover === 'w' ? 'White' : 'Black') + ')\n';
-            const bad = !!REVIEW_BAD[p.cls];
-            if (bad) {
-                t += REVIEW_LABELS[p.cls] + ': this move gave away ' + p.loss.toFixed(0) + ' % win chance.\nRED arrow = the move played.';
-                if (p.best && p.best !== p.move) t += '\nBLUE arrow = the better move: ' + shortMove(p.board, p.best);
-            } else if (p.cls === 'brilliant') {
-                t += 'Brilliant move! A real sacrifice that the analysis rates as the best or nearly the best move.\nRED arrow = the move played.';
-            } else if (p.cls === 'great') {
-                t += 'Great move: the only move that keeps the position; every other move was clearly worse.\nRED arrow = the move played.';
-            } else {
-                t += 'Tricky move: not the best (it gave away ' + p.loss.toFixed(0) + ' %), but it puts the opponent in a hard spot: a ' + (p.threat !== null && p.threat >= 10 ? 'threat of about ' + p.threat.toFixed(0) + ' % win chance' : 'sacrifice') +
-                    ' and he has only one good reply.\nRED arrow = the move played.';
-            }
-            return t;
-        };
+        const reviewEngineLabel = () => REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19 Lite';
         api.renderReview = () => {
             const box = $('rev');
             box.textContent = '';
             if (reviewState.busy) {
                 const c = el('div', 'rev');
-                c.appendChild(el('div', '', 'Analysis game: Stockfish 19 is rating every move… ' + reviewState.done + ' / ' + reviewState.total));
+                const h = el('h3');
+                const star = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
+                drawBadge(star, 'best', 12, 12, 11);
+                h.appendChild(star);
+                h.appendChild(document.createTextNode('Game Review'));
+                c.appendChild(h);
+                c.appendChild(el('div', '', reviewEngineLabel() + ' is reviewing every move… ' + reviewState.done + ' / ' + reviewState.total +
+                    ' · Max time ' + (settings.reviewTime ? settings.reviewTime + ' s for the whole game' : 'Unlimited') + ' · ' + settings.reviewVars + ' variation' + (settings.reviewVars === 1 ? '' : 's')));
                 const bar = el('div', 'pbar'), i = el('i');
                 i.style.width = Math.round(100 * reviewState.done / Math.max(1, reviewState.total)) + '%';
                 bar.appendChild(i);
                 c.appendChild(bar);
-                const stop = btn('Cancel', false, () => api.onReviewCancel());
-                c.appendChild(stop);
                 box.appendChild(c);
                 return;
             }
@@ -3958,90 +14289,139 @@
             const star = svgEl('svg', {viewBox: '0 0 24 24', width: 22, height: 22});
             drawBadge(star, 'best', 12, 12, 11);
             h.appendChild(star);
-            h.appendChild(document.createTextNode('Game review'));
+            h.appendChild(document.createTextNode('Game Review'));
+            const sp = el('span', 'sp');
+            h.appendChild(sp);
+            const close = el('button', '', '✕');
+            close.addEventListener('click', () => api.hideReview());
+            h.appendChild(close);
             card.appendChild(h);
-            const list = reviewState.list, idx = reviewState.idx;
-            if (idx < 0) {
-                // ---- the summary: the graph, the players, the accuracy and the grades
-                const n = res.evs.length, W = 300, H = 56;
-                const g = svgEl('svg', {viewBox: '0 0 ' + W + ' ' + H});
-                g.style.cssText = 'width:100%;height:56px;display:block;border-radius:6px;background:#3a3a3a';
-                const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - whiteWin(res, i) / 100 * H;
-                const pts = ['0,' + H];
-                for (let i = 0; i < n; i++) pts.push(X(i).toFixed(1) + ',' + Y(i).toFixed(1));
-                pts.push(W + ',' + H);
-                svgEl('polygon', {points: pts.join(' '), fill: '#f0f0f0'}, g);
-                svgEl('line', {x1: 0, y1: H / 2, x2: W, y2: H / 2, stroke: '#888', 'stroke-width': 0.6}, g);
-                res.plies.forEach((p, i) => { if (REVIEW_KEY[p.cls]) svgEl('circle', {cx: X(i + 1), cy: Y(i + 1), r: 2.6, fill: REVIEW_COLORS[p.cls]}, g); });
-                card.appendChild(g);
-                const grid = el('div', 'grid');
-                grid.appendChild(el('div', 'lab', 'Players'));
-                grid.appendChild(el('div', 'h', 'White'));
-                grid.appendChild(el('div', 'h', 'Black'));
-                grid.appendChild(el('div', 'lab', reviewState.score || ''));
-                for (const sd of ['w', 'b']) {
-                    const k = el('div', 'king', GLYPH.k);
-                    k.style.background = sd === 'w' ? '#F2F2F2' : '#1C1C1C';
-                    k.style.color = sd === 'w' ? '#222' : '#fff';
-                    grid.appendChild(k);
+            // the accuracy boxes (white on the left, black on the right, like chess.com)
+            const acc = el('div', 'acc');
+            const mk = (cls, v, label) => { const d = el('div', 'box ' + cls, v === null ? '–' : v.toFixed(1)); d.appendChild(el('small', '', label)); return d; };
+            acc.appendChild(mk('w', res.accuracy.w, reviewState.mine === 'w' ? 'White (you)' : 'White'));
+            acc.appendChild(el('div', 'mid', reviewState.score || 'vs'));
+            acc.appendChild(mk('b', res.accuracy.b, reviewState.mine === 'b' ? 'Black (you)' : 'Black'));
+            card.appendChild(acc);
+            // the eval graph: white's advantage fills from the bottom up (chess.com convention)
+            const n = res.evs.length, W = 280, H = 60;
+            const g = svgEl('svg', {class: 'graph', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none'});
+            const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - Math.max(0, Math.min(100, whiteWin(res, i))) / 100 * H;
+            const line = [];
+            for (let i = 0; i < n; i++) line.push(X(i).toFixed(1) + ',' + Y(i).toFixed(1));
+            svgEl('polygon', {points: '0,' + H + ' ' + line.join(' ') + ' ' + W + ',' + H, fill: '#f0f0f0'}, g);
+            svgEl('line', {x1: 0, y1: H / 2, x2: W, y2: H / 2, stroke: '#7a7774', 'stroke-width': 0.6}, g);
+            res.plies.forEach((p, i) => {
+                if (MISTAKES[p.cls] || p.cls === 'inaccuracy' || p.cls === 'tricky' || p.cls === 'brilliant' || p.cls === 'great') {
+                    svgEl('circle', {cx: X(i + 1), cy: Y(i + 1), r: 2.5, fill: REVIEW_COLORS[p.cls], stroke: '#262421', 'stroke-width': 0.7}, g);
                 }
-                grid.appendChild(el('div', 'lab', 'Accuracy'));
-                for (const sd of ['w', 'b']) grid.appendChild(el('div', 'tile', res.accuracy[sd] === null ? '-' : String(Math.round(res.accuracy[sd]))));
-                grid.appendChild(el('div', 'rule'));
-                for (const cls of REVIEW_CLASSES) {
-                    const col = REVIEW_COLORS[cls];
-                    grid.appendChild(el('div', 'lab', REVIEW_LABELS[cls]));
-                    for (const sd of ['w', 'b']) {
-                        const c = el('div', 'c');
-                        const num = el('span', '', String(res.counts[sd][cls]));
-                        num.style.color = res.counts[sd][cls] ? col : '#e8e8e8';
-                        c.appendChild(num);
-                        const ic = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
-                        drawBadge(ic, cls, 12, 12, 10.5);
-                        c.appendChild(ic);
-                        grid.appendChild(c);
-                    }
-                }
-                card.appendChild(grid);
-                card.appendChild(el('div', 'sm', 'Game rating (an estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?') + '. chess.com and Lichess use their own formulas, so their numbers can differ.'));
-                card.appendChild(el('div', 'txt', list.length ? 'Tap Next to see the ' + list.length + ' key moment' + (list.length === 1 ? '' : 's') + '.' : 'No key moments: every move was close to the best.'));
-            } else {
-                const p = list[idx];
-                card.appendChild(boardSvg(p, reviewState.mine === 'b', !!REVIEW_BAD[p.cls]));
-                const t = el('div', 'txt', momentText(p));
-                t.style.color = REVIEW_COLORS[p.cls];
-                card.appendChild(t);
-                card.appendChild(el('div', 'sm', 'Review: key moment ' + (idx + 1) + ' of ' + list.length + '. The board shows the position BEFORE the move.'));
-            }
-            const go = (d) => { if (list.length) { reviewState.idx = Math.max(-1, Math.min(list.length - 1, reviewState.idx + d)); api.renderReview(); } };
-            const r1 = el('div', 'ctl');
-            r1.appendChild(btn('◀ Previous', false, () => go(-1)));
-            r1.appendChild(btn('Next ▶', false, () => go(1)));
-            card.appendChild(r1);
-            const r2 = el('div', 'ctl');
-            r2.appendChild(btn('Summary', false, () => { reviewState.idx = -1; api.renderReview(); }));
-            const copy = btn('Copy report', false, () => {
-                const text = reviewReport(res, reviewState.score);
-                const done = (ok) => { copy.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { copy.textContent = 'Copy report'; }, 1500); };
-                try { navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); } catch (e) { done(false); }
             });
-            r2.appendChild(copy);
-            card.appendChild(r2);
-            const r3 = el('div', 'ctl');
-            const closeB = btn('Close review', false, () => api.hideReview());
-            closeB.style.background = '#8A2B2B';
-            r3.appendChild(closeB);
-            card.appendChild(r3);
+            const sel = Math.max(0, Math.min(res.plies.length - 1, reviewState.ply));
+            svgEl('line', {x1: X(sel + 1), y1: 0, x2: X(sel + 1), y2: H, stroke: '#81b64c', 'stroke-width': 1.5}, g);
+            g.addEventListener('click', (e) => {
+                const r = g.getBoundingClientRect();
+                reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, Math.round((e.clientX - r.left) / r.width * (n - 1)) - 1));
+                api.renderReview();
+            });
+            card.appendChild(g);
+            // the skills table: White count | class icon + label | Black count
+            const tbl = el('div', 'tbl');
+            for (const cls of REVIEW_CLASSES) {
+                const col = REVIEW_COLORS[cls];
+                const nw = res.counts.w[cls] | 0, nb = res.counts.b[cls] | 0;
+                const tr = el('div', 'tr' + (nw || nb ? '' : ' zero'));
+                tr.appendChild(el('div', 'l', REVIEW_LABELS[cls]));
+                const n1 = el('div', 'n', String(nw)), n2 = el('div', 'n', String(nb));
+                n1.style.color = n2.style.color = col;
+                tr.appendChild(n1);
+                const ic = el('div', 'ic');
+                const isv = svgEl('svg', {viewBox: '0 0 24 24', width: 22, height: 22});
+                drawBadge(isv, cls, 12, 12, 12);
+                ic.appendChild(isv);
+                tr.appendChild(ic);
+                tr.appendChild(n2);
+                tbl.appendChild(tr);
+            }
+            card.appendChild(tbl);
+            card.appendChild(el('div', 'note', 'Analysed with ' + (res.engineLabel || reviewEngineLabel()) + ' · ' + (settings.reviewTime ? settings.reviewTime + ' s max for the whole game' : 'Unlimited (deep)') + ' · ' + (settings.reviewVars || 3) + ' variation' + (Number(settings.reviewVars) === 1 ? '' : 's') + '. Game rating (estimate): White ~' + (res.rating.w || '?') + ' · Black ~' + (res.rating.b || '?') + '. chess.com uses its own CAPS2 formula, so its numbers can differ a little.'));
+            // the board, the move caption and the controls
+            if (res.plies.length) {
+                const p = res.plies[sel];
+                const bw = el('div', 'board');
+                bw.appendChild(boardSvg(p, reviewState.mine === 'b'));
+                card.appendChild(bw);
+                const who = p.mover === 'w' ? 'White' : 'Black';
+                const mvText = describeMove(p.board, parseUci(p.move));
+                const num = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...');
+                let t = num + ' ' + who + ' · ' + REVIEW_LABELS[p.cls] + ' — ' + mvText + (p.loss >= 1 ? ' (−' + p.loss.toFixed(0) + ' % win chance)' : '');
+                if (p.best && p.best !== p.move && p.cls !== 'book') t += '\nBetter: ' + describeMove(p.board, parseUci(p.best)) + ' (green arrow)';
+                const info = el('div', 'ply');
+                const bi = svgEl('svg', {viewBox: '0 0 24 24', width: 18, height: 18});
+                drawBadge(bi, p.cls, 12, 12, 12);
+                info.appendChild(bi);
+                const txt = el('span', '', t);
+                txt.style.color = REVIEW_COLORS[p.cls];
+                info.appendChild(txt);
+                if (p.cp !== null && p.cp !== undefined) {
+                    const ev = el('span', 'ev', p.mate !== null && p.mate !== undefined ? (p.mate > 0 ? '+' : '-') + 'M' + Math.abs(p.mate) : ((p.cp > 0 ? '+' : '') + (p.cp / 100).toFixed(2)));
+                    info.appendChild(ev);
+                }
+                card.appendChild(info);
+                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); api.renderReview(); };
+                const ctl = el('div', 'ctl');
+                for (const [lab, fn] of [['⏮', () => go(0)], ['◀', () => go(sel - 1)], ['▶', () => go(sel + 1)], ['⏭', () => go(res.plies.length - 1)]]) {
+                    const b = el('button', '', lab);
+                    b.addEventListener('click', fn);
+                    ctl.appendChild(b);
+                }
+                card.appendChild(ctl);
+                const nm = el('button', 'next', 'Next mistake or blunder');
+                nm.addEventListener('click', () => {
+                    let k = res.plies.findIndex((q, i) => i > sel && MISTAKES[q.cls]);
+                    if (k < 0) k = res.plies.findIndex((q) => MISTAKES[q.cls]);
+                    if (k >= 0) go(k);
+                });
+                card.appendChild(nm);
+                const cp = el('button', 'next', 'Copy report');
+                cp.addEventListener('click', () => {
+                    const done = (ok) => { cp.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { cp.textContent = 'Copy report'; }, 1500); };
+                    copyTextToClipboard(reviewReport(res, reviewState.score)).then(done, () => done(false));
+                });
+                card.appendChild(cp);
+            }
             box.appendChild(card);
         };
-        api.onReviewCancel = () => {};
-        api.setRatingLine = (rating, used, mine) => {
+        api.setTrollBox = (text) => {
+            const b = $('tbox');
+            if (!b) return;
+            if (text) {
+                b.style.display = 'block';
+                b.textContent = text;
+            } else {
+                b.style.display = 'none';
+                b.textContent = '';
+            }
+        };
+        api.reviewOpen = () => reviewState.busy || !!reviewState.result;
+        api.setOpeningLine = (text) => {
+            const o = $('opening');
+            if (!o) return;
+            if (text) {
+                o.style.display = 'block';
+                o.textContent = text;
+            } else {
+                o.style.display = 'none';
+                o.textContent = '';
+            }
+        };
+        api.setRatingLine = (rating, used) => {
             const r = $('rate');
             if (!shown('rating')) { r.style.display = 'none'; return; }
             r.style.display = 'block';
             const have = rating && (rating.me || rating.opp);
+            const adapt = have && rating.opp && rating.me && rating.opp > rating.me ? ' (just below the higher-rated opponent)' : '';
             r.textContent = 'Rating: you ' + (rating && rating.me ? rating.me : '?') + ' · opponent ' + (rating && rating.opp ? rating.opp : '?') + (have ? ' (read from the page)' : ' (not shown on this page)') +
-                '\nHuman-Like plays like: ' + (used || 'a default rating (1500)') + (used && mine && used > mine ? ' (opponent is stronger: 50 below him)' : '');
+                '\nHuman-Like plays like: ' + (used || 'a default rating (1500)') + adapt;
         };
         api.setStatus = (text, move, warn) => {
             const s = $('status');
@@ -4050,6 +14430,9 @@
             s.appendChild(el('div', warn ? 'warn' : '', text || ''));
         };
         api.refresh = () => {
+            const card = $('card');
+            const mobile = deviceKind() === 'mobile';
+            if (card) card.classList.toggle('mobile', mobile);
             $('body').style.display = settings.collapsed ? 'none' : 'flex';
             buildFeatures();
             const d = $('dbg');
@@ -4128,8 +14511,9 @@
         job: 0, stableSig: '', stableCount: 0, actedSig: '', lastPos: '', mounted: false, closed: false, lastRd: null, lostSince: 0,
         everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
         rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
-        game: {positions: [], moves: []}, evals: new Map(), plies: [], tricky: new Map(), review: null, reviewBusy: false, reviewCancel: false, pre: null, predLine: '', engineLine: '', hidden: false,
-        anJob: 0, an: {key: '', anKey: '', running: false, done: false, job: 0}, view: null, varText: '', live: null, anInfo: null, anNote: '', curKey: '', curBoard: null, curTurn: null, lastWarn: false, three: null
+        game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
+        review: null, reviewBusy: false, reviewCancel: false, reviewRestart: false, reviewSig: '', reviewEvals: new Map(), trollT: 0,
+        posAt: 0, curFen: '', soundKey: ''
     };
     const sideName = (c) => (c === 'w' ? 'White' : 'Black');
     const keyOf = (board, turn) => board.join('') + turn;
@@ -4159,18 +14543,8 @@
         if (cp === null || cp === undefined) return '';
         return Math.round(winPct(cp)) + '%';
     };
-    /**
-     * The rating Human-Like plays like: mine; but against a stronger opponent it plays 50 below him (me 2000 against 2500: it plays like 2450).
-     * Never below my own rating. With no rating of mine it follows the opponent (50 below him).
-     */
-    function playRating() {
-        const mine = eloNumber(S.rating.me);
-        const o = Number(S.rating.opp);
-        const opp = Number.isFinite(o) && o >= ACC.ELO_MIN ? Math.min(o, ACC.ELO_MAX) : 0;
-        if (opp && opp > mine) return Math.max(mine, Math.min(ACC.ELO_MAX, opp - 50));
-        return mine;
-    }
-    const pickRating = playRating;
+    /** Human-Like rating: a rating set by hand, or (auto) mine read from the page — raised to just below a higher-rated opponent. */
+    const pickRating = () => effectiveElo(S.rating.me, S.rating.opp, settings.rating);
     /** The first moves of a line in short notation (an approximation: "Nf3 Nc6 Bb5"; two pieces that can go to the same square are not told apart). */
     function lineText(board, pv, n) {
         const out = [];
@@ -4189,6 +14563,13 @@
         }
         return out.join(' ');
     }
+    const scoreOfGame = () => {
+        const r = S.result;
+        if (!r) return '';
+        const w = r.winner === 'me' ? S.mine : r.winner === 'opp' ? other(S.mine) : (r.winner === 'w' || r.winner === 'b') ? r.winner : r.winner === 'draw' ? 'd' : null;
+        return w === 'w' ? '1-0' : w === 'b' ? '0-1' : w === 'd' ? '½-½' : '';
+    };
+
     function resultWords(r) {
         const who = r.winner === 'me' ? 'You won' : r.winner === 'opp' ? 'You lost' : r.winner === 'draw' ? 'Draw' : r.winner === 'w' ? 'White won' : r.winner === 'b' ? 'Black won' : 'Game over';
         const how = {checkmate: 'checkmate', resign: r.winner === 'me' ? 'the opponent gave up (resigned)' : r.winner === 'opp' ? 'you resigned' : 'resigned', timeout: 'on time', abandon: 'the game was abandoned', draw: '', over: ''}[r.how] || '';
@@ -4199,32 +14580,28 @@
         const out = [];
         out.push('Reader: ' + (rd ? rd.kind + ', board at the bottom: ' + sideName(rd.bottom) : 'no board') + ' · I am ' + sideName(S.mine) + ' · turn: ' + (S.turn ? sideName(S.turn) : '?') + (S.guessed ? ' (guessed)' : ''));
         out.push(SF_NAME + ': ' + (Engines.sf.note || 'not started yet'));
+        if (Engines.sfFull.state !== 'idle') out.push(SF_FULL_NAME + ': ' + (Engines.sfFull.note || 'not started yet'));
         out.push(PAT_NAME + ': ' + (Engines.pat.note || 'not started yet'));
-        out.push('Analysis engine (' + anName() + '): ' + (settings.anEngine === 'off' ? 'OFF: no boxes for the mid and worst move, no instant icons' : (Engines.an.note || (wantAnalysis() ? 'not started yet' : 'not needed with these settings'))) + (S.anNote ? ' · ' + S.anNote : ''));
-        if (S.anInfo && settings.anEngine !== 'off') out.push('Analysis: quick pass depth ' + (S.anInfo.quickDepth || '?') + ' (' + (S.anInfo.moves || 0) + ' moves rated in ' + (S.anInfo.quickMs || '?') + ' ms) · long analysis: ' + S.anInfo.state + (S.anInfo.deepDepth ? ', depth ' + S.anInfo.deepDepth : '') + ' · max ' + anTimeName(settings.anTime) + ', ' + settings.anLines + ' variation(s)');
-        if (settings.three) out.push('Three moves: ' + (S.three ? S.three.state + (S.three.n ? ' (' + S.three.n + ' legal moves rated)' : '') : 'not yet'));
-        {
-            const n = S.game.moves.length, p = n ? S.plies[n - 1] : null;
-            if (settings.icons && p) out.push('Icon of the last move: ' + REVIEW_LABELS[p.cls] + ' (' + (p.prov ? 'provisional, from the quick pass' : 'final') + ', depth ' + (p.depth || '?') + ', ' + p.loss.toFixed(1) + ' % win chance given away)');
-        }
         if (S.engineLine) out.push('Last search: ' + S.engineLine);
-        out.push('Rating read from the page: me ' + (S.rating.me || '?') + ', opponent ' + (S.rating.opp || '?') + ' → plays like ' + (pickRating() || 'the default') + (settings.rating !== 'auto' ? ' (my rating set by hand)' : '') + (pickRating() && pickRating() > eloNumber(S.rating.me) ? ' (the opponent is stronger: 50 below him)' : ''));
+        const adapt = S.rating.opp && S.rating.me && S.rating.opp > S.rating.me && settings.rating === 'auto' ? ' (opponent adapted)' : '';
+        out.push('Rating read from the page: me ' + (S.rating.me || '?') + ', opponent ' + (S.rating.opp || '?') + ' → plays like ' + (pickRating() || 'the default') + adapt + (settings.rating !== 'auto' ? ' (set by hand)' : ''));
         out.push('Clock: me ' + (S.clocks.me === null ? '?' : S.clocks.me.toFixed(0) + ' s') + ', opponent ' + (S.clocks.opp === null ? '?' : S.clocks.opp.toFixed(0) + ' s') + (lowClock(30) ? ' (low: faster thinking)' : ''));
         out.push('Game: ' + S.game.moves.length + ' moves recorded · ' + (S.result ? 'RESULT: ' + resultWords(S.result).line : 'running'));
         out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like aims at ' + (meter.target ? meter.target.toFixed(0) : ACC.TARGET) + ' %, inside ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
         if (S.pre) out.push('Prediction: ' + (S.pre.text || '…') + (S.pre.res ? ' → my answer is ready' : ' → preparing my answer'));
         const bs = gambits.stats();
-        out.push('Book: ' + bs.lines + ' lines · ' + GAMBIT_NAMES[settings.gambit]);
-        const pol = automove.policy();
-        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : (pol.ask ? 'asks first. ' : 'not allowed. ') + pol.why));
-        for (const l of automove.log.slice(-6)) out.push('  auto: ' + l);
+        out.push('Book: ' + bs.lines + ' lines (' + bs.curated + ' openings + ' + bs.custom + ' custom) · ' + GAMBIT_NAMES[settings.gambit] + (settings.gambit > 0 && settings.gambitName ? ' · opening: ' + settings.gambitName : '') +
+            ' · Troll Gambit: ' + (settings.trollOn ? 'ON' + (settings.trollPick ? ' (custom T:' + settings.trollPick + ')' : (S.trollT > 0 ? ' (T:' + S.trollT + ')' : ' (not in the book)')) : 'OFF'));
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · delay ' + (settings.autoDelay ? (settings.autoDelay / 1000).toFixed(1) + ' s (exact)' : 'none') + ' · device: ' + deviceKind() + ' · site: ' + siteKind());
+        out.push('Game Review: ' + REVIEW_ENGINE_NAMES[settings.reviewEngine] + ' · max time ' + (settings.reviewTime ? settings.reviewTime + ' s' : 'Unlimited (deep)') + ' · ' + settings.reviewVars + ' variation' + (settings.reviewVars === 1 ? '' : 's') + ' · sound: ' + (settings.sound ? 'ON' : 'OFF') + ' · opening: ' + (settings.opening ? 'ON' : 'OFF'));
+        for (const l of automove.log.slice(-14)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
         return out;
     }
 
     function updateDebug() {
         panel.setDebug(debugLines());
-        panel.setRatingLine(S.rating, pickRating(), eloNumber(S.rating.me));
+        panel.setRatingLine(S.rating, pickRating());
         if (S.thinking) {
             const n = Engines.sf.state === 'loading' ? Engines.sf.note : (Engines.pat.state === 'loading' ? Engines.pat.note : '');
             panel.setStatus(S.thinkMsg + (n ? '\n' + n : ''));
@@ -4234,89 +14611,89 @@
 
     function say(text, move, warn) {
         S.thinking = false;
-        if (S.stopNote && Date.now() - S.stopNote.t < 30000) {                      // Auto move turned itself OFF a moment ago: the reason stays under every new message
-            text = (text ? text + '\n' : '') + S.stopNote.text;
-            warn = true;
-        }
         S.lastText = text;
         S.lastMove = move;
-        S.lastWarn = !!warn;
-        panel.setStatus(text + (S.varText ? '\n\n' + S.varText : ''), move, warn);
+        panel.setStatus(text, move, warn);
         updateDebug();
     }
     /** Adds a line about Auto move under the move that is already shown. */
     function sayAuto(line, warn) {
         if (S.lastText && S.lastText.indexOf(line) >= 0) return;
         S.lastText = (S.lastText ? S.lastText + '\n' : '') + line;
-        S.lastWarn = !!warn;
-        panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, warn);
+        panel.setStatus(S.lastText, S.lastMove, warn);
     }
     /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
     const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
-    panel.autoPolicy = () => automove.policy();
-    panel.attest = (yes) => automove.attest(yes);
 
-    // ---------------------------------------------------------------- what the engine said about every position (for the icons, the three moves and the prediction)
-    const goodLines = (lines) => (lines || []).filter((l) => l && (l.cp !== null && l.cp !== undefined || l.mate !== null && l.mate !== undefined));
-    const topFields = (l0, l1, depth) => ({win: winPct(lineScore(l0)), cp: l0.cp, mate: l0.mate, best: l0.move, second: l1 ? winPct(lineScore(l1)) : null, pv: (l0.pv || []).slice(0, 8), depth: l0.depth || depth || 0, over: null});
-    /** A search of the position (any depth): it replaces the top move and the score when it is not much shallower than what is known. Keeps the other parts. */
-    function storeEval(key, lines, depth) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const f = topFields(g[0], g[1], depth);
+    // ---------------------------------------------------------------- small extras: turn sound, copy FEN / PGN
+    let turnAudio = null;
+    /** A short two-tone beep when it becomes your turn ("Turn sound"). */
+    function playTurnSound() {
+        try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return;
+            if (!turnAudio) turnAudio = new AC();
+            if (turnAudio.state === 'suspended') turnAudio.resume();
+            const t0 = turnAudio.currentTime;
+            for (const [freq, at, dur] of [[880, 0, 0.11], [1175, 0.13, 0.16]]) {
+                const o = turnAudio.createOscillator(), g = turnAudio.createGain();
+                o.type = 'sine';
+                o.frequency.value = freq;
+                g.gain.setValueAtTime(0.0001, t0 + at);
+                g.gain.exponentialRampToValueAtTime(0.16, t0 + at + 0.01);
+                g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + dur);
+                o.connect(g);
+                g.connect(turnAudio.destination);
+                o.start(t0 + at);
+                o.stop(t0 + at + dur + 0.02);
+            }
+        } catch (e) { /* no sound is possible on this page */ }
+    }
+    /** Copies text; falls back to a hidden textarea when the clipboard API is blocked. */
+    function copyTextToClipboard(text) {
+        return new Promise((resolve) => {
+            const fallback = () => {
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = text;
+                    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+                    (document.body || document.documentElement).appendChild(ta);
+                    ta.select();
+                    const ok = document.execCommand('copy');
+                    ta.remove();
+                    resolve(!!ok);
+                } catch (e) { resolve(false); }
+            };
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(() => resolve(true), fallback);
+                    return;
+                }
+            } catch (e) { /* use the fallback */ }
+            fallback();
+        });
+    }
+
+    // ---------------------------------------------------------------- what the engine said about every position (for the icons, the review and the prediction)
+    function storeEval(key, lines, depth, src) {
+        if (!lines || !lines.length) return S.evals.get(key) || null;
+        const l0 = lines[0], l1 = lines[1];
+        if (l0.cp === null && l0.mate === null) return S.evals.get(key) || null;
+        const spread = l1 ? Math.max(0, winPct(lineScore(l0)) - winPct(lineScore(l1))) : null;
+        const ev = {win: winPct(lineScore(l0)), cp: l0.cp, mate: l0.mate, best: l0.move, second: l1 ? winPct(lineScore(l1)) : null, spread, pv: (l0.pv || []).slice(0, 8), depth: l0.depth || depth || 0, over: null, src: src || ''};
         const old = S.evals.get(key);
-        if (!old || old.over || f.depth >= old.depth - 3) S.evals.set(key, Object.assign({}, old && !old.over ? old : {}, f));
+        if (!old || old.over || ev.depth >= old.depth - 3) S.evals.set(key, ev);
         return S.evals.get(key);
     }
-    /** The quick pass over every legal move: how good each one is (for the three boxes and the icon of the move that is played next). */
-    function storeQuick(key, lines, depth) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const moves = new Map();
-        for (const l of g) if (!moves.has(l.move)) moves.set(l.move, {win: winPct(lineScore(l)), cp: l.cp, mate: l.mate});
-        const q = {moves, quickTop: winPct(lineScore(g[0])), quickBest: g[0].move, quickDepth: g[0].depth || depth || 0};
-        const old = S.evals.get(key);
-        const base = old && !old.over ? old : null;
-        const f = !base || q.quickDepth >= base.depth ? topFields(g[0], g[1], depth) : {};
-        S.evals.set(key, Object.assign({}, base || {}, f, q));
-        return S.evals.get(key);
-    }
-    /** The long analysis of the analysis settings (max time, variations): the deepest score, and the lines that are shown. */
-    function storeDeep(key, lines, depth, anKey) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const old = S.evals.get(key) || {};
-        const f = topFields(g[0], g[1], depth);
-        const keep = old.over ? {} : old;
-        const ev = Object.assign({}, keep, (!keep.depth || f.depth >= keep.depth - 1) ? f : {}, {lines: g.slice(0, 5).map((l) => ({move: l.move, pv: l.pv || [l.move], cp: l.cp, mate: l.mate, depth: l.depth || depth || 0})), deepKey: anKey, deepDepth: f.depth});
-        S.evals.set(key, ev);
-        return ev;
-    }
-    /** The rating of move i of the recorded game, from what the engine said about both positions. Provisional while only the quick pass knows the move. */
+    /** The rating of move i of the recorded game (needs the engine's opinion of both positions). */
     function classifyPly(i) {
         const g = S.game;
         if (i < 0 || i >= g.moves.length) return null;
         const p0 = g.positions[i], p1 = g.positions[i + 1];
         const e0 = S.evals.get(keyOf(p0.board, p0.turn)), e1 = S.evals.get(keyOf(p1.board, p1.turn));
-        if (!e0 || e0.over) return null;
+        if (!e0 || !e1 || e0.over) return null;
         const mover = p0.turn, played = g.moves[i];
-        let winBefore, winAfter, best, second, prov = false, depth = 0;
-        if (e1 && (e1.over || e1.depth >= 10 || !(e0.moves && e0.moves.has(played)))) {                // the position after the move was searched: the usual way
-            winBefore = e0.win;
-            winAfter = e1.over ? (e1.over === 'mate' ? 100 : 50) : 100 - e1.win;
-            best = e0.best;
-            second = e0.second;
-            depth = e1.over ? e0.depth : Math.min(e0.depth, e1.depth);
-        } else if (e0.moves && e0.moves.has(played)) {                                                  // not yet: the quick pass already rated every legal move, so the icon is there at once
-            winBefore = e0.quickTop;
-            winAfter = e0.moves.get(played).win;
-            best = e0.quickBest;
-            second = null;
-            prov = true;
-            depth = e0.quickDepth;
-        } else {
-            return null;
-        }
+        const winBefore = e0.win, winAfter = e1.over ? (e1.over === 'mate' ? 100 : 50) : 100 - e1.win;
         let sacrifice = false;
         const p2 = g.positions[i + 2];
         if (p2) {
@@ -4325,88 +14702,73 @@
             sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
         }
         const loss = Math.max(0, winBefore - winAfter);
-        let cls = classifyMove({winBefore, winAfter, playedIsBest: best === played, secondWin: second, sacrifice});
+        let cls = classifyMove({winBefore, winAfter, playedIsBest: e0.best === played, secondWin: e0.second, sacrifice, afterSpread: e1 && !e1.over ? e1.spread : null});
         if (loss <= 8 && gambits.isBook(p1.board, p1.turn) && i < 24) cls = 'book';
-        if (!prov && (cls === 'good' || cls === 'inaccuracy') && e1 && !e1.over) cls = trickyCheck(i, cls, e1, winAfter);
         const accuracy = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
-        const old = S.plies[i];
-        if (old && !old.prov && prov) return old;                                                       // a final rating is never replaced by a provisional one
-        return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate, prov, depth});
-    }
-    /** The win chance gap between the opponent's best and second best reply (percent points), from the quick pass or from a search with two lines. */
-    function replyGap(e) {
-        if (e.moves && e.moves.size > 1) {
-            const w = [...e.moves.values()].map((x) => x.win).sort((a, b) => b - a);
-            return w[0] - w[1];
-        }
-        return e.second !== null && e.second !== undefined ? e.win - e.second : null;
-    }
-    /**
-     * Is this good or inaccurate move Tricky (see isTricky)? The cheap tests are made here at once; the threat test (what would the mover do if the opponent passed?)
-     * needs one short search by the analysis engine, which runs in the background and upgrades the icon when it is done.
-     */
-    function trickyCheck(i, cls, e1, winAfter) {
-        const g = S.game, p0 = g.positions[i], p1 = g.positions[i + 1], p2 = g.positions[i + 2], played = g.moves[i], mover = p0.turn;
-        const retreat = isRetreat(p0.board, played, mover);
-        const recapture = i > 0 && isRecapture(g.positions[i - 1].board, g.moves[i - 1], p0.board, played);
-        const gap = replyGap(e1);
-        if (retreat || recapture || gap === null || gap < 10) return cls;
-        let giveAway = false;
-        if (p2) {
-            const opp = other(mover);
-            giveAway = (materialOf(p0.board, mover) - materialOf(p0.board, opp)) - (materialOf(p2.board, mover) - materialOf(p2.board, opp)) >= 2;
-        }
-        let rec = S.tricky.get(i);
-        if (!rec && !giveAway && !givesCheck(p0.board, played) && settings.icons) {
-            rec = {state: 'pending', threat: null};
-            S.tricky.set(i, rec);
-            trickyThreat(i, rec, g, p1.fen, mover, winAfter);
-        }
-        const threat = rec && rec.state === 'done' ? rec.threat : null;
-        return isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot: gap}) ? 'tricky' : cls;
-    }
-    /** One short search of the position after the move with the mover to move again: how much would he gain if the opponent passed? */
-    async function trickyThreat(i, rec, g, fenAfter, mover, winAfter) {
-        const gone = () => S.game !== g || S.closed;
-        try {
-            const eng = Engines.an.state === 'ready' ? Engines.an.engine : null;
-            const nf = nullThreatFen(fenAfter, mover);
-            if (!eng || !nf) { rec.state = 'failed'; return; }
-            const r = await eng.analyze({fen: nf, movetime: 300, multipv: 1, cancelled: gone});
-            if (gone()) return;
-            const l0 = r && r.lines && r.lines[0];
-            if (!l0 || (r.depth || 0) < 8) { rec.state = 'failed'; return; }          // a search that was stopped early says nothing
-            rec.threat = winPct(lineScore(l0)) - winAfter;
-            rec.state = 'done';
-            classifyPly(i);
-            refreshBadge();
-            updateDebug();
-        } catch (e) {
-            rec.state = 'failed';
-        }
+        return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best: e0.best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate});
     }
     function classifyLatest() {
         const n = S.game.moves.length;
         classifyPly(n - 2);
         classifyPly(n - 1);
     }
+    /**
+     * Fast move icon (Task 1): the badge of the move that was just played is worked out with a very short search (about a quarter of
+     * a second in total) instead of waiting for the full think of the main analysis. Missing evaluations only: what is already known
+     * at a usable depth is reused. The answer is drawn as soon as the short search is back.
+     */
+    async function fastRate() {
+        if (!settings.review || !settings.enabled || S.hidden) return;
+        const n = S.game.moves.length;
+        if (n < 1) return;
+        const i = n - 1;
+        if (S.plies[i]) return;                                                    // already rated from an earlier search
+        const p0 = S.game.positions[i], p1 = S.game.positions[i + 1];
+        if (!p0 || !p1) return;
+        const token = S.rateToken = (S.rateToken || 0) + 1;
+        const getEv = async (pos, mpv, ms) => {
+            const key = keyOf(pos.board, pos.turn);
+            const hit = S.evals.get(key);
+            if (hit && (hit.depth >= 6 || hit.over)) return hit;
+            try {
+                const r = await runEngines(['sf'], {fen: pos.fen, movetime: ms, multipv: mpv, cancelled: () => token !== S.rateToken || S.closed}, [], null);
+                if (token !== S.rateToken || S.closed) return null;
+                return storeEval(key, r.res.lines, r.res.depth, r.kind);
+            } catch (e) { return null; }
+        };
+        // the position before the move is usually known already; the one after it gets the short look (2 lines are enough for Tricky)
+        await getEv(p0, 2, 90);
+        if (token !== S.rateToken || S.closed) return;
+        await getEv(p1, 2, 70);
+        if (token !== S.rateToken || S.closed) return;
+        classifyLatest();
+        refreshBadge();
+        updateDebug();
+    }
     /** The icon of the move that was just played goes next to the piece (top right corner of the square it stands on). */
     function refreshBadge() {
         const rd = S.lastRd, n = S.game.moves.length;
-        if (!rd || !n || !settings.icons || !settings.enabled || S.hidden) return;
+        if (!rd) { if (overlay.badgeShown()) overlay.clear(); return; }
+        if (!n || !settings.review || !settings.enabled || S.hidden) {                  // the icon is switched off: take the old one off the board
+            if (overlay.badgeShown()) overlay.setBadges(rd.el, rd.flipped, []);
+            return;
+        }
         const p = S.plies[n - 1];
         const mv = p ? parseUci(p.move) : null;
-        overlay.setBadges(rd.el, rd.flipped, p && mv ? [{sq: mv.to, cls: p.cls, prov: p.prov}] : []);
+        overlay.setBadges(rd.el, rd.flipped, p && mv ? [{sq: mv.to, cls: p.cls}] : []);
     }
-    /** Remembers the position as part of the game that is being played (the icons need the moves). */
+    /** Remembers the position as part of the game that is being played (the Game Review button reviews it). */
     function recordPosition(rd, obs) {
         const g = S.game, cur = {fen: obs.fen, board: rd.board.slice(), turn: obs.turn};
         if (sameBoard(rd.board, START_BOARD)) {                                  // a new game
             S.game = {positions: [cur], moves: []};
             S.plies = [];
-            S.tricky = new Map();
             S.evals.clear();
-            forgetReview();
+            S.reviewEvals.clear();
+            S.review = null;
+            S.reviewCancel = true;
+            S.reviewRestart = false;
+            panel.hideReview();
             return;
         }
         const last = g.positions[g.positions.length - 1];
@@ -4430,15 +14792,13 @@
         } else {                                                                 // a jump: another game, two moves at once. Start again from here.
             S.game = {positions: [cur], moves: []};
             S.plies = [];
-            S.tricky = new Map();
-            forgetReview();
+            S.evals.clear();
+            S.reviewEvals.clear();
+            S.review = null;
+            S.reviewCancel = true;
+            S.reviewRestart = false;
+            panel.hideReview();
         }
-    }
-    /** A review belongs to one game: a new game (or a jump to another one) closes it. */
-    function forgetReview() {
-        S.review = null;
-        S.reviewCancel = true;
-        panel.hideReview();
     }
 
     // ---------------------------------------------------------------- the end of the game
@@ -4449,11 +14809,12 @@
         S.job++;
         stopAll();
         S.pre = null;
-        S.view = null;
+        S.trollT = 0;
         overlay.clear();
         blocker.clear();
+        panel.setTrollBox(null);
         const w = resultWords(r);
-        say('GAME OVER: ' + w.line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
+        say('GAME OVER: ' + w.line + '.\n' + (S.game.moves.length >= 2 ? 'Tap "Game Review" to review it.' : ''));
     }
     function mateResult(turn, kind, rd) {
         const sig = rd ? rd.board.join('') : '';
@@ -4514,18 +14875,13 @@
     }
 
     /**
-     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the page is
-     * still one where Auto move is allowed and that the board is still the same, then plays the move and checks that the board really
-     * changed. One try for each position; never two moves at the same time.
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board
+     * is still the same, then plays the move and checks that the board really changed. One try for each position; never two moves at
+     * the same time.
      */
     function maybeAutoMove(my, sig, ctx, res, mv, obs) {
         if (!settings.automove || !settings.enabled || S.closed) return;
         if (obs.turn !== S.mine) return;                                                       // never for the opponent's turn
-        const pol = automove.policy();
-        if (!pol.ok) {
-            stopAuto('Auto move turned itself OFF: ' + pol.why);
-            return;
-        }
         if (S.guessed) {
             sayAuto('Auto move waits: I am not sure whose turn it is. Set "My piece" to White or Black.', true);
             return;
@@ -4535,8 +14891,12 @@
         if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
         const fast = lowClock(20);
-        const wait = fast ? 80 : settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
-        sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
+        const delayMs = Math.max(0, Number(settings.autoDelay) || 0);
+        // The chosen delay is the exact time from when the new position appeared: no extra random wait and nothing added for
+        // Human-Like or low clock. The search was fitted inside it (autoThinkBudget), so what is left is what we wait here.
+        const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
+        const wait = fast ? Math.min(delayMs, 80) : autoWaitMs(delayMs, elapsed);
+        sayAuto(wait > 0 ? 'Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…' : 'Auto move: playing now…');
         setTimeout(async () => {
             if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
             let rd = null;
@@ -4556,9 +14916,7 @@
             }
             S.autoBusy = false;
             if (S.closed) return;
-            if (r.refused) {
-                stopAuto('Auto move turned itself OFF. ' + r.reason);
-            } else if (r.ok) {
+            if (r.ok) {
                 // the page usually showed the new position already ("Waiting for the opponent"): the line is added under that text
                 const line = 'Auto move: played (' + r.how + ').';
                 S.autoNote = {t: Date.now(), text: line};
@@ -4570,232 +14928,72 @@
             updateDebug();
         }, wait);
     }
-    /** Turns Auto move OFF (the page is not one where it may play) and says why. */
-    function stopAuto(text) {
-        if (settings.automove) save('automove', false);
-        S.stopNote = {t: Date.now(), text};
-        S.job++;
-        S.actedSig = '';
-        S.forceAgain = true;
-        panel.refresh();
-        panel.setStatus(text, null, true);
-    }
 
     // ---------------------------------------------------------------- my turn
-    const makeCtx = (fen, board, turn, cancelled, onInfo) => ({
-        fen, board: board.slice(), turn, seen, meter, cancelled, onInfo,
-        opts: {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, troll: settings.troll, timeLeft: clockMe()}
-    });
+    const makeCtx = (fen, board, turn, cancelled, onInfo, extraOpts) => {
+        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, trollOn: settings.trollOn, trollPick: settings.trollPick, three: settings.three, timeLeft: clockMe(), autoGuard: 0};
+        if (extraOpts) Object.assign(opts, extraOpts);
+        return {fen, board: board.slice(), turn, seen, meter, cancelled, onInfo, opts};
+    };
     const moveObj = (mv, kind, label, sub) => ({from: mv.from, to: mv.to, kind, label, sub});
-    /** The squares that stay free while "Block other squares" is on: the two squares of a move (and the whole file when a pawn promotes). */
-    function blockAllow(board, mv) {
-        const allow = [mv.from, mv.to];
-        const pc = board[mv.from];
-        if ((pc === 'P' || pc === 'p') && (rankOf(mv.to) === 7 || rankOf(mv.to) === 0)) for (let r = 0; r < 8; r++) allow.push(idx(fileOf(mv.to), r));
+    /** The squares that stay free while "Block other squares" is on: the squares of every shown move (best, mid and worst), plus the
+     *  whole file of a promoting pawn. */
+    function blockAllow(board, ucis) {
+        const allow = [];
+        for (const uci of ucis || []) {
+            const mv = parseUci(uci);
+            if (!mv) continue;
+            allow.push(mv.from, mv.to);
+            const pc = board[mv.from];
+            if (uci.length > 4 || ((pc === 'P' || pc === 'p') && (rankOf(mv.to) === 7 || rankOf(mv.to) === 0))) for (let r = 0; r < 8; r++) allow.push(idx(fileOf(mv.to), r));
+        }
         return allow;
     }
-    /** Every square of every move that is shown stays free; all other squares are blocked (only for my own turn, and never when the turn is only guessed). */
-    function applyBlocker(rd, board, list) {
-        const v = S.view;
-        if (settings.block > 0 && settings.enabled && v && v.mine && !S.guessed && !S.hidden && !S.result && list.length) {
-            const allow = new Set();
-            for (const m of list) for (const sq of blockAllow(board, m)) allow.add(sq);
-            blocker.show(rd.el, rd.flipped, Array.from(allow), settings.block, v.sig);
-        } else if (blocker.active()) {
-            blocker.clear();
-        }
+    function applyBlocker(cur, board, ucis) {
+        if (settings.block > 0 && settings.enabled && !S.guessed && !S.hidden && !S.result && ucis && ucis.length) blocker.show(cur.el, cur.flipped, blockAllow(board, ucis), settings.block, board.join(''));
+        else if (blocker.active()) blocker.clear();
     }
 
-    const sortedMoves = (map) => Array.from(map.entries()).sort((x, y) => y[1].win - x[1].win || (y[1].cp || 0) - (x[1].cp || 0));
     /**
-     * Draws what is known about the position of my turn: the best move (blue; the move the helper recommends), a middle move (yellow) and the
-     * worst move (red), all from the same quick pass over every legal move, so that their percentages and accuracies can be compared.
+     * The middle and the worst move of the position: taken from the lines the main search has already returned (with Best / Mid /
+     * Worst boxes ON that search asks for every legal move), so all three boxes are drawn together with the best move.
      */
-    function renderMoves() {
-        const v = S.view, rd = S.lastRd;
-        if (!v || !rd || rd.board.join('') !== v.sig || S.hidden || !settings.enabled || S.result) return;
-        const ev = S.evals.get(v.key);
-        const map = ev && ev.moves ? ev.moves : null;
-        const best = v.decide ? v.decide.move : (ev && ev.quickBest) || null;
-        const bm = best ? parseUci(best) : null;
-        if (!bm) return;
-        const top = ev && ev.quickTop !== undefined ? ev.quickTop : null;
-        const accOf = (win) => (top === null ? '' : 'acc ' + Math.round(moveAccuracy(Math.max(0, top - win))));
-        const be = map ? map.get(best) : null;
-        let label = '', sub = '';
-        if (be) {
-            label = winLabel(be.cp, be.mate);
-            sub = accOf(be.win);
-        } else if (v.decide) {
-            label = winLabel(v.decide.cp, v.decide.mate);
-            sub = v.decide.accuracy !== null && v.decide.accuracy !== undefined ? 'acc ' + Math.round(v.decide.accuracy) : (v.decide.kind === 'gambit' ? 'book' : 'best');
+    function rankMoves(lines, bestMove) {
+        const valid = (lines || []).filter((l) => l && l.move && (l.cp !== null || l.mate !== null));
+        if (valid.length < 2) return [];
+        const topWin = winPct(lineScore(valid[0]));
+        const sub = (l) => 'acc ' + Math.round(moveAccuracy(Math.max(0, topWin - winPct(lineScore(l)))));
+        const worst = valid[valid.length - 1];
+        const midIdx = Math.floor(valid.length / 2);
+        let mid = valid[midIdx];
+        if (mid.move === worst.move || mid.move === bestMove) mid = valid.find((l, i) => i > 0 && i < valid.length - 1 && l.move !== bestMove && l.move !== worst.move && i >= midIdx - 1) || null;
+        const out = [];
+        if (mid && mid.move !== bestMove) {
+            const m = parseUci(mid.move);
+            if (m) out.push({uci: mid.move, obj: moveObj(m, 'mid', winLabel(mid.cp, mid.mate), sub(mid))});
         }
-        const list = [moveObj(bm, 'best', label, sub)];
-        S.three = {state: 'off', n: map ? map.size : 0};
-        if (settings.three && map && map.size >= 2) {
-            const rest = sortedMoves(map).filter((e) => e[0] !== best);
-            if (rest.length) {
-                const w = rest[rest.length - 1];
-                const midI = Math.floor((rest.length - 1) / 2);
-                const m = rest.length >= 2 ? rest[midI] : null;
-                if (m && m[0] !== w[0]) {
-                    const mm = parseUci(m[0]);
-                    if (mm) list.push(moveObj(mm, 'mid', winLabel(m[1].cp, m[1].mate), accOf(m[1].win)));
-                }
-                const wm = parseUci(w[0]);
-                if (wm) list.push(moveObj(wm, 'worst', winLabel(w[1].cp, w[1].mate), accOf(w[1].win)));
-            }
-            S.three = {state: list.length >= 3 ? 'shown' : 'few', n: map.size};
-        } else if (settings.three) {
-            S.three = {state: !wantAnalysis() ? 'no analysis' : 'waiting', n: 0};
+        if (worst.move !== bestMove) {
+            const m = parseUci(worst.move);
+            if (m) out.push({uci: worst.move, obj: moveObj(m, 'worst', winLabel(worst.cp, worst.mate), sub(worst))});
         }
-        overlay.show(rd.el, rd.flipped, list);
-        refreshBadge();
-        applyBlocker(rd, v.board, list);
+        return out;
     }
 
-    // ---------------------------------------------------------------- the analysis engine: a quick look at every legal move, then the long analysis of the settings
-    const QUICK_MS = 350;
-    const REVIEW_MS = 1000, REVIEW_NULL_MS = 400;                 // the Analysis game: about 1 s per position, 0.4 s for the Tricky check
-    const anKeyOf = () => settings.anEngine + ':' + settings.anTime + ':' + settings.anLines;
-    const anName = () => (settings.anEngine === 'full' ? 'Stockfish 19 (95 MB)' : 'Stockfish 19 Lite');
-    const wantAnalysis = () => settings.enabled && !S.reviewBusy && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
-    function abortAnalysis() {
-        const e = Engines.an.engine;
-        if (e && e.abort) e.abort();
-    }
-    /** The lines of the long analysis as text, white's point of view like chess.com: "1) +0.45  e4 e5 Nf3". */
-    function variationsBlock() {
-        const key = S.curKey;
-        if (!settings.lineShown || !key || !S.curBoard || !S.curTurn || settings.anEngine === 'off') return '';
-        const live = S.live && S.live.key === key ? S.live : null;
-        const ev = S.evals.get(key);
-        const lines = live ? live.lines : (ev && ev.lines);
-        if (!lines || !lines.length) return '';
-        const sign = S.curTurn === 'w' ? 1 : -1;
-        const rows = lines.slice(0, settings.anLines).map((l, i) => {
-            const sc = l.mate !== null && l.mate !== undefined ? (l.mate * sign > 0 ? 'M' + Math.abs(l.mate) : '-M' + Math.abs(l.mate)) : ((l.cp * sign >= 0 ? '+' : '') + (l.cp * sign / 100).toFixed(2));
-            return (i + 1) + ') ' + sc + '  ' + lineText(S.curBoard, l.pv, 6);
-        });
-        const depth = live ? live.depth : (ev && ev.deepDepth) || 0;
-        return anName() + ' · depth ' + depth + (live && live.running ? ' · analysing…' : '') + ' · ' + settings.anLines + ' variation' + (settings.anLines > 1 ? 's' : '') + ' · max ' + anTimeName(settings.anTime) + '\n' + rows.join('\n');
-    }
-    function refreshStatus() {
-        if (S.thinking || !S.lastText) return;
-        if (S.lastRd && S.curBoard && S.lastRd.board.join('') !== S.curBoard.join('')) return;     // the page shows another position than the text is about: the old text is not shown again
-        panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, S.lastWarn);
-    }
-    let varTimer = 0;
-    function updateVariations() {
-        if (varTimer) return;
-        varTimer = setTimeout(() => {                                                        // at most a few times a second
-            varTimer = 0;
-            const txt = variationsBlock();
-            if (txt !== S.varText) {
-                S.varText = txt;
-                refreshStatus();
-            }
-        }, 250);
-    }
-    function afterQuick(key) {
-        classifyLatest();
-        refreshBadge();
-        if (S.view && S.view.key === key) renderMoves();
-        updateVariations();
-        updateDebug();
-    }
-    function afterDeep(key) {
-        classifyLatest();
-        refreshBadge();
-        updateVariations();
-        updateDebug();
-    }
-    function startAnalysis(rd, obs) {
-        const key = keyOf(rd.board, obs.turn), an = S.an;
-        if (!wantAnalysis()) {
-            S.anJob++;
-            abortAnalysis();
-            an.key = key;
-            an.running = false;
+    /** The top box "T:N": a typed custom move number (T:1..T:10000) when one is chosen, else the move number where the Troll
+     *  Gambit starts from the position on the page (live, worked out again on every move). */
+    function updateTrollBox(rd, turn) {
+        const pick = Math.max(0, Number(settings.trollPick) || 0);
+        if (settings.trollOn && pick > 0) {
+            S.trollT = pick;
+            panel.setTrollBox('T:' + pick);
             return;
         }
-        const anKey = anKeyOf();
-        if (an.key === key && an.anKey === anKey && (an.running || an.done)) return;       // the same position and the same settings: it is already being looked at
-        S.anJob++;
-        abortAnalysis();
-        const aj = S.anJob;
-        Object.assign(an, {key, anKey, running: true, done: false, job: aj});
-        runAnalysis(rd.board.slice(), obs.fen, obs.turn, key, anKey, aj).catch((e) => {
-            S.anNote = 'analysis: ' + errText(e);
-        }).then(() => {
-            if (an.job === aj) {
-                an.running = false;
-                an.done = true;
-            }
-            updateDebug();
-        });
-    }
-    async function runAnalysis(board, fen, turn, key, anKey, aj) {
-        const cancelled = () => aj !== S.anJob || S.closed;
-        let eng;
-        try {
-            eng = await Engines.analysis(settings.anEngine);
-        } catch (e) {
-            if (cancelled()) return;
-            S.anNote = anName() + ' could not start: ' + errText(e);
-            if (settings.anEngine === 'full') {                                                  // the big build is not reachable: the small one does the work
-                save('anEngine', 'lite');
-                panel.refresh();
-                say((S.lastText ? S.lastText + '\n' : '') + 'The 95 MB Stockfish 19 could not be loaded (' + errText(e) + '). The analysis uses Stockfish 19 Lite instead.', S.lastMove, true);
-                S.an.key = '';
-                if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
-            }
-            return;
+        let t = 0;
+        if (settings.trollOn && rd && turn) {
+            try { t = gambits.trollStartMove(rd.board, turn, S.mine); } catch (e) { t = 0; }
         }
-        if (!eng || cancelled()) return;
-        S.anNote = '';
-        let ev = S.evals.get(key);
-        if (!(ev && ev.moves)) {
-            let r;
-            try {
-                r = await eng.analyze({fen, movetime: lowClock(8) ? 200 : (settings.thinkLevel === 0 ? 250 : QUICK_MS), multipv: 128, cancelled});
-            } catch (e) {
-                if (!(e && e.cancelled)) S.anNote = 'quick pass: ' + errText(e);
-                return;
-            }
-            if (r.none) {                                                                         // no legal move: the game is over here
-                S.evals.set(key, {over: kingAttacked(board, turn) ? 'mate' : 'stalemate', win: 0, depth: 99, best: null, second: null, pv: [], moves: null});
-                if (!cancelled()) afterQuick(key);
-                return;
-            }
-            ev = storeQuick(key, r.lines, r.depth);
-            S.anInfo = {quickDepth: r.depth, quickMs: r.ms, moves: ev && ev.moves ? ev.moves.size : 0, deepDepth: 0, state: 'quick done'};
-            if (!cancelled()) afterQuick(key);
-        }
-        if (cancelled() || !ev || lowClock(15)) return;
-        if (ev.deepKey === anKey) return;                                                         // the same long analysis was done before for this position
-        const ms = settings.anTime ? settings.anTime * 1000 : 600000;                              // unlimited: until the position changes
-        S.anInfo = Object.assign(S.anInfo || {}, {state: 'analysing'});
-        let r2;
-        try {
-            r2 = await eng.analyze({
-                fen, movetime: ms, multipv: settings.anLines, cancelled,
-                onLines: (lines, info) => {
-                    if (cancelled()) return;
-                    S.live = {key, lines: goodLines(lines).map((l) => ({move: l.move, pv: l.pv || [l.move], cp: l.cp, mate: l.mate, depth: l.depth})), depth: info.depth, running: true};
-                    if (S.anInfo) S.anInfo.deepDepth = info.depth;
-                    updateVariations();
-                }
-            });
-        } catch (e) {
-            if (!(e && e.cancelled)) S.anNote = 'analysis: ' + errText(e);
-            return;
-        }
-        const stopped = cancelled();                                                              // the position changed (or the page closed) before the time was over
-        const ev2 = storeDeep(key, r2.lines, r2.depth, stopped ? 'partial' : anKey);              // what was found is kept: it improves the rating of the move that was just played
-        if (S.live && S.live.key === key) S.live = null;
-        S.anInfo = Object.assign(S.anInfo || {}, {deepDepth: r2.depth, deepMs: r2.ms, state: stopped ? 'stopped by the next position' : 'finished'});
-        if (ev2 && !S.closed) afterDeep(key);
+        S.trollT = t;
+        panel.setTrollBox(settings.trollOn && t > 0 ? 'T:' + t : null);
     }
 
     function analyze(rd, obs) {
@@ -4803,7 +15001,6 @@
         S.autoNote = null;
         const key = keyOf(rd.board, obs.turn);
         const sig = rd.board.join('');
-        S.view = {sig, key, board: rd.board.slice(), turn: obs.turn, mine: obs.turn === S.mine, decide: null};
         const hit = S.pre && S.pre.key === key ? S.pre : null;                    // the opponent played what I expected: my answer is (nearly) ready
         if (!hit) {
             if (S.pre) S.pre.dead = true;
@@ -4813,14 +15010,13 @@
         S.thinking = true;
         S.thinkMsg = hit ? 'Prediction was right: my answer is ready…' : 'Thinking…';
         panel.setStatus(S.thinkMsg);
+        const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
+        const autoGuard = settings.automove && obs.turn === S.mine && !obs.turnGuessed && settings.autoDelay > 0 ? autoThinkBudget(settings.autoDelay, elapsed) : 0;
         const ctx = makeCtx(obs.fen, rd.board, obs.turn, () => my !== S.job, (i) => {
             if (my !== S.job || !S.thinking) return;
             S.thinkMsg = 'Thinking… depth ' + i.depth + (i.nodes ? ' · ' + fmtNum(i.nodes) + ' nodes' : '') + (i.ms ? ' · ' + (i.ms / 1000).toFixed(1) + ' s' : '');
             panel.setStatus(S.thinkMsg);
-        });
-        // the boxes do not wait for the long think: as soon as the quick pass has rated the legal moves they are drawn (the best move is provisional until the engine answers)
-        const known = S.evals.get(key);
-        if (known && known.moves) renderMoves();
+        }, {autoGuard});
         const got = hit ? hit.promise.then((r) => r || decide(ctx)) : decide(ctx);
         got.then((res) => {
             if (my !== S.job || S.closed) return;
@@ -4836,17 +15032,27 @@
                 return;
             }
             if (hit) S.pre = null;
-            if (res.lines) storeEval(key, res.lines, res.info && res.info.depth);
+            if (res.lines) storeEval(key, res.lines, res.info && res.info.depth, res.info && res.info.kind);
             classifyLatest();
-            if (S.view && S.view.key === key) S.view.decide = {move: res.move, cp: res.cp, mate: res.mate, accuracy: res.accuracy, kind: res.kind};
-            renderMoves();
+            const cur = S.lastRd;
+            const bestObj = {obj: moveObj(mv, 'best', winLabel(res.cp, res.mate), res.accuracy !== null && res.accuracy !== undefined ? 'acc ' + Math.round(res.accuracy) : (res.kind === 'gambit' ? 'book' : 'best')), sig, board: ctx.board};
+            // Best / Mid / Worst from the same search: the three boxes (and the squares left free by "Block other squares") are
+            // drawn together with the best move, never a moment later.
+            const ranks = settings.three && !lowClock(30) ? rankMoves(res.lines, res.move) : [];
+            const shown = [bestObj.obj].concat(ranks.map((r) => r.obj));
+            const shownUcis = [res.move].concat(ranks.map((r) => r.uci));
+            if (cur && cur.board.join('') === sig) {
+                overlay.show(cur.el, cur.flipped, shown);
+                applyBlocker(cur, ctx.board, shownUcis);
+                refreshBadge();
+            }
             S.expectBoard = applyUci(ctx.board, res.move);
             S.expectAcc = res.accuracy;
             S.engineLine = engineText(res.info) + (hit ? ' (prepared while the opponent was thinking)' : '');
             const evalLine = evalText(res.cp, res.mate, obs.turn);
-            say([res.note, evalLine, S.engineLine ? 'Engine: ' + S.engineLine : (res.engine ? 'Engine: ' + res.engine : '')].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv),
+            const lineLine = settings.lineShown && res.pv && res.pv.length > 1 ? 'Line: ' + lineText(ctx.board, res.pv, 6) : '';
+            say([res.note, evalLine, S.engineLine ? 'Engine: ' + S.engineLine : (res.engine ? 'Engine: ' + res.engine : ''), lineLine].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv),
                 !!(res.info && res.info.kind === 'cloud'));
-            updateVariations();
             maybeAutoMove(my, sig, ctx, res, mv, obs);
         }).catch((e) => {
             if (my !== S.job || S.closed || (e && e.cancelled)) return;
@@ -4858,7 +15064,7 @@
     async function watch(rd, obs) {
         const my = S.job;
         const key = keyOf(rd.board, obs.turn);
-        if (!settings.enabled || S.guessed || lowClock(15) || (!settings.predict && !settings.icons)) return;
+        if (!settings.enabled || S.guessed || lowClock(15) || (!settings.predict && !settings.review)) return;
         let ev = S.evals.get(key);
         if (!ev || ev.over || ev.depth < 10) {
             const T = Math.max(250, Math.min(1000, Math.round(thinkTime(THINK_MS[settings.thinkLevel], clockMe()) * 0.4)));
@@ -4870,7 +15076,7 @@
                 return;
             }
             if (my !== S.job || S.closed) return;
-            ev = storeEval(key, r.res.lines, r.res.depth);
+            ev = storeEval(key, r.res.lines, r.res.depth, r.kind);
             classifyLatest();
             refreshBadge();
         }
@@ -4886,25 +15092,25 @@
         S.pre = pre;
         const pctx = makeCtx(pf.fen, pf.board, next, () => pre.dead, null);
         pre.promise = decide(pctx).then((res) => {
-            if (res && res.lines && !pre.dead) storeEval(pkey, res.lines, res.info && res.info.depth);
+            if (res && res.lines && !pre.dead) storeEval(pkey, res.lines, res.info && res.info.depth, res.info && res.info.kind);
             pre.res = res;
             if (S.pre === pre && my === S.job) updateDebug();
             return res;
         }).catch(() => null);
         if (my === S.job) say(S.lastText || '', S.lastMove);
         S.predLine = 'Prediction: the opponent probably plays ' + pre.text.replace(/^Move the /, '') + '. My answer is being prepared in advance.';
-        if (my === S.job) say(waitText(obs));
+        if (my === S.job) panel.setStatus(waitText(obs), null, false);
     }
     const waitText = (obs) => 'Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') +
         (S.predLine && S.pre ? '\n' + S.predLine : '') + autoNoteText();
 
-    function onPosition(rd, fresh) {
+    async function onPosition(rd, fresh) {
         overlay.clear();
         S.job++;
-        S.view = null;
+        stopAll();                                                      // an old search (e.g. the Best/Mid/Worst pass) must not hold the engine while the move icon is rated
         const obs = tracker.observe(rd.board, rd.last, rd.bottom);
         S.mine = settings.side === 'auto' ? rd.bottom : settings.side;
-        if (!obs) {                                                  // a piece in the air, or a page that is changing: the blocked squares stay as they are
+        if (!obs) {
             S.turn = null;
             say('Waiting: the position on the page does not look like a real position (a piece may be in the air).', null, true);
             return;
@@ -4927,14 +15133,16 @@
             return;
         }
         S.variantAsked = null;
+        panel.clearAsk();                                                // a "this looks like a variant" question from an earlier page goes away
         S.turn = obs.turn;
         S.guessed = obs.turnGuessed;
+        S.curFen = obs.fen;
+        updateTrollBox(rd, obs.turn);
+        try {
+            const opName = settings.opening ? gambits.openingName(rd.board, obs.turn) : '';
+            panel.setOpeningLine(opName ? 'Opening: ' + opName : '');
+        } catch (e) { panel.setOpeningLine(''); }
         const key = rd.board.join('') + obs.turn;
-        S.curKey = key;
-        S.curBoard = rd.board.slice();
-        S.curTurn = obs.turn;
-        if (S.live && S.live.key !== key) S.live = null;
-        S.varText = '';
         if (fresh) {
             if (sameBoard(rd.board, START_BOARD)) {                    // a new game
                 meter.reset();
@@ -4942,6 +15150,11 @@
                 S.expectBoard = null;
                 S.result = null;
                 S.pre = null;
+                S.soundKey = '';
+            }
+            if (settings.sound && obs.turn === S.mine && !obs.turnGuessed && S.soundKey !== key) {
+                S.soundKey = key;
+                playTurnSound();
             }
             if (S.result && S.resultSig && S.resultSig !== rd.board.join('')) S.result = null;       // the game goes on (a take-back) or it is another game
             if (S.expectBoard && sameBoard(S.expectBoard, rd.board) && S.expectAcc !== null && S.expectAcc !== undefined) meter.add(S.expectAcc);
@@ -4952,9 +15165,17 @@
             classifyLatest();
         }
         refreshBadge();
+        if (!S.result && settings.enabled && !S.hidden && settings.review) {
+            const nm = S.game.moves.length;
+            if (nm && !S.plies[nm - 1]) {
+                // the move icon comes first (about 0.2 s), before the main analysis / prediction claims the engine
+                await fastRate();
+                if (S.lastRd && S.lastRd.board.join('') !== rd.board.join('')) return;  // the page moved on while the icon was rated
+            }
+        }
         if (S.result) {
             blocker.clear();
-            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
+            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Game Review" to review it.' : ''));
             return;
         }
         if (!settings.enabled) {
@@ -4962,7 +15183,6 @@
             say('The helper is OFF.');
             return;
         }
-        startAnalysis(rd, obs);                                    // the analysis engine looks at every position, mine or the opponent's
         if (!settings.both && obs.turn !== S.mine) {
             blocker.clear();
             if (S.pre && S.pre.dead) S.pre = null;
@@ -4979,12 +15199,8 @@
             setTimeout(tick, 80);
             return;
         }
-        if (settings.automove) {
-            const pol = automove.policy();
-            if (!pol.ok) stopAuto('Auto move turned itself OFF: ' + pol.why);
-        }
         S.polls = (S.polls || 0) + 1;
-        let delayMs = S.everFound ? 150 : Math.min(8000, 1500 + S.polls * 400);          // a page without a board is looked at less and less often
+        let delayMs = S.everFound ? (settings.automove ? (settings.autoDelay > 0 && settings.autoDelay <= 300 ? 30 : 60) : 120) : Math.min(8000, 1500 + S.polls * 400);   // faster when Auto move is ON (the delay counts from the new position)
         try {
             siteArrows.set(settings.hideArrows && S.everFound);
             if (document.hidden) {
@@ -5028,6 +15244,7 @@
                     if (sig !== S.stableSig) {
                         S.stableSig = sig;
                         S.stableCount = 1;
+                        S.posAt = Date.now();                                     // the Auto move delay counts from this moment
                     } else {
                         S.stableCount++;
                     }
@@ -5045,72 +15262,146 @@
         setTimeout(tick, delayMs);
     }
 
+    // ---------------------------------------------------------------- Game Review (chess.com style: engine, max time and variations from the settings)
+    /** What a finished or running Game Review depends on: changing any of these resets it and starts it again with the new one. */
+    const reviewSigNow = () => [settings.reviewEngine, settings.reviewTime, settings.reviewVars, settings.aggressive].join('|');
+    /** Called when the engine (or the review settings) changed while a review is open: cancel it, clear the old result, start again. */
+    function restartReviewForSettings() {
+        S.reviewCancel = true;
+        S.review = null;
+        S.reviewRestart = false;
+        for (const k of ['sf', 'sfFull']) {                              // stop the search of the old engine at once
+            try { const e = Engines[k] && Engines[k].engine; if (e && e.abort) e.abort(); } catch (err) { /* not running */ }
+        }
+        panel.hideReview();
+        if (settings.reviewEngine === 'off') {
+            panel.setStatus('Game Review was reset because the engine changed. The review engine is OFF — choose Stockfish 19 Lite or Stockfish 19 (full) to review again.', null, true);
+            return;
+        }
+        if (!S.game || S.game.moves.length < 2) return;
+        panel.setStatus('Engine changed: the Game Review starts again with ' + (REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19') + '…');
+        if (S.reviewBusy) { S.reviewRestart = true; return; }
+        startReview();
+    }
+    async function startReview() {
+        if (S.reviewBusy) return;
+        const g = S.game;
+        if (g.moves.length < 2) {
+            panel.setStatus('Game Review: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+            return;
+        }
+        if (settings.reviewEngine === 'off') {
+            panel.setStatus('Game Review: the analysis engine is OFF. Tap "Review engine" and choose Stockfish 19 Lite or Stockfish 19 (full).', null, true);
+            return;
+        }
+        S.reviewBusy = true;
+        S.reviewCancel = false;
+        S.reviewSig = reviewSigNow();
+        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
+        panel.reviewProgress(0, snapshot.moves.length + 1);
+        try {
+            const engKind = settings.reviewEngine === 'full' ? 'sfFull' : 'sf';
+            const eng = await Engines.get(engKind);
+            if (S.reviewCancel || S.closed) throw new Error('cancelled');
+            // chess.com's analysis settings: Max time (3/5/10/20/30 s) or Unlimited, and Number of variations (1-5).
+            // Max time is the TOTAL budget for the whole review: every position gets a share of what is left of it.
+            // Unlimited has no time limit: every move is searched to a fixed deep depth (20 Lite / 22 full), like chess.com's
+            // unlimited analysis, and the answers are kept for this engine so a second review with it is instant.
+            const secs = REVIEW_TIMES.indexOf(Number(settings.reviewTime)) >= 0 ? Number(settings.reviewTime) : 5;
+            const totalMs = secs === 0 ? 0 : secs * 1000;
+            const depth = secs === 0 ? (engKind === 'full' ? 22 : 20) : 0;
+            const analyzeFn = async (fen, mpv, ms, pos, dep) => {
+                const r = await eng.analyze({fen, movetime: ms, depth: dep || depth || 0, multipv: mpv, cancelled: () => S.reviewCancel || S.closed});
+                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
+                return r;
+            };
+            const result = await reviewGame(snapshot, analyzeFn, {
+                movetime: 300, totalMs, depth, variations: Number(settings.reviewVars) || 3, cancel: () => S.reviewCancel || S.closed,
+                cached: (pos) => {
+                    const k = keyOf(pos.board, pos.turn);
+                    const need = depth || 12;                                          // Unlimited needs the deep depth, a timed review a usable one
+                    const e = S.reviewEvals.get(engKind + '|' + k);                   // the same engine's earlier review of this position
+                    if (e && !e.over && e.depth >= need && e.pv && e.pv.length) return e;
+                    const live = S.evals.get(k);                                       // a live search of the SAME engine only (never another engine's)
+                    return live && !live.over && live.depth >= need && live.pv && live.pv.length && live.src === engKind ? live : null;
+                },
+                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
+                onProgress: (d, t) => panel.reviewProgress(d, t)
+            });
+            result.names = {me: S.mine};
+            result.engineLabel = REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19';
+            for (let i = 0; i < snapshot.positions.length; i++) {
+                const p = snapshot.positions[i];
+                const ev = result.evs[i];
+                if (ev && !ev.over) {
+                    const k = keyOf(p.board, p.turn);
+                    const stored = Object.assign({}, ev, {depth: ev.depth || depth || 14, src: engKind});
+                    S.reviewEvals.set(engKind + '|' + k, stored);
+                    S.evals.set(k, stored);
+                }
+            }
+            S.review = result;
+            panel.showReview(result, S.mine, scoreOfGame());
+        } catch (e) {
+            if (!(e && e.message === 'cancelled')) panel.setStatus('Game Review failed: ' + errText(e), null, true);
+            panel.hideReview();
+        } finally {
+            S.reviewBusy = false;
+            if (S.reviewRestart) {
+                S.reviewRestart = false;
+                if (settings.reviewEngine !== 'off' && !S.closed) startReview();
+            }
+        }
+    }
+    panel.onReview = startReview;
+
     panel.onChange = () => {                                         // a setting changed: look at the position again with the new setting
+        // Engine / review settings changed while a review is shown or running: reset it and start again with the new engine.
+        const rsig = reviewSigNow();
+        if (S.reviewSig && rsig !== S.reviewSig) {
+            S.reviewSig = rsig;
+            if (panel.reviewOpen()) restartReviewForSettings();
+        } else {
+            S.reviewSig = rsig;
+        }
         S.actedSig = '';
         S.forceAgain = true;
         if (S.pre) S.pre.dead = true;
         S.pre = null;
         blocker.clear();
+        if (!settings.trollOn) { S.trollT = 0; panel.setTrollBox(null); }
         siteArrows.set(settings.hideArrows && S.everFound);
         if (!settings.enabled) overlay.clear();
+        else refreshBadge();
         if (settings.aggressive) Engines.get('pat').catch(() => {});
         updateDebug();
     };
-    // ---------------------------------------------------------------- Analysis game
-    const scoreOfGame = () => (S.result ? resultWords(S.result).line : '');
-    async function startReview() {
-        if (S.reviewBusy) return;
-        const g = S.game;
-        if (g.moves.length < 2) {
-            panel.setStatus('Analysis game: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+    panel.onCopyFen = () => {
+        const fen = S.curFen || '';
+        if (!fen) {
+            panel.setStatus('Copy FEN: no board position yet.', null, true);
             return;
         }
-        S.reviewBusy = true;
-        S.reviewCancel = false;
-        S.anJob++;                                                  // the live analysis stops: the review needs the analysis engine
-        abortAnalysis();
-        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
-        panel.reviewProgress(0, snapshot.moves.length + 1);
-        try {
-            let eng = null, name = 'Stockfish 19 Lite';
-            if (settings.anEngine !== 'off') {
-                try {
-                    eng = await Engines.analysis(settings.anEngine);
-                    name = anName();
-                } catch (e) { eng = null; }
-            }
-            if (!eng) eng = await Engines.get('sf');
-            const cancel = () => S.reviewCancel || S.closed;
-            const analyzeFn = async (fen, mpv, ms, pos) => {
-                const r = await eng.analyze({fen, movetime: ms, multipv: mpv, cancelled: cancel});
-                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
-                return r;
-            };
-            const result = await reviewGame(snapshot, analyzeFn, {
-                movetime: REVIEW_MS, nullMs: REVIEW_NULL_MS, cancel,
-                cached: (pos) => { const e = S.evals.get(keyOf(pos.board, pos.turn)); return e && !e.over && e.depth >= 12 && e.pv && e.pv.length && e.second !== null && e.second !== undefined ? e : null; },
-                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
-                onProgress: (d, t) => panel.reviewProgress(d, t)
-            });
-            result.engineName = name;
-            S.review = result;
-            panel.showReview(result, S.mine, scoreOfGame());
-        } catch (e) {
-            if (!(e && (e.message === 'cancelled' || e.cancelled))) panel.setStatus('Analysis game failed: ' + errText(e), null, true);
-            panel.hideReview();
-        } finally {
-            S.reviewBusy = false;
-            S.an.key = '';
-            if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
+        copyTextToClipboard(fen).then((ok) => {
+            panel.setStatus(ok ? 'FEN copied to the clipboard:\n' + fen : 'Could not copy the FEN to the clipboard (the page may block it).', null, !ok);
+        });
+    };
+    panel.onCopyPgn = () => {
+        const g = S.game;
+        const text = pgnTextOf(g, scoreOfGame());
+        if (!text) {
+            panel.setStatus('Copy PGN: no moves recorded yet. Play a move first.', null, true);
+            return;
         }
-    }
-    panel.onReview = startReview;
-    panel.onReviewCancel = () => { S.reviewCancel = true; };
-
+        const pgn = '[Event "Chess Helper game"]\n[Result "' + (scoreOfGame() || '*') + '"]\n\n' + text + '\n';
+        copyTextToClipboard(pgn).then((ok) => {
+            panel.setStatus(ok ? 'PGN copied to the clipboard (' + g.moves.length + ' moves):\n' + text : 'Could not copy the PGN to the clipboard (the page may block it).', null, !ok);
+        });
+    };
     panel.onClose = () => {
         S.closed = true;
-        S.reviewCancel = true;
         S.job++;
+        S.reviewCancel = true;
         overlay.clear();
         overlay.host.remove();
         blocker.clear();
@@ -5126,6 +15417,7 @@
         overlay.host.style.display = S.hidden ? 'none' : '';
         if (S.hidden) blocker.clear();
         else { S.actedSig = ''; S.forceAgain = true; }
+        refreshBadge();
         e.preventDefault();
     }, true);
 

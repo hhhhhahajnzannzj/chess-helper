@@ -1,4 +1,4 @@
-# Chess Helper userscript (version 2.3)
+# Chess Helper userscript (version 2.6)
 
 Install `chess-helper.user.js` in Tampermonkey or Violentmonkey, then open any chess game, puzzle or analysis page. The helper window opens by itself when a chess board is on the page (it stays hidden on other pages).
 
@@ -13,7 +13,7 @@ Use it for analysis, puzzles, practice and games against the computer. chess.com
 
 ## Files
 
-* `src/*.js` + `build.js`: the script is built by `node build.js` (the pieces are joined in file-name order into `chess-helper.user.js`).
+* `src/*.js` + `build.js`: the 2.3 pieces, joined in file-name order by `node build.js` into `chess-helper.user.js`. Note: version 2.6 was made on the 2.5 script (not from these pieces), so `chess-helper.user.js` in this repository is the current 2.6 build; running `build.js` would rebuild 2.3.
 * `engines/`: `build-patricia-wasm.sh` (+ `patricia_patch.py`, `noexc.c`, `tbstub.c`) compile Patricia 5.1 (MIT, (c) Adam Kulju, see `../licenses/Patricia-MIT.txt`) to one-thread WebAssembly; `patricia-5.1.wasm` is the result.
 * `test/`: `core_test.js` and `logic_test.js` (Node, with the real engines), `browser_test.js` (Chromium and Playwright on mock pages: chess.com-like, lichess-like, four other board styles, a page without a board, a page that forbids workers, no network).
 
@@ -21,6 +21,15 @@ Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This s
 
 Not tried on the live sites or in a real userscript manager.
 
+
+## What is new in 2.6
+
+* **Block Square from 2.3 (the newer blocker).** "Block other squares" is OFF / On / Black again, and while moves are shown every square except the shown move squares is covered and cannot be touched (clicks, drags and touches). A piece dropped on a covered square goes back to where it came from and the cover stays however often you try; it is gone only when you play one of the shown moves, with OFF or with Alt+H. The cover stays while a piece is held (mouse, pen or finger), even when the page redraws the board. (Lichess ignores moves that a script sends, so there the piece may not go back by itself.)
+* **Exact Auto move delay.** The delay you pick (0 / 0.1 / 0.2 / 0.3 / 0.5 / 1 / 1.5 / 2 / 3 s) is the exact time from the new position appearing on the board to the move: the search is fitted inside it and no random or Human-Like extra wait is added (0.3 s stays 0.3 s).
+* **Game Review restarts when the engine changes.** Changing the review engine, Max time or Number of variations clears the old review, stops the search and starts again with the new engine; the answers are cached per engine. **Unlimited** has no time limit: every move is searched to depth 20 (Lite) or 22 (full) with 1-5 variations.
+* **New simple features:** Turn sound, Show opening, Copy FEN and Copy PGN — each an ON/OFF button and explained in "How to use".
+* **Copy report in Game Review (from 2.3):** copies a written report of the review: result, accuracy, move counts and the key moments with the better move.
+* **T:N Troll Gambit — 10,000 custom lines.** The Troll Gambit toggle has a box under it: type **T:number** (1-10000; blank = auto) to play that custom Troll Gambit line; the top box shows T:N. The 10,000 lines (5,341 White / 4,659 Black) were checked move by move.
 
 ## What is new in 2.3
 
