@@ -127,7 +127,7 @@
         }
 
         // ---- the normal and the Human-Like paths start from the same list of candidate moves
-        const bookCands = (o.gambit && !low) ? gambits.candidates(board, ctx.turn, o.gambit) : [];
+        const bookCands = (o.gambit && !low) ? gambits.candidates(board, ctx.turn, o.gambit, o.troll || 0) : [];
         const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3)));
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
@@ -160,7 +160,7 @@
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
         if (bookCands.length && !mateC) {                                                  // a trap or a gambit from the book, when the live engine agrees it is safe
-            const bk = gambitChoice(board, ctx.turn, o.gambit, lines, rnd);
+            const bk = gambitChoice(board, ctx.turn, o.gambit, lines, rnd, o.troll || 0);
             if (bk) {
                 const same = lines[0] && lines[0].move === bk.move;                  // the book move is also the engine's first choice: nothing risky about it
                 const what = same ? 'Book move' : (bk.kind === 't' ? 'Trap' : (o.gambit >= 2 ? 'Troll Gambit' : 'Gambit'));

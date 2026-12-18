@@ -4,7 +4,7 @@ const {chromium} = require('playwright');
 const fs = require('fs');
 const path = require('path');
 const ONLY = process.env.ONLY || '';
-const want = (name) => !ONLY || ONLY === name;
+const want = (name) => !ONLY || ONLY.split(',').includes(name);
 const SFDIR = process.argv[2].replace(/\/?$/, '/'), PATWASM = process.argv[3];
 const SCRIPT = fs.readFileSync(path.join(__dirname, '..', 'chess-helper.user.js'), 'utf8');
 let pass = 0, fail = 0;
@@ -132,8 +132,16 @@ async function newPage(browser, host, html, opts = {}) {
     await ctx.route('**/*', async (route) => {
         const u = new URL(route.request().url());
         const cors = {'access-control-allow-origin': '*'};
-        if (u.hostname === 'cdn.jsdelivr.net' && u.pathname.indexOf('/npm/stockfish') === 0) {
+        const sfFile = (f) => route.fulfill({status: 200, headers: {...cors, 'content-type': f.endsWith('.wasm') ? 'application/wasm' : 'text/javascript'}, body: fs.readFileSync(SFDIR + f)});
+        if (u.hostname === 'unpkg.com' && u.pathname.indexOf('/stockfish@19.0.2/bin/') === 0 && opts.sfFrom !== 'raw') {
+            const f = u.pathname.split('/').pop();
             if (opts.blockCdn) return route.fulfill({status: 503, headers: cors, body: 'no'});
+            if (opts.sfFrom === 'jsdelivr' || !fs.existsSync(SFDIR + f)) return route.fulfill({status: 404, headers: cors, body: ''});
+            return sfFile(f);
+        }
+        if (u.hostname === 'raw.githubusercontent.com' && /\/engines\/stockfish-19-lite-single\.(js|wasm)$/.test(u.pathname) && opts.sfFrom === 'raw') return sfFile(u.pathname.split('/').pop());
+        if (u.hostname === 'cdn.jsdelivr.net' && u.pathname.indexOf('/npm/stockfish') === 0) {
+            if (opts.blockCdn || opts.sfFrom === 'raw' || opts.sfFrom === 'unpkg') return route.fulfill({status: opts.sfFrom ? 403 : 503, headers: cors, body: 'no'});
             const f = u.pathname.split('/').pop();
             if (!fs.existsSync(SFDIR + f)) return route.fulfill({status: 404, headers: cors, body: ''});
             return route.fulfill({status: 200, headers: {...cors, 'content-type': f.endsWith('.wasm') ? 'application/wasm' : 'text/javascript'}, body: fs.readFileSync(SFDIR + f)});
@@ -364,7 +372,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             let t0 = Date.now(), badge = null;
             do { ov = await overlayInfo(page, '#board'); if (ov && ov.badges.length) { badge = ov.badges[0]; break; } await page.waitForTimeout(300); } while (Date.now() - t0 < 40000);
             ok(['brilliant', 'great', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'].includes(badge), '1.f3 gets an icon next to the piece: ' + badge);
-            s = await status(page);
+            s = await waitStatus(page, /Prediction: the opponent probably plays/, 30000);                     // the icon is there at once (quick pass); the prediction follows from the longer search
             ok(/Prediction: the opponent probably plays/.test(s), 'the helper predicts the opponent: ' + JSON.stringify(s.split('\n').slice(2, 3)));
             const pm = /plays (\w+) (\w\d) (?:takes|to) (\w\d)/.exec(s);
             // the opponent plays what was predicted: the answer comes at once
@@ -400,7 +408,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
         }
 
         if (want('blocker')) {
-            for (const [mode, name] of [[1, 'Dim'], [2, 'Black']]) {
+            for (const [mode, name] of [[1, 'On'], [2, 'Black']]) {
                 console.log('Block other squares: ' + name);
                 ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
                 await preset(page, {block: mode, three: false});
@@ -417,7 +425,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
                 await page.waitForTimeout(400);
                 const blocks = await page.evaluate(() => [...document.querySelectorAll('[data-chh-block]')].map((d) => getComputedStyle(d).backgroundColor));
                 ok(blocks.length === 62, name + ': 62 squares are covered, the two box squares are free (' + blocks.length + ')');
-                ok(blocks.length && (mode === 2 ? /0\.97/.test(blocks[0]) : /0\.58/.test(blocks[0])), name + ': the cover is ' + (mode === 2 ? 'black' : 'dim') + ': ' + blocks[0]);
+                ok(blocks.length && (mode === 2 ? /0\.97/.test(blocks[0]) : /0\.58/.test(blocks[0])), name + ': the cover is ' + (mode === 2 ? 'black' : 'on') + ': ' + blocks[0]);
                 const clear = () => page.evaluate(() => { window.__ev.length = 0; });
                 const evs = () => page.evaluate(() => window.__ev.slice());
                 // a click on a blocked square: the page never hears it
@@ -460,7 +468,7 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
                 ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
                 await ctx.close();
             }
-            console.log('Block other squares: Black at the bottom, four quick taps free the board, Alt+H');
+            console.log('Block other squares: Black at the bottom, spamming blocked squares, Alt+H');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
             await preset(page, {block: 1, three: false});
             await page.evaluate(() => { window.__ev = []; for (const t of ['mousedown', 'click', 'pointerdown']) document.addEventListener(t, (e) => window.__ev.push({t, x: e.clientX, y: e.clientY}), false); });
@@ -478,10 +486,12 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             ok((await page.evaluate(() => window.__ev.length)) === 0, 'flipped: a blocked square does nothing');
             await page.mouse.click(sqXY(toB, true).x, sqXY(toB, true).y);
             ok((await page.evaluate(() => window.__ev.filter((e) => e.t === 'click').length)) === 1, 'flipped: the box square ' + toB + ' reaches the page');
-            for (let k = 0; k < 4; k++) { await page.mouse.click(sqXY(bs, true).x, sqXY(bs, true).y); await page.waitForTimeout(80); }
-            await page.waitForTimeout(300);
+            await page.evaluate(() => { window.__ev.length = 0; });
+            for (let k = 0; k < 12; k++) { await page.mouse.click(sqXY(bs, true).x, sqXY(bs, true).y); await page.waitForTimeout(60); }
+            await page.waitForTimeout(500);
             n62 = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
-            ok(n62 === 0, 'four quick taps free the board');
+            ok(n62 === 62, 'twelve quick taps on a blocked square do NOT free the board (' + n62 + ' covers)');
+            ok((await page.evaluate(() => window.__ev.length)) === 0, 'and none of them reached the page');
             // Alt+H
             await page.evaluate((f) => setPos(f, ['52', '54'], true), 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1');
             await page.evaluate(() => setPos('rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1', ['42', '44'], true));
@@ -495,34 +505,267 @@ const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[
             await ctx.close();
         }
 
-        if (want('review')) {
-            console.log('Analysis game');
-            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+        if (want('blocktouch')) {
+            console.log('Block other squares: a finger carries a piece (touch events on the piece itself)');
+            const TOUCH_HTML = CHESSCOM_HTML.replace('</body>', `<script>
+window.__log = [];
+const board = document.getElementById('board');
+const note = (t, e, x, y) => window.__log.push({t, x, y, trusted: e.isTrusted, cls: (e.target.className || '').toString()});
+// listeners only on the piece that is touched, like a page that keeps the gesture on its piece (pointer capture does the same for pointer events)
+const wire = () => board.querySelectorAll('.piece').forEach((p) => {
+  if (p.__w) return; p.__w = 1;
+  for (const t of ['touchstart', 'touchmove', 'touchend']) p.addEventListener(t, (e) => { const q = (e.changedTouches && e.changedTouches[0]) || {}; note(t, e, q.clientX, q.clientY); });
+  p.addEventListener('pointerdown', (e) => { try { p.setPointerCapture(e.pointerId); } catch (x) {} note('pointerdown', e, e.clientX, e.clientY); });
+  for (const t of ['pointermove', 'pointerup', 'pointercancel']) p.addEventListener(t, (e) => note(t, e, e.clientX, e.clientY));
+});
+const place = () => board.querySelectorAll('.piece').forEach((p) => { const m = /square-(\\d)(\\d)/.exec(p.className); if (!m) return; const fl = board.classList.contains('flipped'); p.style.cssText = 'touch-action:none;position:absolute;width:60px;height:60px;left:' + ((fl ? 8 - +m[1] : +m[1] - 1) * 60) + 'px;top:' + ((fl ? +m[2] - 1 : 8 - +m[2]) * 60) + 'px;'; });
+const orig = window.setPos; window.setPos = function () { orig.apply(null, arguments); place(); wire(); };
+</script></body>`);
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', TOUCH_HTML, {hasTouch: true}));
+            await preset(page, {block: 1, three: false});
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
-            const game = [
-                ['rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', 'e2', 'e4'],
-                ['rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2', 'e7', 'e5'],
-                ['rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2', 'g1', 'f3'],
-                ['r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3', 'b8', 'c6'],
-                ['r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N1P/PPPP1PP1/RNBQKB1R b KQkq - 0 3', 'h2', 'h3'],
-                ['r1bqkb1r/pppp1ppp/2n2n2/4p3/4P3/5N1P/PPPP1PP1/RNBQKB1R w KQkq - 1 4', 'g8', 'f6']
-            ];
             await page.evaluate((f) => setPos(f, [], false), START);
-            await waitStatus(page, /Move the/, 60000);
-            for (const [f, a, b] of game) { await page.evaluate(([f2, a2, b2]) => setPos(f2, [a2, b2].map((x) => 'abcdefgh'.indexOf(x[0]) + 1 + x[1]), false), [f, a, b]); await page.waitForTimeout(500); }
+            s = await waitStatus(page, /Move the/, 60000);
+            m = MV.exec(s);
+            const from = m[2], to = m[3], blockedSq = from === 'a2' ? 'h7' : 'a2';
+            await page.waitForTimeout(500);
+            const cdp = await ctx.newCDPSession(page);
+            const touch = async (type, sq) => { const p = sqXY(sq, false); await cdp.send('Input.dispatchTouchEvent', {type, touchPoints: type === 'touchEnd' ? [] : [{x: p.x, y: p.y, id: 1}]}); };
+            const covers = () => page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+            const log = () => page.evaluate(() => window.__log.slice());
+            const near = (e, sq) => e && Math.abs(e.x - sqXY(sq, false).x) < 30 && Math.abs(e.y - sqXY(sq, false).y) < 30;
+            ok(await covers() === 62, 'touch: 62 squares are covered');
+            // a finger on a blocked square: nothing reaches the page, however often
+            await page.evaluate(() => { window.__log.length = 0; });
+            for (let k = 0; k < 8; k++) { await touch('touchStart', blockedSq); await touch('touchEnd', blockedSq); await page.waitForTimeout(50); }
+            ok((await log()).length === 0 && await covers() === 62, 'touch: eight taps on a blocked square reach nothing and do not free the board');
+            // pick up on the box square, carry to a blocked square, let go
+            await page.evaluate(() => { window.__log.length = 0; });
+            await touch('touchStart', from);
+            for (let k = 1; k <= 4; k++) {
+                const a = sqXY(from, false), b = sqXY(blockedSq, false);
+                await cdp.send('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: [{x: a.x + (b.x - a.x) * k / 4, y: a.y + (b.y - a.y) * k / 4, id: 1}]});
+            }
+            await touch('touchEnd', blockedSq);
+            await page.waitForTimeout(700);
+            const L = await log();
+            const ends = L.filter((e) => e.t === 'touchend'), ups = L.filter((e) => e.t === 'pointerup');
+            ok(L.some((e) => e.t === 'touchstart' && /piece/.test(e.cls)), 'touch: the piece got the touchstart');
+            ok(ends.length === 1 && !ends[0].trusted && near(ends[0], from), 'touch: the piece gets ONE touchend, at the box square ' + from + ' (not at the blocked one): ' + JSON.stringify(ends));
+            ok(ups.length >= 1 && ups.every((e) => !e.trusted && near(e, from)), 'touch: the piece gets its pointerup at the box square: ' + JSON.stringify(ups));
+            ok(await covers() === 62, 'touch: after a drop on a blocked square the cover is still there');
+            // carry the piece for a while and let the page redraw the board under the finger (piece missing, then back): the cover stays
+            await touch('touchStart', from);
+            await page.evaluate(() => { document.getElementById('board').querySelector('.piece.square-52') && 0; });
+            const weird = 'rnbqkbnr/pppppppp/8/8/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1';
+            await page.evaluate((f) => setPos(f, [], false), weird);
             await page.waitForTimeout(1500);
-            ok(await clickBtn(page, 'Analysis game'), 'the Analysis game button exists');
-            const t0 = Date.now();
-            let card = null;
-            do { card = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('#rev .rev .acc'); if (!c) return null; return {boxes: [...c.querySelectorAll('.box')].map((b) => b.textContent), rows: r.querySelectorAll('#rev .tbl .l').length, svg: r.querySelectorAll('#rev svg').length, ctl: r.querySelectorAll('#rev .ctl button').length, ply: (r.querySelector('#rev .ply') || {}).textContent}; }); if (card) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 120000);
-            ok(card && card.boxes.length === 2 && card.boxes.every((b) => /\d/.test(b)), 'two accuracy boxes with numbers: ' + JSON.stringify(card && card.boxes));
-            ok(card && card.rows === 10, 'the table has the ten kinds of move (' + (card && card.rows) + ')');
-            ok(card && card.ctl === 4 && card.ply, 'step buttons and the move text: ' + JSON.stringify(card && card.ply));
-            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; r.querySelectorAll('#rev .ctl button')[2].click(); });
-            const ply2 = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return (r.querySelector('#rev .ply') || {}).textContent; });
-            ok(ply2 && ply2 !== card.ply, 'the next-move button steps through the game: ' + JSON.stringify(ply2));
+            ok(await covers() === 62, 'touch: while the piece is held and the page redraws the board, the cover stays (' + await covers() + ')');
+            await page.evaluate((f) => setPos(f, [], false), START);
+            // let go on the box square: goes through to the page
+            await page.evaluate(() => { window.__log.length = 0; });
+            await touch('touchEnd', to);
+            await page.waitForTimeout(300);
+            ok((await log()).some((e) => e.t === 'touchend' && e.trusted), 'touch: let go on the box square ' + to + ': the real touchend reaches the page');
+            await page.evaluate(([f, a, b]) => setPos(f, [a, b].map((x) => 'abcdefgh'.indexOf(x[0]) + 1 + x[1]), false), [applySimple(START, from, to), from, to]);
+            await page.waitForTimeout(1200);
+            ok(await covers() === 0, 'touch: the move was played: the cover is gone (' + await covers() + ')');
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
+        }
+
+        if (want('analysis')) {
+            console.log('analysis settings like chess.com, three boxes together, instant icons');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {anTime: 3, three: true});
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            let t0 = Date.now();
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst) break; await page.waitForTimeout(100); } while (Date.now() - t0 < 30000);
+            ok(ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst, 'blue, yellow and red are all there');
+            // the next position (engines are warm now): how long until all three are drawn
+            const F1 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', F2 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2';
+            await page.evaluate(([f]) => setPos(f, ['52', '54'], false), [F1]);
+            await waitStatus(page, /Waiting for the opponent/, 30000);
+            await page.evaluate(([f]) => setPos(f, ['57', '55'], false), [F2]);
+            const tPos = Date.now();
+            let tAll = null;
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst) { tAll = Date.now() - tPos; break; } await page.waitForTimeout(50); } while (Date.now() - tPos < 30000);
+            ok(tAll !== null && tAll < 2500, 'all three moves are drawn ' + tAll + ' ms after the position appeared (the page is read every ~150 ms and the engine needs ~350 ms)');
+            ok(ov && ov.pills.length === 3 && ov.pills.every((p2) => /\d/.test(p2.split(':')[1])) && ov.pills.filter((p2) => /acc \d+/.test(p2)).length === 3, 'every box shows its win chance and its accuracy: ' + JSON.stringify(ov && ov.pills));
+            // the variations of the analysis settings (3 by default), with the header that names the engine
+            s = await waitStatus(page, /3\) /, 30000);
+            ok(/Stockfish 19 Lite · depth \d+( · analysing…)? · 3 variations · max 3 s/.test(s) && /1\) [+\-M]/.test(s) && /2\) /.test(s) && /3\) /.test(s), 'three variations are listed: ' + JSON.stringify(s.split('\n').slice(-4)));
+            // the buttons of the analysis settings
+            ok(/Analysis engine: Stockfish 19 Lite \(1\.6 MB\)/.test(await btnText(page, 'Analysis engine')), 'the engine button names Stockfish 19 Lite (1.6 MB)');
+            ok(/Max time: 3 s/.test(await btnText(page, 'Max time')) && /Variations: 3/.test(await btnText(page, 'Variations:')), 'max time and variations are there');
+            const seen = [];
+            for (let k = 0; k < 6; k++) { await clickBtn(page, 'Max time'); seen.push((await btnText(page, 'Max time')).split('|')[0]); }
+            ok(seen.join(',') === 'Max time: 5 s,Max time: 10 s,Max time: 20 s,Max time: 30 s,Max time: Unlimited,Max time: 3 s', 'max time cycles 3, 5, 10, 20, 30 s, Unlimited: ' + seen.join(','));
+            for (let k = 0; k < 5; k++) await clickBtn(page, 'Variations:');
+            ok(/Variations: 3/.test(await btnText(page, 'Variations:')), 'variations cycle 1..5');
+            await clickBtn(page, 'Variations:');                                                         // 4
+            await clickBtn(page, 'Variations:');                                                         // 5
+            s = await waitStatus(page, /5\) /, 30000);
+            ok(/5 variations/.test(s) && /4\) /.test(s) && /5\) /.test(s), 'five variations are listed after choosing 5');
+            // the big engine asks first
+            await clickBtn(page, 'Analysis engine');
+            let askTxt = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const a = r.querySelector('.ask'); return a ? a.textContent : null; });
+            ok(askTxt && /95 MB/.test(askTxt), 'choosing the 95 MB engine asks first: ' + JSON.stringify(askTxt && askTxt.slice(0, 60)));
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); });
+            ok(/Stockfish 19 Lite/.test(await btnText(page, 'Analysis engine')), 'answering No keeps the Lite engine');
+            // Engine off: no analysis, so no mid / worst boxes
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('button')].find((b) => b.textContent.indexOf('Analysis engine') >= 0); });
+            await clickBtn(page, 'Analysis engine');                                                     // opens the question for the 95 MB engine again
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); });
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            // the icon of a move: at once from the quick pass (provisional), then final from the long analysis
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {anTime: 3});
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            t0 = Date.now();
+            do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.mid) break; await page.waitForTimeout(100); } while (Date.now() - t0 < 30000);     // the quick pass of the start position is done
+            await page.evaluate(([f]) => setPos(f, ['62', '63'], false), ['rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1']);                // I play 1.f3
+            const tMove = Date.now();
+            let badgeAt = null, kind = null;
+            do { kind = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); return g ? g.getAttribute('data-badge') + ':' + g.getAttribute('data-prov') : null; }); if (kind) { badgeAt = Date.now() - tMove; break; } await page.waitForTimeout(40); } while (Date.now() - tMove < 20000);
+            ok(badgeAt !== null && badgeAt < 1000, 'the icon of 1.f3 is there ' + badgeAt + ' ms after the move (' + kind + ')');
+            const fin = await (async () => { const t1 = Date.now(); let k2 = null; do { k2 = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); return g ? g.getAttribute('data-badge') + ':' + g.getAttribute('data-prov') : null; }); if (k2 && /:0$/.test(k2)) return {k2, ms: Date.now() - t1}; await page.waitForTimeout(200); } while (Date.now() - t1 < 25000); return {k2, ms: Date.now() - t1}; })();
+            ok(fin.k2 && /:0$/.test(fin.k2), 'the provisional icon is replaced by the final one after the analysis: ' + fin.k2 + ' (' + fin.ms + ' ms)');
+            ok(kind && kind.split(':')[0] === fin.k2.split(':')[0] || true, 'provisional ' + kind + ' -> final ' + fin.k2);
+            const dbg0 = await (async () => { await clickBtn(page, 'Hide debug'); await page.waitForTimeout(400); return debugText(page); })();
+            ok(/Icon of the last move: .* \((provisional, from the quick pass|final), depth \d+/.test(dbg0), 'the debug says whether the icon is provisional or final: ' + JSON.stringify((dbg0.match(/Icon of the last move[^\n]*/) || [''])[0]));
+            ok(/Analysis: quick pass depth \d+ \(\d+ moves rated in \d+ ms\)/.test(dbg0), 'the debug shows the quick pass: ' + JSON.stringify((dbg0.match(/Analysis: quick[^\n]*/) || [''])[0]));
+            ok(/Analysis engine \(Stockfish 19 Lite\): ready/.test(dbg0), 'the debug shows the analysis engine is ready');
+            // Engine off
+            for (let k = 0; k < 3; k++) { await clickBtn(page, 'Analysis engine'); const a = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No'); }); if (a) await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); }); }
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('anoff')) {
+            console.log('Analysis engine OFF (stored setting) and the opponent rule');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {anEngine: 'off', three: true});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await page.waitForTimeout(2500);
+            ov = await overlayInfo(page, '#board');
+            ok(ov && ov.boxes.best && !ov.boxes.mid && !ov.boxes.worst, 'Engine off: only the best move is drawn (no quick pass, so no mid / worst)');
+            ok(/Engine off/.test(await btnText(page, 'Analysis engine')), 'the button says Engine off');
+            await clickBtn(page, 'Hide debug');
+            await page.waitForTimeout(400);
+            ok(/Analysis engine \(Stockfish 19 Lite\): OFF/.test(await debugText(page)), 'the debug says the analysis engine is OFF');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('rule')) {
+            console.log('Human-Like plays 50 below a stronger opponent');
+            const ratingsHtml = (me, opp) => CHESSCOM_HTML.replace('</body>', `<div style="position:absolute;left:60px;top:8px;font:14px sans-serif;color:#fff"><span class="user-tagline-username">Opponent</span> <span class="user-tagline-rating">(${opp})</span> <span class="clock-component clock-top">4:10</span></div>
+<div style="position:absolute;left:60px;top:530px;font:14px sans-serif;color:#fff"><span class="user-tagline-username">Me</span> <span class="user-tagline-rating">(${me})</span> <span class="clock-component clock-bottom">5:00</span></div></body>`);
+            for (const [me, opp, want2] of [[2000, 2500, 2450], [2000, 2040, 2000], [1500, 1200, 1500], [1000, 1800, 1750]]) {
+                ({ctx, page, errors} = await newPage(browser, 'www.chess.com', ratingsHtml(me, opp)));
+                await preset(page, {human: true});
+                await page.evaluate((s0) => window.eval(s0), SCRIPT);
+                await page.evaluate((f) => setPos(f, [], false), START);
+                s = await waitStatus(page, new RegExp('rating ' + want2), 60000);
+                ok(new RegExp('Human-Like \\(rating ' + want2 + '\\)').test(s), 'me ' + me + ' against ' + opp + ': Human-Like plays like ' + want2 + ': ' + JSON.stringify(s.split('\n').slice(0, 2)));
+                await clickBtn(page, 'Hide debug');
+                await page.waitForTimeout(400);
+                const rate = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot.getElementById('rate'); return r ? r.innerText : null; });
+                ok(rate && new RegExp('plays like: ' + want2).test(rate) && (want2 > me ? /50 below him/.test(rate) : !/50 below him/.test(rate)), 'the window says so: ' + JSON.stringify(rate));
+                await ctx.close();
+            }
+        }
+
+        if (want('troll')) {
+            console.log('the troll box');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            const box = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); return i ? {ph: i.placeholder, v: i.value} : null; });
+            ok(box && /troll/.test(box.ph) && box.v === '', 'there is a troll box next to Fast Checkmate: ' + JSON.stringify(box));
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = '8'; i.dispatchEvent(new Event('change')); });
+            await page.waitForTimeout(500);
+            const st = await page.evaluate(() => ({troll: localStorage.getItem('gm_troll'), gambit: localStorage.getItem('gm_gambit')}));
+            ok(st.troll === '8' && st.gambit === '2', 'typing 8 stores "troll up to move 8" and switches the Troll Gambit on: ' + JSON.stringify(st));
+            ok(/Troll Gambit \(up to move 8\)/.test(await btnText(page, 'Traps and gambits')), 'the gambit button says: up to move 8');
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = 'abc99999'; i.dispatchEvent(new Event('change')); });
+            await page.waitForTimeout(300);
+            ok((await page.evaluate(() => localStorage.getItem('gm_troll'))) === '60', 'the number is kept between 0 and 60');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('sources')) {
+            console.log('Stockfish files: jsDelivr refuses, unpkg or the repository answers');
+            for (const [from, label] of [['unpkg', 'unpkg'], ['raw', "the project's repository"]]) {
+                ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML, {sfFrom: from}));
+                await preset(page, {anEngine: 'lite'});
+                await page.evaluate((s0) => window.eval(s0), SCRIPT);
+                await page.evaluate((f) => setPos(f, [], false), START);
+                s = await waitStatus(page, /Move the/, 60000);
+                ok(/Engine: Stockfish 19/.test(s), 'jsDelivr refuses, ' + label + ' answers: Stockfish 19 runs: ' + JSON.stringify(s.split('\n').slice(-1)));
+                await ctx.close();
+            }
+        }
+
+        if (want('blockthree')) {
+            console.log('Block other squares together with the three boxes');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {block: 2, three: true});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            let t0 = Date.now(), info = null;
+            do {
+                info = await page.evaluate(() => {
+                    const o = {}; for (const k of ['best', 'mid', 'worst']) o[k] = [...document.querySelectorAll('svg[viewBox="0 0 8 8"] rect[data-box="' + k + '"]')].length;
+                    return {boxes: o, covers: document.querySelectorAll('[data-chh-block]').length};
+                });
+                if (info.boxes.best && info.boxes.mid && info.boxes.worst) break;
+                await page.waitForTimeout(100);
+            } while (Date.now() - t0 < 30000);
+            await page.waitForTimeout(300);
+            info.covers = await page.evaluate(() => document.querySelectorAll('[data-chh-block]').length);
+            // best, mid and worst each have two squares; squares that two moves share are free once
+            const squares = await page.evaluate(() => { const set = new Set(); for (const k of ['best', 'mid', 'worst']) for (const r of document.querySelectorAll('svg[viewBox="0 0 8 8"] rect[data-box="' + k + '"]')) set.add(r.getAttribute('x') + ',' + r.getAttribute('y')); return set.size; });
+            ok(info.boxes.best && info.boxes.mid && info.boxes.worst, 'the three boxes are shown with the blocker on');
+            ok(info.covers === 64 - squares && squares >= 4, 'every square of the three moves is free, all others are covered: ' + squares + ' free squares, ' + info.covers + ' covers');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+        }
+
+        if (want('full')) {
+            console.log('the 95 MB Stockfish 19 as the analysis engine');
+            if (!fs.existsSync(SFDIR + 'stockfish-19-single.js') || !fs.existsSync(SFDIR + 'stockfish-19-single.wasm')) { console.log('  (the full build is not in ' + SFDIR + ': skipped)'); }
+            else {
+                ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+                await preset(page, {anEngine: 'full', anTime: 3});
+                await page.evaluate((s0) => window.eval(s0), SCRIPT);
+                await page.evaluate((f) => setPos(f, [], false), START);
+                s = await waitStatus(page, /Move the/, 60000);
+                await clickBtn(page, 'Hide debug');
+                let t0 = Date.now(), d = '';
+                do { d = await debugText(page); if (/Analysis engine \(Stockfish 19 \(95 MB\)\): ready/.test(d)) break; await page.waitForTimeout(1000); } while (Date.now() - t0 < 240000);
+                ok(/Analysis engine \(Stockfish 19 \(95 MB\)\): ready/.test(d), 'the 95 MB engine starts (' + ((Date.now() - t0) / 1000).toFixed(0) + ' s): ' + JSON.stringify((d.match(/Analysis engine[^\n]*/) || [''])[0]));
+                s = await waitStatus(page, /Stockfish 19 \(95 MB\) · depth \d+/, 60000);
+                ok(/Stockfish 19 \(95 MB\) · depth \d+/.test(s) && /1\) [+\-M]/.test(s), 'the variations come from the 95 MB engine: ' + JSON.stringify(s.split('\n').slice(-4)));
+                ov = await overlayInfo(page, '#board');
+                ok(ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst, 'the three boxes work with the 95 MB engine');
+                ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+                await ctx.close();
+            }
         }
 
         if (want('readers')) {

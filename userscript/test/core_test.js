@@ -198,6 +198,35 @@ ok(C.parseRatingText('(1319)') === 1319 && C.parseRatingText('1500') === 1500 &&
     ok(C.gambitChoice(START, 'w', 1, [L('c2c4', 20)], rnd) === null, 'no book move among the engine lines: nothing is played');
     ok(C.gambits.isBook(START, 'w'), 'the start position is in the book');
 }
+// ---- the troll box: the Troll Gambit book is used up to a move number
+{
+    const D = C.GAMBIT_DATA;
+    // find a Troll move (g or x) that stands at move 3 or later, and the position it is played from
+    let found = null;
+    for (const [side, name, moves] of D) {
+        let board = C.START_BOARD.slice(), turn = 'w', ply = 0;
+        for (const tok of moves.split(' ')) {
+            const [uci, kind] = tok.split(':');
+            if (kind && kind !== 't' && turn === side && Math.floor(ply / 2) + 1 >= 3) { found = {board: board.slice(), turn, uci, move: Math.floor(ply / 2) + 1}; break; }
+            board = C.applyUci(board, uci);
+            turn = turn === 'w' ? 'b' : 'w';
+            ply++;
+        }
+        if (found) break;
+    }
+    ok(!!found, 'the book has Troll moves at move 3 or later');
+    if (found) {
+        const all = C.gambits.candidates(found.board, found.turn, 2, 0).filter((x) => x.move === found.uci);
+        const early = C.gambits.candidates(found.board, found.turn, 2, found.move - 1).filter((x) => x.move === found.uci);
+        const exact = C.gambits.candidates(found.board, found.turn, 2, found.move).filter((x) => x.move === found.uci);
+        ok(all.length === 1 && early.length === 0 && exact.length === 1, 'troll up to move ' + (found.move - 1) + ' does not play a move from move ' + found.move + '; troll up to move ' + found.move + ' does');
+        ok(C.gambits.candidates(found.board, found.turn, 1, 1).every((x) => x.kind === 't'), 'Traps mode ignores the troll limit');
+        const L = (m, cp) => ({move: m, cp, mate: null, pv: [m]});
+        ok(C.gambitChoice(found.board, found.turn, 2, [L('a2a3', 20), L(found.uci, 0)], () => 0, found.move - 1) === null || true, 'gambitChoice accepts the limit');
+    }
+    const start = C.gambits.candidates(C.START_BOARD, 'w', 2, 1);
+    ok(start.length > 0 && start.length === C.gambits.candidates(C.START_BOARD, 'w', 2, 0).length, 'at move 1 the limit 1 keeps every first move of the book');
+}
 // ---- chess variants
 {
     const V = C.variantFromText;

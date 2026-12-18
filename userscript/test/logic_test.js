@@ -248,40 +248,34 @@ function nodeTransport(cmd, args) {
         try { await pat.analyze({fen: '4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1', movetime: 300, multipv: 1}); } catch (e) { err = e; }
         ok(Date.now() - t0 < 4000 && pat.crashed, 'a crashed engine answers at once and is flagged (' + (Date.now() - t0) + ' ms)');
     }
-    // ---- game review with the real engine: fool's mate 1.f3 e5 2.g4?? Qh4#
+    // ---- the quick pass over every legal move with the real engine (it feeds the three boxes and the instant icons)
     {
-        const t = new C.PositionTracker();
-        let board = C.START_BOARD.slice();
-        const positions = [], moves = ['f2f3', 'e7e5', 'g2g4', 'd8h4'];
-        let o = t.observe(board, [], 'w');
-        positions.push({fen: o.fen, board: board.slice(), turn: o.turn});
-        for (const m of moves) {
-            const next = C.applyUci(board, m);
-            const mv = C.parseUci(m);
-            o = t.observe(next, [mv.from, mv.to], 'w');
-            positions.push({fen: o.fen, board: next.slice(), turn: o.turn});
-            board = next;
-        }
-        const adapter = async (fen, mpv, ms) => {
-            const r = await sf.analyze({fen, movetime: ms, multipv: mpv});
-            if (r.none) return {over: 'mate'};
-            return r;
-        };
-        const prog = [];
-        const rv = await C.reviewGame({positions, moves}, adapter, {movetime: 250, onProgress: (d, n) => prog.push(d + '/' + n)});
-        console.log('  review of the fool\'s mate: ' + rv.plies.map((p) => p.move + '=' + p.cls + '(' + p.loss.toFixed(0) + ')').join(' ') + ' | accuracy w ' + rv.accuracy.w.toFixed(0) + ' b ' + rv.accuracy.b.toFixed(0) + ' | final over ' + rv.finalOver);
-        ok(rv.plies.length === 4 && prog.length === 5 && prog[4] === '5/5', 'the review reports its progress');
-        ok(rv.plies[2].cls === 'blunder' && rv.plies[2].mover === 'w', '2.g4 is a blunder');
-        ok(rv.plies[3].cls === 'best' || rv.plies[3].cls === 'great', 'Qh4 mate is the best move (' + rv.plies[3].cls + ')');
-        ok(rv.finalOver === 'mate' && rv.accuracy.w < rv.accuracy.b, 'checkmate is found and the loser has the lower accuracy');
-        ok(rv.counts.w.blunder === 1 && rv.counts.b.blunder === 0, 'the counts per side');
-        ok(rv.rating.w < rv.rating.b, 'the estimated rating follows the accuracy: ' + rv.rating.w + ' vs ' + rv.rating.b);
+        const t0 = Date.now();
+        const r = await sf.analyze({fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', movetime: 350, multipv: 128});
+        const ms = Date.now() - t0;
+        const moves = new Set(r.lines.map((l) => l.move));
+        ok(r.lines.length === 20 && moves.size === 20, 'the quick pass rates all 20 legal moves of the start position at once (' + r.lines.length + ' lines, depth ' + r.depth + ', ' + ms + ' ms)');
+        ok(r.lines.every((l) => (l.cp !== null && l.cp !== undefined) || l.mate !== null), 'every line has a score');
+        ok(ms < 1500, 'the quick pass is quick: ' + ms + ' ms');
+        const wins = r.lines.map((l) => C.winPct(C.lineScore(l)));
+        ok(Math.max(...wins) - Math.min(...wins) > 1, 'the moves are not all rated the same (' + Math.min(...wins).toFixed(1) + ' % .. ' + Math.max(...wins).toFixed(1) + ' %)');
+        const mate = await sf.analyze({fen: 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3', movetime: 200, multipv: 128});
+        ok(mate.none === true && mate.lines.length === 0, 'a checkmated position has no moves to rate');
+    }
+    // ---- the rating of a move follows chess.com's limits (expected points given away: 0 best, 0.02 excellent, 0.05 good, 0.10 inaccuracy, 0.20 mistake, more blunder)
+    {
+        const cls = (loss, best) => C.classifyMove({winBefore: 50, winAfter: 50 - loss, playedIsBest: !!best, secondWin: null, sacrifice: false});
+        ok(cls(0, true) === 'best' && cls(0.04) === 'best', 'no loss = best');
+        ok(cls(0.2) === 'excellent' && cls(1.9) === 'excellent', 'up to 2 % = excellent (a move that is not the engine move but loses next to nothing is not "best" any more)');
+        ok(cls(2.1) === 'good' && cls(4.9) === 'good', 'up to 5 % = good');
+        ok(cls(5.1) === 'inaccuracy' && cls(9.9) === 'inaccuracy', 'up to 10 % = inaccuracy');
+        ok(cls(10.1) === 'mistake' && cls(19.9) === 'mistake', 'up to 20 % = mistake');
+        ok(cls(20.5) === 'blunder' && cls(70) === 'blunder', 'more than 20 % = blunder');
     }
     ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 30, sacrifice: false}) === 'great', 'only move = great');
     ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 58, sacrifice: true}) === 'brilliant', 'a sacrifice that keeps the position = brilliant');
     ok(C.classifyMove({winBefore: 50, winAfter: 47, playedIsBest: false}) === 'good' && C.classifyMove({winBefore: 50, winAfter: 41, playedIsBest: false}) === 'inaccuracy', 'good / inaccuracy');
     ok(C.classifyMove({winBefore: 50, winAfter: 35, playedIsBest: false}) === 'mistake' && C.classifyMove({winBefore: 80, winAfter: 65, playedIsBest: false}) === 'miss' && C.classifyMove({winBefore: 50, winAfter: 20, playedIsBest: false}) === 'blunder', 'mistake / miss / blunder');
-    ok(C.ratingFromAccuracy(100) === 3000 && C.ratingFromAccuracy(70) === 1200 && C.ratingFromAccuracy(10) < 500, 'rating estimate');
     sf.terminate();
     console.log('logic tests ' + pass + ' passed ' + fail + ' failed');
     process.exit(fail ? 1 : 0);
