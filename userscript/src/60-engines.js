@@ -4,14 +4,14 @@
     const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     const errText = (e) => String((e && (e.message || e.reason || e.type)) || e || 'unknown error').slice(0, 160);
 
-    function gmGet(url, type, onProgress) {
+    function gmGet(url, type, onProgress, timeoutMs) {
         return new Promise((resolve, reject) => {
             const gm = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
                 : (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest : null);
             if (gm) {
                 try {
                     gm({
-                        method: 'GET', url, responseType: type === 'text' ? 'text' : 'arraybuffer', timeout: 120000,
+                        method: 'GET', url, responseType: type === 'text' ? 'text' : 'arraybuffer', timeout: timeoutMs || 120000,
                         onprogress: (p) => { if (onProgress && p && p.lengthComputable) onProgress(p.loaded / p.total); },
                         onload: (r) => (r.status >= 200 && r.status < 300 && r.response ? resolve(r.response) : reject(new Error('HTTP ' + r.status + ' from ' + new URL(url).host))),
                         onerror: () => reject(new Error('network error (' + new URL(url).host + ')')),
@@ -60,13 +60,13 @@
     };
 
     /** Downloads one file from the first host that answers (with a cache). */
-    async function fetchFile(key, urls, type, onProgress) {
+    async function fetchFile(key, urls, type, onProgress, timeoutMs) {
         const hit = await idbCache.get(key);
         if (hit && (type === 'text' ? typeof hit === 'string' && hit.length > 1000 : hit.byteLength > 100000)) return hit;
         const errors = [];
         for (const u of urls) {
             try {
-                const data = await gmGet(u, type, onProgress);
+                const data = await gmGet(u, type, onProgress, timeoutMs);
                 if (type !== 'text' && !(data && data.byteLength > 100000)) throw new Error('empty answer from ' + new URL(u).host);
                 idbCache.put(key, data);
                 return data;
@@ -79,8 +79,9 @@
 
     /** A UCI engine behind a "transport" {post(line), terminate(), onLine}. Analyses run one after the other. */
     class UciEngine {
-        constructor(label, transport) {
+        constructor(label, transport, hashMb) {
             this.label = label;
+            this.hash = hashMb || 64;
             this.t = transport;
             this.waiters = [];
             this.cur = null;
@@ -116,7 +117,7 @@
             const ok = this.waitFor((l) => l === 'uciok', 20000, 'uci');
             this.t.post('uci');
             await ok;
-            await this.setOption('Hash', 64);
+            await this.setOption('Hash', this.hash);
             const ready = this.waitFor((l) => l === 'readyok', 20000, 'isready');
             this.t.post('isready');
             await ready;
@@ -151,10 +152,10 @@
         }
 
         async _analyze(req) {
-            const lines = new Map();
+            const lines = new Map(), byMove = new Map();
             let depthSeen = 0, nodes = 0, nps = 0;
             const t0 = Date.now();
-            let lastInfo = 0;
+            let lastInfo = 0, lastLines = 0;
             const done = new Promise((resolve) => {
                 this.cur = (l) => {
                     if (l.indexOf('info ') === 0) {
@@ -167,10 +168,16 @@
                         const old = lines.get(info.multipv);
                         if (bound && old) return;
                         lines.set(info.multipv, info);
+                        const om = byMove.get(info.move);
+                        if (!om || info.depth >= om.depth) byMove.set(info.move, info);
                         depthSeen = Math.max(depthSeen, info.depth);
                         const mn = /\bnodes (\d+)/.exec(l), mp = /\bnps (\d+)/.exec(l);
                         if (mn && info.multipv === 1) nodes = Number(mn[1]);
                         if (mp && info.multipv === 1) nps = Number(mp[1]);
+                        if (req.onLines && Date.now() - lastLines > 400 && lines.size) {                // live lines of a long analysis
+                            lastLines = Date.now();
+                            try { req.onLines(Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv), {depth: depthSeen, nodes, nps, ms: Date.now() - t0}); } catch (e) { /* optional */ }
+                        }
                         if (req.onInfo && info.multipv === 1 && Date.now() - lastInfo > 150) {          // live progress: the best move so far and the depth
                             lastInfo = Date.now();
                             try { req.onInfo({depth: info.depth, nodes, nps, ms: Date.now() - t0, move: info.move, cp: info.cp, mate: info.mate}); } catch (e) { /* the progress is optional */ }
@@ -186,6 +193,12 @@
                 this.t.post('go ' + (req.mate ? 'mate ' + req.mate + ' ' : '') + 'movetime ' + Math.max(50, Math.round(req.movetime || 1000)));
                 const best = await Promise.race([done, delay((req.movetime || 1000) + 12000).then(() => { throw new Error('the engine did not finish'); })]);
                 let list = Array.from(lines.values()).sort((a, b) => a.multipv - b.multipv);
+                if (list.length > 1 || (req.multipv || 1) > 1) {        // a depth that was not finished leaves older lines under the ranks the new ones took: every move keeps its deepest line (the lines of the deepest depth first, in their rank)
+                    const maxD = Math.max(...list.map((l) => l.depth));
+                    const all = Array.from(byMove.values());
+                    list = all.filter((l) => l.depth === maxD).sort((a, b) => a.multipv - b.multipv).concat(all.filter((l) => l.depth < maxD).sort((a, b) => lineScore(b) - lineScore(a)));
+                    list = list.slice(0, Math.max(1, req.multipv || 1));
+                }
                 const mv = best && best !== '(none)' && best !== '0000' ? best : (list[0] ? list[0].move : null);
                 const ms = Date.now() - t0;
                 if (!mv) return {best: null, none: true, lines: [], label: this.label, depth: depthSeen, nodes, nps, ms};       // no legal move: checkmate or stalemate
@@ -243,18 +256,25 @@
         return new Worker(url);
     }
 
-    /** Stockfish 19 (lite, single thread) from jsDelivr/unpkg inside a Web Worker. */
-    async function startStockfish(note) {
+    /**
+     * Stockfish 19 (single thread) inside a Web Worker: the lite build (1.6 MB) or the full build (95 MB, the big network).
+     * @param variant 'lite' | 'full'
+     */
+    async function startStockfish(note, variant, hashMb) {
+        const full = variant === 'full';
+        const files = full ? SF_FULL_FILES : SF_FILES;
+        const kJs = full ? 'sf19full.js' : 'sf19.js', kWasm = full ? 'sf19full.wasm' : 'sf19.wasm';
+        const what = full ? 'Stockfish 19 (95 MB)' : 'Stockfish 19';
         const errors = [];
-        note('Downloading Stockfish 19 (2 MB)...');
+        note('Downloading ' + what + (full ? ' (95 MB, once: it can take a minute)' : ' (2 MB)') + '...');
         let js, wasm;
         const dl = [];
-        for (const [jsUrl, wasmUrl] of SF_FILES) {
+        for (const [jsUrl, wasmUrl] of files) {
             try {
-                js = await fetchFile('sf19.js', [jsUrl], 'text');
-                wasm = await fetchFile('sf19.wasm', [wasmUrl], 'bin', (p) => note('Downloading Stockfish 19... ' + Math.round(p * 100) + ' %'));
+                js = await fetchFile(kJs, [jsUrl], 'text');
+                wasm = await fetchFile(kWasm, [wasmUrl], 'bin', (p) => note('Downloading ' + what + '... ' + Math.round(p * 100) + ' %'), full ? 900000 : 120000);
                 break;
-            } catch (e) { dl.push(errText(e)); }
+            } catch (e) { dl.push(errText(e)); js = wasm = null; }
         }
         if (!js || !wasm) throw new Error(dl.join(' | '));
         const wasmUrl = URL.createObjectURL(new Blob([wasm], {type: 'application/wasm'}));
@@ -262,11 +282,12 @@
         for (const how of ['script', 'page']) {
             let w = null;
             try {
-                note('Starting Stockfish 19 (' + how + ' worker)...');
+                note('Starting ' + what + ' (' + how + ' worker)...');
                 w = await makeWorker(jsUrl, how);
-                const eng = new UciEngine(SF_NAME, workerTransport(w));
-                await Promise.race([workerAlive(w, 25000).then(() => new Promise(() => {})), eng.init()]);
+                const eng = new UciEngine(full ? 'Stockfish 19 (full)' : (variant === 'lite' ? SF_NAME : what), workerTransport(w), hashMb);
+                await Promise.race([workerAlive(w, full ? 60000 : 25000).then(() => new Promise(() => {})), eng.init()]);
                 eng.mode = how + ' worker';
+                eng.variant = full ? 'full' : 'lite';
                 return eng;
             } catch (e) {
                 errors.push(how + ' worker: ' + errText(e));
@@ -378,6 +399,7 @@
     const Engines = {
         sf: {state: 'idle', engine: null, error: '', note: '', promise: null},
         pat: {state: 'idle', engine: null, error: '', note: '', promise: null},
+        an: {state: 'idle', engine: null, error: '', note: '', promise: null, variant: ''},        // the analysis engine: a second Stockfish, set up like chess.com's analysis
         cloud: new CloudEngine(),
         onChange() {},
         get(kind) {
@@ -385,7 +407,8 @@
             if (slot.promise) return slot.promise;
             slot.state = 'loading';
             const note = (n) => { slot.note = n; this.onChange(); };
-            slot.promise = (kind === 'sf' ? startStockfish(note) : startPatricia(note)).then((eng) => {
+            const starting = kind === 'pat' ? startPatricia(note) : kind === 'an' ? startStockfish(note, slot.variant || 'lite', 32) : startStockfish(note, 'lite', 64);
+            slot.promise = starting.then((eng) => {
                 slot.state = 'ready';
                 slot.engine = eng;
                 slot.note = 'ready (' + eng.mode + ')' + (eng.idName ? ' · the engine says: "' + eng.idName + '"' : '');
@@ -400,6 +423,20 @@
             });
             slot.promise.catch(() => {});
             return slot.promise;
+        },
+        /** The analysis engine for the engine that is chosen in the settings ('lite' or 'full'; 'off' gives null). A changed choice starts the other build. */
+        analysis(variant) {
+            if (variant === 'off') return Promise.resolve(null);
+            const slot = this.an;
+            if (slot.variant !== variant) {
+                if (slot.engine) slot.engine.terminate();
+                slot.state = 'idle';
+                slot.engine = null;
+                slot.promise = null;
+                slot.error = '';
+                slot.variant = variant;
+            }
+            return this.get('an');
         },
         retry(kind) {
             const slot = this[kind];

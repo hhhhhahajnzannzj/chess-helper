@@ -718,7 +718,7 @@
             posSet = new Set();
             for (const [side, name, moves] of GAMBIT_DATA) {
                 lines++;
-                let board = START_BOARD.slice(), turn = 'w';
+                let board = START_BOARD.slice(), turn = 'w', ply = 0;
                 for (const tok of moves.split(' ')) {
                     const [uci, kind] = tok.split(':');
                     const k = KEY(board, turn);
@@ -727,23 +727,28 @@
                         let arr = map.get(k);
                         if (!arr) map.set(k, arr = []);
                         if (!arr.some((x) => x.move === uci)) {
-                            arr.push({move: uci, name, kind});
+                            arr.push({move: uci, name, kind, ply});
                             entries++;
                         }
                     }
                     board = applyUci(board, uci);
                     turn = other(turn);
+                    ply++;
                 }
                 posSet.add(KEY(board, turn));
             }
         }
         const ensure = () => { if (!map) build(); };
         return {
-            /** The book moves for the side to move; mode 1 (Traps) uses only the moves that cost next to nothing, mode 2 (Troll Gambit) all of them. */
-            candidates(board, turn, mode) {
+            /**
+             * The book moves for the side to move; mode 1 (Traps) uses only the moves that cost next to nothing, mode 2 (Troll Gambit) all of them.
+             * @param maxMove for the Troll Gambit: only moves that stand at move number `maxMove` or earlier (0 = no limit)
+             */
+            candidates(board, turn, mode, maxMove) {
                 if (!mode) return [];
                 ensure();
-                const arr = map.get(KEY(board, turn)) || [];
+                let arr = map.get(KEY(board, turn)) || [];
+                if (mode >= 2 && maxMove > 0) arr = arr.filter((x) => Math.floor(x.ply / 2) + 1 <= maxMove);
                 return mode >= 2 ? arr.slice() : arr.filter((x) => x.kind === 't');
             },
             isBook(board, turn) {
@@ -763,8 +768,8 @@
      * @param lines the engine's lines (best first) of this position
      * @returns {move, line, name, kind} or null
      */
-    function gambitChoice(board, turn, mode, lines, rnd) {
-        const cands = gambits.candidates(board, turn, mode);
+    function gambitChoice(board, turn, mode, lines, rnd, maxMove) {
+        const cands = gambits.candidates(board, turn, mode, maxMove);
         if (!cands.length || !lines || !lines.length) return null;
         const top = lineScore(lines[0]);
         if (top >= 400 || top <= -200) return null;

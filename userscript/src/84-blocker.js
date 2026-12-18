@@ -2,12 +2,13 @@
     const blocker = (() => {
         const host = document.createElement('div');
         host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147482990;';
-        let st = null;                          // {el, flipped, allow: Set(square), mode: 1 dim | 2 black, released}
-        let down = null;                        // a gesture that started on an allowed square: {sq, x, y, t}
-        let taps = [];                          // times of the latest taps on blocked squares (4 quick taps free the board)
+        let st = null;                          // {el, flipped, allow: Set(square), mode: 1 on | 2 black, released, sig}
+        let down = null;                        // a gesture that started on an allowed square: {sq, x, y, t, target, sent}
         let downTimer = 0;
         let raf = 0, lastRect = '';
         let onFree = () => {};
+        // a finger or mouse button is down somewhere on the page (the page may change the board while a piece is carried: the helper must not react to that)
+        const press = {down: false, since: 0, upAt: 0};
 
         const rect = () => st && st.el.isConnected ? st.el.getBoundingClientRect() : null;
         /** The square (0..63) under a screen point, or -1. */
@@ -66,65 +67,75 @@
 
         // ---- the events: decided by where the pointer is, not by what the page's hit test says
         const stop = (e) => {
-            e.preventDefault();
+            if (e.cancelable) e.preventDefault();                       // (a touch that is already scrolling cannot be cancelled: the page is still not told about it)
             e.stopImmediatePropagation();
         };
-        function synth(e, c) {                  // the same kind of event again, but at another point
-            const base = {bubbles: true, cancelable: true, composed: true, view: window, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y, button: e.button || 0, buttons: 0};
-            let n = null;
+        /** A copy of event `e` (of kind `type`) at another point. Returns null when the browser cannot build it. */
+        function synth(e, type, c) {
+            const base = {bubbles: true, cancelable: true, composed: true, view: window, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y, button: e.button || 0};
             try {
-                if (/^pointer/.test(e.type)) n = new PointerEvent(e.type, Object.assign(base, {pointerId: e.pointerId, pointerType: e.pointerType, isPrimary: e.isPrimary}));
-                else if (/^mouse/.test(e.type)) n = new MouseEvent(e.type, base);
-                else if (e.type === 'touchend' || e.type === 'touchcancel') {
-                    const t0 = e.changedTouches && e.changedTouches[0];
-                    const t = new Touch({identifier: t0 ? t0.identifier : 0, target: t0 ? t0.target : e.target, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y});
-                    n = new TouchEvent(e.type, {bubbles: true, cancelable: true, composed: true, changedTouches: [t], touches: [], targetTouches: []});
+                if (/^pointer/.test(type)) return new PointerEvent(type, Object.assign(base, {pointerId: e.pointerId || 1, pointerType: e.pointerType || 'mouse', isPrimary: e.isPrimary !== false, buttons: type === 'pointermove' ? 1 : 0}));
+                if (/^mouse/.test(type)) return new MouseEvent(type, Object.assign(base, {buttons: type === 'mousemove' ? 1 : 0}));
+                if (type === 'touchend' || type === 'touchmove' || type === 'touchcancel') {
+                    const t0 = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]);
+                    const tgt = (down && down.target) || (t0 && t0.target) || e.target;
+                    const t = new Touch({identifier: t0 ? t0.identifier : 0, target: tgt, clientX: c.x, clientY: c.y, screenX: c.x, screenY: c.y, pageX: c.x + window.scrollX, pageY: c.y + window.scrollY});
+                    return new TouchEvent(type, {bubbles: true, cancelable: true, composed: true, view: window, changedTouches: [t], touches: type === 'touchmove' ? [t] : [], targetTouches: type === 'touchmove' ? [t] : []});
                 }
-            } catch (err) { n = null; }
-            return n;
+            } catch (err) { /* this kind of event cannot be built here */ }
+            return null;
         }
+        const innermost = (e) => {
+            try {
+                const path = e.composedPath && e.composedPath();
+                if (path && path.length && path[0] && path[0].dispatchEvent) return path[0];
+            } catch (err) { /* use the plain target */ }
+            return e.target;
+        };
+        const DOWN_TYPES = {pointerdown: 1, mousedown: 1, touchstart: 1};
+        const UP_TYPES = {pointerup: 1, mouseup: 1, touchend: 1, pointercancel: 1, touchcancel: 1};
         function onDown(e) {
-            if (!st || st.released || e.__chh) return;
+            if (e.__chh || !DOWN_TYPES[e.type]) return;
+            press.down = true;
+            press.since = Date.now();
+            if (!st || st.released) return;
             const p = pointOf(e), sq = squareAt(p.x, p.y);
             if (sq < 0) return;
             if (st.allow.has(sq)) {
-                if (e.type === 'pointerdown' || e.type === 'mousedown' || e.type === 'touchstart') down = {sq, x: p.x, y: p.y, t: Date.now(), sent: {}};
+                down = {sq, x: p.x, y: p.y, t: Date.now(), sent: {}, target: innermost(e)};
                 return;
             }
             down = null;
-            stop(e);                            // a touch on a blocked square: nothing happens
-            if (e.type === 'pointerdown' || e.type === 'touchstart') {
-                const now = Date.now();
-                taps = taps.filter((t) => now - t < 1400);
-                taps.push(now);
-                if (taps.length >= 4) {
-                    taps = [];
-                    free();
-                }
-            }
+            stop(e);                            // a touch on a blocked square: nothing happens, however often it is tried
         }
         function onUp(e) {
-            if (!st || st.released || e.__chh) return;
+            if (e.__chh || !UP_TYPES[e.type]) return;
+            press.down = false;
+            press.upAt = Date.now();
+            if (!st || st.released) return;
             const p = pointOf(e);
             const d = down;
             if (blockedAt(p.x, p.y)) {
                 stop(e);
-                // a piece was picked up on the box square and dropped on a blocked one: the page gets the same release again, but at the box square, so the piece goes back.
-                // A gesture ends with several events (pointerup, mouseup, touchend): each kind is sent once.
-                if (d && !d.sent[e.type] && Date.now() - d.t < 60000) {
+                // A piece was picked up on a box square and dropped on a blocked one. The page never hears about the drop: instead it gets the same
+                // gesture again, but ending on the box square it started from (first a move there, then the release), sent to the element the gesture
+                // began on, so that the piece goes back. A gesture ends with several events (pointerup, mouseup, touchend): each kind is replayed once.
+                if (d && !d.sent[e.type] && Date.now() - d.t < 120000) {
                     d.sent[e.type] = true;
                     const c = centreOf(d.sq);
-                    const n = synth(e, c);
-                    if (n) {
+                    const kinds = /^pointer/.test(e.type) ? ['pointermove', e.type] : /^touch/.test(e.type) ? ['touchmove', e.type] : ['mousemove', e.type];
+                    const target = (d.target && d.target.isConnected ? d.target : null) || document.elementFromPoint(c.x, c.y) || document.body;
+                    for (const kind of kinds) {
+                        const n = synth(e, kind, c);
+                        if (!n) continue;
                         n.__chh = true;
-                        const target = document.elementFromPoint(c.x, c.y) || document.body;
                         try { target.dispatchEvent(n); } catch (err) { /* the page keeps the piece in its hand: tapping the box square puts it down */ }
                     }
                 }
             }
-            if (d && (e.type === 'pointerup' || e.type === 'mouseup' || e.type === 'touchend' || e.type === 'pointercancel' || e.type === 'touchcancel')) {
+            if (d) {
                 clearTimeout(downTimer);
-                downTimer = setTimeout(() => { if (down === d) down = null; }, 400);        // the other release events of the same gesture still follow
+                downTimer = setTimeout(() => { if (down === d) down = null; }, 500);        // the other release events of the same gesture still follow
             }
         }
         function onClick(e) {
@@ -133,8 +144,9 @@
             if (blockedAt(p.x, p.y)) stop(e);
         }
         const opts = {capture: true, passive: false};
-        for (const t of ['pointerdown', 'mousedown', 'touchstart']) window.addEventListener(t, onDown, opts);
-        for (const t of ['pointerup', 'mouseup', 'touchend', 'pointercancel', 'touchcancel']) window.addEventListener(t, onUp, opts);
+        for (const t of Object.keys(DOWN_TYPES)) window.addEventListener(t, onDown, opts);
+        for (const t of Object.keys(UP_TYPES)) window.addEventListener(t, onUp, opts);
+        window.addEventListener('blur', () => { press.down = false; press.upAt = Date.now(); });
         for (const t of ['click', 'dblclick', 'auxclick', 'contextmenu']) window.addEventListener(t, onClick, opts);
 
         function free() {
@@ -143,13 +155,19 @@
             host.textContent = '';
             onFree();
         }
+        const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
         return {
             host,
-            /** @param allow squares that stay free; promotion: the whole file of the target stays free (the piece chooser sits there) */
-            show(el, flipped, allow, mode) {
-                st = {el, flipped, allow: new Set(allow), mode, released: false};
-                down = null;
-                taps = [];
+            /**
+             * @param allow squares that stay free (the squares of every move that is shown; a promotion frees the whole file of the target)
+             * @param sig   the position the blocker belongs to. Showing it again for the same position keeps the gesture that is going on.
+             */
+            show(el, flipped, allow, mode, sig) {
+                const set = new Set(allow);
+                if (st && !st.released && st.el === el && st.flipped === flipped && st.mode === mode && st.sig === sig && sameSet(st.allow, set)) return;
+                const same = !!st && !st.released && st.sig === sig && st.el === el;       // the same position: only the free squares change
+                st = {el, flipped, allow: set, mode, released: false, sig};
+                if (!same) down = null;
                 lastRect = '';
                 build();
                 if (!host.isConnected) document.documentElement.appendChild(host);
@@ -165,6 +183,13 @@
             },
             active: () => !!st && !st.released,
             released: () => !!st && st.released,
+            sig: () => (st ? st.sig : null),
+            /** A finger or the mouse button is down on the page, or was a moment ago. */
+            held() {
+                const now = Date.now();
+                if (press.down) return now - press.since < 20000;
+                return now - press.upAt < 450;
+            },
             free,
             set onFree(f) { onFree = f; },
             blockedAt, squareAt

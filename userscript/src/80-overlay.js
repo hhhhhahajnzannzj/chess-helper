@@ -20,6 +20,7 @@
         switch (cls) {
             case 'brilliant': t('!!', u * 11); break;
             case 'great': t('!', u * 13); break;
+            case 'tricky': t('!?', u * 11); break;
             case 'best': {
                 const pts = [];
                 for (let i = 0; i < 10; i++) {
@@ -71,14 +72,17 @@
             svgEl('line', {x1: x1 + ux * 0.28, y1: y1 + uy * 0.28, x2: ex, y2: ey, stroke: col, 'stroke-width': main ? 0.17 : 0.13, 'stroke-linecap': 'round', opacity: main ? 0.92 : 0.82, 'data-line': m.kind}, svg);
             const px = -uy, py = ux;
             svgEl('polygon', {points: [x2 - ux * 0.08, y2 - uy * 0.08, ex + px * head, ey + py * head, ex - px * head, ey - py * head].join(','), fill: col, opacity: main ? 0.96 : 0.86, 'data-arrow': m.kind}, svg);
-            if (m.label) {                                  // the label: a dark box on top of the destination square, big enough to read
-                const py0 = Math.min(Math.max(ty + 0.02 + stacked * 0.44, 0.02), 7.52);
+            if (m.label) {                                  // the label: a dark box next to the destination square, big enough to read on a phone
+                const w = 1.4, h = m.sub ? 0.7 : 0.42;
+                const px0 = Math.min(Math.max(tx + 0.5 - w / 2, 0.02), 8 - w - 0.02);
+                let py0 = ty - h - 0.02 - stacked * (h + 0.03);                 // above the square when there is room, else below it
+                if (py0 < 0.02) py0 = Math.min(ty + 1.02 + stacked * (h + 0.03), 8 - h - 0.02);
                 const g = svgEl('g', {'data-pill': m.kind}, svg);
-                svgEl('rect', {x: tx + 0.03, y: py0, width: 0.94, height: m.sub ? 0.42 : 0.3, rx: 0.08, fill: '#0b0f16', 'fill-opacity': 0.94, stroke: col, 'stroke-width': 0.045}, g);
-                const t1 = svgEl('text', {x: tx + 0.5, y: py0 + 0.24, 'text-anchor': 'middle', 'font-size': 0.25, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
+                svgEl('rect', {x: px0, y: py0, width: w, height: h, rx: 0.1, fill: '#0b0f16', 'fill-opacity': 0.95, stroke: col, 'stroke-width': 0.06}, g);
+                const t1 = svgEl('text', {x: px0 + w / 2, y: py0 + (m.sub ? 0.32 : 0.31), 'text-anchor': 'middle', 'font-size': 0.31, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
                 t1.textContent = m.label;
                 if (m.sub) {
-                    const t2 = svgEl('text', {x: tx + 0.5, y: py0 + 0.38, 'text-anchor': 'middle', 'font-size': 0.115, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
+                    const t2 = svgEl('text', {x: px0 + w / 2, y: py0 + 0.58, 'text-anchor': 'middle', 'font-size': 0.21, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
                     t2.textContent = m.sub;
                 }
             }
@@ -97,7 +101,9 @@
             }
             for (const b of state.badges) {                  // the icon of the move that was just played, beside the piece (top right corner of its square)
                 const [x, y] = cell(b.sq, state.flipped);
-                drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
+                const g = drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
+                if (b.prov) g.setAttribute('opacity', '0.75');                   // provisional: from the quick pass, the long analysis may still change it
+                g.setAttribute('data-prov', b.prov ? '1' : '0');
             }
         }
         function place() {
