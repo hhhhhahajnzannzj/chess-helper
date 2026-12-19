@@ -665,7 +665,7 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await clickBtn(page, 'Game Review');
             let txt = null, t0 = Date.now();
             do { txt = await cardText(); if (txt && /Brilliant/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
-            ok(txt && /Game Review/.test(txt) && /White/.test(txt) && /Black/.test(txt), 'the Game Review card is there after ' + (Date.now() - t0) + ' ms: ' + JSON.stringify(txt && txt.replace(/\s+/g, ' ').slice(0, 120)));
+            ok(txt && /Game review/.test(txt) && /White/.test(txt) && /Black/.test(txt), 'the Game review card is there after ' + (Date.now() - t0) + ' ms: ' + JSON.stringify(txt && txt.replace(/\s+/g, ' ').slice(0, 120)));
             for (const lab of ['Brilliant', 'Great', 'Tricky', 'Best', 'Excellent', 'Good', 'Book', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder']) ok(txt && txt.indexOf(lab) >= 0, 'the table has the row ' + lab);
             ok((await cardHas('.rev .acc .box')) === 2, 'two accuracy boxes (White, Black)');
             ok((await cardHas('.rev .graph')) === 1, 'the eval graph is drawn');
@@ -678,9 +678,26 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = [...r.querySelectorAll('.rev button')].find((x) => x.textContent.indexOf('Next mistake') >= 0); if (b) b.click(); });
             await page.waitForTimeout(300);
             txt = await cardText();
-            ok(/Blunder/.test(txt) && /Better:/.test(txt), 'Next mistake shows the blunder and the better move: ' + JSON.stringify((txt || '').replace(/\s+/g, ' ').slice(0, 180)));
+            ok(/Blunder/.test(txt) && /Best move: /.test(txt) && /Played move: /.test(txt), 'Next mistake shows the blunder, the played move and the best move: ' + JSON.stringify((txt || '').replace(/\s+/g, ' ').slice(0, 220)));
             ok((await cardHas('.rev svg polygon[fill="#81b64c"]')) >= 1, 'the better move is drawn as a green arrow');
-            ok((await cardHas('.rev .coach')) === 1 && /Better:/.test(await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev .coach'); return c ? c.innerText : ''; })), 'our own coach note explains the blunder');
+            const coachTxt = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev .coach'); return c ? c.innerText : ''; });
+            ok((await cardHas('.rev .coach')) === 1 && /^(This sharply worsens your position\. Try |This allows your opponent to force mate in )/.test(coachTxt), 'our own coach note explains the blunder: ' + JSON.stringify(coachTxt));
+            ok(/Estimated rating: White /.test(txt) && /Move breakdown/.test(txt) && /Accuracy/.test(txt) && /Evaluation/.test(txt) && /Eval graph/.test(txt) && /Coach note/.test(txt), 'the review card has the labels: Accuracy, Estimated rating, Move breakdown, Evaluation, Eval graph, Coach note');
+            ok(/Opening: /.test(txt) && (/ECO [A-E]\d\d/.test(txt) || /Opening not recognized/.test(txt)), 'the Opening field has a name + ECO (or says not recognized): ' + JSON.stringify((txt.match(/Opening: [^\n]*/) || [''])[0]));
+            ok((await cardHas('.rev button')) >= 7, 'the card has the review controls');
+            await clickBtn(page, 'Retry move');
+            await page.waitForTimeout(300);
+            const retryTxt = await cardText();
+            ok(/Try another move/.test(retryTxt) && /Back to review/.test(retryTxt), 'Retry move shows the position to try another move: ' + JSON.stringify((retryTxt || '').match(/Try another move[^\n]*/)));
+            await clickBtn(page, 'Back to review');
+            await page.waitForTimeout(300);
+            ok(/Blunder/.test(await cardText()), 'Back to review returns to the move');
+            await clickBtn(page, 'Hide best move');
+            await page.waitForTimeout(300);
+            ok((await cardHas('.rev svg polygon[fill="#81b64c"]')) === 0, 'Hide best move hides the best-move arrow');
+            await clickBtn(page, 'Show best move');
+            await page.waitForTimeout(300);
+            ok((await cardHas('.rev svg polygon[fill="#81b64c"]')) >= 1, 'Show best move shows it again');
             const engLines = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev .lines'); return c ? c.innerText : ''; });
             ok(/Engine lines /.test(engLines) && /1\) /.test(engLines), 'engine lines from the open-source Stockfish are shown: ' + JSON.stringify(engLines.slice(0, 160)));
             const revTxt2 = await cardText();
@@ -705,7 +722,7 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await clickBtn(page, 'Game Review');
             t0 = Date.now();
             do { txt = await cardText(); if (txt && /Brilliant/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
-            ok(txt && /Game Review/.test(txt) && /Brilliant/.test(txt), 'the review can be run again');
+            ok(txt && /Game review/.test(txt) && /Brilliant/.test(txt), 'the review can be run again');
             await mark(page);
             await page.evaluate((f) => setPos(f, [], false), START);
             await waitStatus(page, /Move the/, 60000);
@@ -1119,7 +1136,7 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await waitStatus(page, /Move the/, 60000);
             const btns = await cardButtons(page);
             const joined = btns.join(' | ');
-            for (const lab of ['Tablebase:', 'Danger check:', 'Safe-Move mode:', 'Opening + replies:', 'Opponent profile:', 'Smart clock:', 'Eval bar:', 'Premove hint:', 'Self-test', 'Site adapters:'])
+            for (const lab of ['Tablebase:', 'Danger check:', 'Safe-Move mode:', 'Opening + replies:', 'Opponent profile:', 'Smart clock:', 'Eval bar:', 'Premove hint:', 'Self-test', 'Site adapters:', 'Coach notes + engine lines:'])
                 ok(joined.indexOf(lab) >= 0, 'toggle/button present: ' + lab);
             ok(!/Copy FEN|Copy PGN|Copy report/.test(joined), 'the copy buttons are gone');
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));

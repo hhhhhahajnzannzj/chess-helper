@@ -98,11 +98,11 @@ for (const k of ['tablebase', 'danger', 'safeMode', 'openingReplies', 'oppProfil
 // ---- 7) eval bar + mate counter
 {
     const b1 = C.evalBarModel(120, null, 'w');
-    ok(b1.whitePct > 50 && b1.label === '+1.20' && b1.blackPct === 100 - b1.whitePct, 'white +1.20: ' + JSON.stringify(b1));
+    ok(b1.whitePct > 50 && b1.label === '+1.2' && b1.blackPct === 100 - b1.whitePct, 'white +1.2: ' + JSON.stringify(b1));
     const b2 = C.evalBarModel(120, null, 'b');
-    ok(b2.whitePct < 50 && b2.label === '-1.20', 'black +1.20 is white -1.20: ' + JSON.stringify(b2));
+    ok(b2.whitePct < 50 && b2.label === '-1.2', 'black +1.2 is white -1.2: ' + JSON.stringify(b2));
     const b3 = C.evalBarModel(null, 3, 'w');
-    ok(b3.whitePct === 100 && b3.label === '+M3' && b3.mate === 3, 'mate counter +M3: ' + JSON.stringify(b3));
+    ok(b3.whitePct === 100 && b3.label === 'M3' && b3.mate === 3, 'mate counter M3: ' + JSON.stringify(b3));
     const b4 = C.evalBarModel(null, 2, 'b');
     ok(b4.whitePct === 0 && b4.label === '-M2', 'black mates in 2: ' + JSON.stringify(b4));
 }
@@ -144,11 +144,62 @@ for (const k of ['tablebase', 'danger', 'safeMode', 'openingReplies', 'oppProfil
 {
     const board = C.applyUci(C.START_BOARD, 'f2f3');
     const n1 = C.coachNote({cls: 'blunder', loss: 44.3, move: 'g2g4', best: 'd1h5', board});
-    ok(/^Blunder: this move gives away 44% win chance/.test(n1) && /Better: /.test(n1), 'blunder coach note: ' + n1);
+    ok(/^This sharply worsens your position\. Try /.test(n1), 'blunder coach note: ' + n1);
     const n2 = C.coachNote({cls: 'best', loss: 0, move: 'e2e4', board: C.START_BOARD});
-    ok(/^Best: /.test(n2), 'best coach note: ' + n2);
+    ok(/^You found the best move\./.test(n2), 'best coach note: ' + n2);
     ok(C.coachNote(null) === '', 'no ply -> no note');
     ok(C.pvLineText(C.START_BOARD, ['e2e4', 'e7e5', 'g1f3'], 3) === 'e4 e5 Nf3', 'pvLineText: ' + C.pvLineText(C.START_BOARD, ['e2e4', 'e7e5', 'g1f3'], 3));
+}
+
+// ---- accuracy blend (spec: weighted arithmetic mean + harmonic mean, Book excluded)
+{
+    const flat = [50, 50, 50, 50, 50, 50, 50, 50];
+    ok(C.volatilityWeight(flat, 3) === 0.5, 'flat win% -> weight floor 0.5');
+    const wild = [0, 100, 0, 100, 0, 100, 0, 100, 0, 100];
+    ok(C.volatilityWeight(wild, 4) === 12, 'wild win% -> weight capped at 12');
+    const ww = [50, 60, 55, 70, 40, 50, 65, 45, 30];
+    const moves = [{accuracy: 100, cls: 'best', index: 0}, {accuracy: 80, cls: 'good', index: 1}, {accuracy: 20, cls: 'blunder', index: 2}, {accuracy: 99, cls: 'book', index: 3}];
+    const ws = moves.filter((m) => m.cls !== 'book').map((m) => ({a: m.accuracy, w: C.volatilityWeight(ww, m.index)}));
+    const weighted = ws.reduce((s2, x) => s2 + x.a * x.w, 0) / ws.reduce((s2, x) => s2 + x.w, 0);
+    const harmonic = 3 / (1 / 100 + 1 / 80 + 1 / 20);
+    const exp = (weighted + harmonic) / 2;
+    const got = C.computeGameAccuracy(moves, ww);
+    ok(Math.abs(got - exp) < 1e-9, 'blend = (weighted mean + harmonic mean)/2: ' + got + ' vs ' + exp);
+    const noBook = C.computeGameAccuracy(moves.slice(0, 3), ww);
+    ok(Math.abs(got - noBook) < 1e-9, 'Book moves are excluded from accuracy');
+    ok(C.computeGameAccuracy([{accuracy: null, cls: 'book', index: 0}], ww) === null, 'only Book moves -> no accuracy');
+    ok(Math.abs(C.computeGameAccuracy([{accuracy: 90, cls: 'best', index: 0}], ww) - 90) < 1e-9, 'one move -> its accuracy');
+    ok(C.computeGameAccuracy([{accuracy: 0, cls: 'blunder', index: 0}, {accuracy: 90, cls: 'best', index: 1}], ww) < 50, 'a zero-accuracy move drives the harmonic mean to 0');
+}
+
+// ---- classification rules aligned with the public Expected-Points spec (11 labels kept)
+{
+    const cls = (o) => C.classifyMove(Object.assign({winBefore: 50, winAfter: 50, playedIsBest: false, secondWin: null, sacrifice: false, afterSpread: null, missedMate: false, missedPunish: false}, o));
+    ok(cls({playedIsBest: true}) === 'best' && cls({winAfter: 49.6}) === 'best', 'Best: top choice or ΔE≈0');
+    ok(cls({winAfter: 48.0}) === 'excellent' && cls({winAfter: 47.9}) === 'good', 'Excellent <=2, Good <=5');
+    ok(cls({winAfter: 44.9}) === 'inaccuracy' && cls({winAfter: 39.9}) === 'mistake' && cls({winAfter: 29.9}) === 'blunder', 'Inaccuracy <=10, Mistake <=20, Blunder >20');
+    ok(cls({winBefore: 70, winAfter: 68.5, playedIsBest: true, sacrifice: true}) === 'brilliant', 'Brilliant: sound sacrifice, near-best, not losing, not already winning');
+    ok(cls({winBefore: 70, winAfter: 40, playedIsBest: false, sacrifice: true}) !== 'brilliant', 'a losing sacrifice is not Brilliant');
+    ok(cls({winBefore: 93, winAfter: 93, playedIsBest: true, sacrifice: true}) !== 'brilliant', 'already completely winning -> not Brilliant');
+    ok(cls({playedIsBest: true, secondWin: 40}) === 'great' && cls({playedIsBest: true, secondWin: 45}) === 'best', 'Great: only-move when 2nd best is >=10 win% worse');
+    ok(cls({winBefore: 60, winAfter: 52, missedPunish: true}) === 'miss', 'Miss: fails to punish an opponent mistake while keeping a playable eval');
+    ok(cls({winBefore: 60, winAfter: 57, missedMate: true}) === 'miss', 'Miss: missed forced mate while still playable');
+    ok(cls({winBefore: 60, winAfter: 20, missedMate: true}) === 'blunder', 'mate to lost is still Blunder');
+    ok(C.REVIEW_CLASSES.length === 11 && C.REVIEW_CLASSES.includes('tricky'), '11 labels kept');
+}
+
+// ---- opening ECO + GPT coach templates
+{
+    ok(C.openingEco('Italian Rousseau') === 'C50' && C.openingEco('Albin Countergambit') === 'D08' && C.openingEco('Unknown Opening') === '', 'openingEco maps known names');
+    const board = C.applyUci(C.START_BOARD, 'f2f3');
+    ok(/^A standout move\./.test(C.coachNote({cls: 'brilliant', sacrifice: true, board, move: 'g2g4'})), 'Brilliant coach template');
+    ok(/^You found a key move/.test(C.coachNote({cls: 'great', board, move: 'g2g4'})), 'Great coach template');
+    ok(/^This allows your opponent to force mate in 3\./.test(C.coachNote({cls: 'blunder', board, move: 'g2g4', oppMate: 3})), 'mate-specific blunder note');
+    ok(/^You had a forced mate in 2, starting with /.test(C.coachNote({cls: 'miss', board, move: 'g2g4', best: 'd1h5', hadMate: 2})), 'missed-mate note');
+    ok(/^A small slip\./.test(C.coachNote({cls: 'inaccuracy', board, move: 'g2g4', best: 'd1h5'})), 'Inaccuracy coach template');
+    ok(/^This makes your position noticeably worse\./.test(C.coachNote({cls: 'mistake', board, move: 'g2g4', best: 'd1h5'})), 'Mistake coach template');
+    const how = require('fs').readFileSync(require('path').join(__dirname, '..', 'chess-helper.user.js'), 'utf8');
+    for (const line of ['Move labels:', 'Accuracy:', 'Eval bar:', 'Eval graph:', 'Best-move arrow:', 'Opening name:', 'Coach comments:', 'Retry:']) ok(how.indexOf(line) >= 0, 'How to use has: ' + line);
 }
 
 // ---- copy feature removed (buttons / helpers gone)

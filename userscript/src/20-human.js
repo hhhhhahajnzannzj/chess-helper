@@ -18,7 +18,7 @@
 
     /** Lichess win chance (0..100) of a score in centipawns. */
     function winPct(cp) {
-        const c = Math.max(-1500, Math.min(1500, cp));
+        const c = Math.max(-1000, Math.min(1000, cp));
         return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * c)) - 1);
     }
 

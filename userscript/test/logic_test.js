@@ -266,8 +266,8 @@ function nodeTransport(cmd, args) {
     {
         const cls = (loss, best) => C.classifyMove({winBefore: 50, winAfter: 50 - loss, playedIsBest: !!best, secondWin: null, sacrifice: false});
         ok(cls(0, true) === 'best' && cls(0.04) === 'best', 'no loss = best');
-        ok(cls(0.6) === 'excellent' && cls(2.4) === 'excellent', 'up to 2.5 % = excellent');
-        ok(cls(2.6) === 'good' && cls(4.9) === 'good', '2.5 to 5 % = good');
+        ok(cls(0.6) === 'excellent' && cls(2.0) === 'excellent', 'up to 2 % = excellent');
+        ok(cls(2.1) === 'good' && cls(4.9) === 'good', '2 to 5 % = good');
         ok(cls(5.1) === 'inaccuracy' && cls(9.9) === 'inaccuracy', 'up to 10 % = inaccuracy');
         ok(cls(10.1) === 'mistake' && cls(19.9) === 'mistake', 'up to 20 % = mistake');
         ok(cls(20.5) === 'blunder' && cls(70) === 'blunder', 'more than 20 % = blunder');
@@ -275,7 +275,7 @@ function nodeTransport(cmd, args) {
     ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 30, sacrifice: false}) === 'great', 'only move = great');
     ok(C.classifyMove({winBefore: 60, winAfter: 59.8, playedIsBest: true, secondWin: 58, sacrifice: true}) === 'brilliant', 'a sacrifice that keeps the position = brilliant');
     ok(C.classifyMove({winBefore: 50, winAfter: 47, playedIsBest: false}) === 'good' && C.classifyMove({winBefore: 50, winAfter: 41, playedIsBest: false}) === 'inaccuracy', 'good / inaccuracy');
-    ok(C.classifyMove({winBefore: 50, winAfter: 35, playedIsBest: false}) === 'mistake' && C.classifyMove({winBefore: 80, winAfter: 65, playedIsBest: false}) === 'miss' && C.classifyMove({winBefore: 50, winAfter: 20, playedIsBest: false}) === 'blunder', 'mistake / miss / blunder');
+    ok(C.classifyMove({winBefore: 50, winAfter: 35, playedIsBest: false}) === 'mistake' && C.classifyMove({winBefore: 80, winAfter: 65, playedIsBest: false, missedPunish: true}) === 'miss' && C.classifyMove({winBefore: 50, winAfter: 20, playedIsBest: false}) === 'blunder', 'mistake / miss (failed to punish) / blunder');
     // ---- Tricky (2.6 rule): not the first choice, tiny loss, a hard spot for the opponent (afterSpread >= 12)
     {
         ok(C.classifyMove({winBefore: 50, winAfter: 47, playedIsBest: false, afterSpread: 20}) === 'tricky', 'a good move that leaves only one reply is Tricky');

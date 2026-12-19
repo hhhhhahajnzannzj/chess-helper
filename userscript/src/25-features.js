@@ -168,7 +168,7 @@
         const nm = name !== undefined ? name : (typeof gambits !== 'undefined' && gambits.openingName ? gambits.openingName(board, turn) : '');
         const reps = topReplies(board, lines, 2);
         const parts = [];
-        if (nm) parts.push('Opening: ' + nm);
+        if (nm) { const eco = openingEco(nm); parts.push('Opening: ' + nm + (eco ? ' (ECO ' + eco + ')' : '')); }
         if (reps.length) parts.push('Opponent top replies: ' + reps.join(', '));
         return parts.join(' · ');
     }
@@ -200,17 +200,18 @@
         return b;
     }
 
-    // 7) Live eval bar with a mate counter
+    // 7) Live eval bar with a mate counter (always White's perspective; non-linear win% scaling; 100% only for forced mate)
     function evalBarModel(cp, mate, turn) {
-        let whitePct = 50, label = '';
+        let whitePct = 50, label = '0.0';
         if (mate !== null && mate !== undefined) {
             const whiteMate = turn === 'w' ? mate : -mate;
             whitePct = whiteMate > 0 ? 100 : 0;
-            label = (whiteMate > 0 ? '+M' : '-M') + Math.abs(whiteMate);
+            label = (whiteMate > 0 ? 'M' : '-M') + Math.abs(whiteMate);
         } else if (cp !== null && cp !== undefined) {
             const whiteCp = turn === 'w' ? cp : -cp;
-            whitePct = Math.max(2, Math.min(98, Math.round(winPct(whiteCp))));
-            label = (whiteCp >= 0 ? '+' : '') + (whiteCp / 100).toFixed(2);
+            whitePct = Math.max(2, Math.min(98, Math.round(winPct(whiteCp))));                 // non-linear; +10 pawns saturates below 100%, only mate reaches 100
+            const pawns = whiteCp / 100;
+            label = Math.abs(pawns) < 0.05 ? '0.0' : ((pawns > 0 ? '+' : '') + pawns.toFixed(1));
         }
         return {whitePct, blackPct: 100 - whitePct, label, mate: mate === null || mate === undefined ? null : mate};
     }
@@ -231,28 +232,34 @@
         return {ok, rows, text: 'Self-test: ' + (ok ? 'PASS' : 'FAIL') + '\n' + rows.map((r) => (r.pass ? 'PASS' : 'FAIL') + ' ' + r.name + (r.detail ? ' — ' + r.detail : '')).join('\n')};
     }
 
-    // Analysis game extras: plain-words coach notes and engine-line text (our own code, no copied text)
+    // Analysis game extras: plain-words coach notes and engine-line text (our own wording, no copied chess.com text)
     function coachNote(ply) {
         if (!ply) return '';
-        const loss = Math.max(0, Number(ply.loss) || 0);
-        const better = ply.best && ply.best !== ply.move && ply.cls !== 'book' && ply.cls !== 'best' ? describeMove(ply.board, parseUci(ply.best)) : '';
-        let note;
+        const mv = ply.board && ply.move ? describeMove(ply.board, parseUci(ply.move)) : 'This move';
+        const best = ply.best && ply.best !== ply.move && ply.board ? describeMove(ply.board, parseUci(ply.best)) : '';
+        const hadMate = ply.hadMate !== null && ply.hadMate !== undefined && ply.hadMate > 0 ? ply.hadMate : null;
+        const oppMate = ply.oppMate !== null && ply.oppMate !== undefined && ply.oppMate > 0 ? ply.oppMate : null;
         switch (ply.cls) {
-            case 'brilliant': note = 'Brilliant: a sound sacrifice that keeps the advantage.'; break;
-            case 'great': note = 'Great: the only move that keeps the win.'; break;
-            case 'tricky': note = 'Tricky: a trap that leaves the opponent only one good reply.'; break;
-            case 'best': note = 'Best: the engine\'s top choice.'; break;
-            case 'excellent': note = 'Excellent: almost as good as the engine\'s first choice.'; break;
-            case 'good': note = 'Good move, close to the engine\'s first choice.'; break;
-            case 'book': note = 'Book move from the opening book.'; break;
-            case 'inaccuracy': note = 'Inaccuracy: this move loses ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'mistake': note = 'Mistake: this move loses ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'miss': note = 'Missed win: this move gives away ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'blunder': note = 'Blunder: this move gives away ' + loss.toFixed(0) + '% win chance.'; break;
-            default: note = ((typeof REVIEW_LABELS !== 'undefined' && REVIEW_LABELS[ply.cls]) || 'Move rated') + '.';
+            case 'brilliant': return 'A standout move. Replay the best reply to see why it works.' + (ply.sacrifice ? ' It gives up material, but the sacrifice works.' : '');
+            case 'great': return 'You found a key move in a tricky position.';
+            case 'tricky': return 'A tricky move: it leaves the opponent only one good reply.';
+            case 'best': return 'You found the best move. ' + mv + ' was Stockfish\'s top choice.';
+            case 'excellent': return 'Almost as strong as the engine\'s top choice.' + (best ? ' ' + best + ' does a little more.' : '');
+            case 'good': return 'A solid move, though the engine found a stronger option.' + (best ? ' Instead of this move, ' + best + ' would have been stronger.' : '');
+            case 'book': return mv + ' follows a known opening line.';
+            case 'inaccuracy': return 'A small slip.' + (best ? ' ' + best + ' would have kept a better position.' : '');
+            case 'mistake': return 'This makes your position noticeably worse.' + (best ? ' Compare it with ' + best + '.' : '');
+            case 'miss': {
+                if (hadMate) return 'You had a forced mate in ' + hadMate + (best ? ', starting with ' + best : '') + '.';
+                return 'A missed chance: this move fails to punish the opponent\'s mistake.' + (best ? ' ' + best + ' kept the advantage.' : '');
+            }
+            case 'blunder': {
+                if (oppMate) return 'This allows your opponent to force mate in ' + oppMate + '.';
+                if (hadMate) return 'You had a forced mate in ' + hadMate + (best ? ', starting with ' + best : '') + '.';
+                return 'This sharply worsens your position.' + (best ? ' Try ' + best + ' and compare what happens next.' : '');
+            }
+            default: return ((typeof REVIEW_LABELS !== 'undefined' && REVIEW_LABELS[ply.cls]) || 'Move rated') + '.';
         }
-        if (better) note += ' Better: ' + better + '.';
-        return note;
     }
     /** The first moves of an engine line in short notation: "Nf3 Nc6 Bb5". */
     function pvLineText(board, pv, n) {
@@ -264,4 +271,57 @@
             b = applyUci(b, u);
         }
         return out.join(' ');
+    }
+
+    // Accuracy: Lichess/chess.com-style blend (weighted arithmetic mean + harmonic mean), Book moves excluded.
+    /** Std-dev of White-perspective win% in a sliding window of up to 8 positions around move index `i`, floored at 0.5, capped at 12. */
+    function volatilityWeight(whiteWins, i) {
+        const arr = whiteWins || [];
+        const a = Math.max(0, i - 3), b = Math.min(arr.length, i + 5);             // positions i-3 .. i+4 (8 positions, centred on the position before the move)
+        const w = arr.slice(a, b);
+        if (w.length < 2) return 0.5;
+        const mean = w.reduce((x, y) => x + y, 0) / w.length;
+        const sd = Math.sqrt(w.reduce((s, x) => s + (x - mean) * (x - mean), 0) / w.length);
+        return Math.max(0.5, Math.min(12, sd));
+    }
+    /**
+     * Per-side game accuracy: mean of (a) the volatility-weighted arithmetic mean of per-move accuracy and
+     * (b) the harmonic mean of per-move accuracy. Moves with cls === 'book' or no accuracy are excluded.
+     * @param moves [{accuracy, cls, index}] in game order; whiteWins positions 0..n from White's perspective (0..100)
+     */
+    function computeGameAccuracy(moves, whiteWins) {
+        const list = (moves || []).filter((m) => m && m.cls !== 'book' && m.accuracy !== null && m.accuracy !== undefined && Number.isFinite(m.accuracy));
+        if (!list.length) return null;
+        let wsum = 0, wtot = 0;
+        for (const m of list) {
+            const w = volatilityWeight(whiteWins, m.index === undefined ? 0 : m.index);
+            wsum += m.accuracy * w;
+            wtot += w;
+        }
+        const weighted = wtot > 0 ? wsum / wtot : 0;
+        let inv = 0, hasZero = false;
+        for (const m of list) {
+            if (m.accuracy <= 0) { hasZero = true; break; }
+            inv += 1 / m.accuracy;
+        }
+        const harmonic = hasZero ? 0 : list.length / inv;
+        return (weighted + harmonic) / 2;
+    }
+
+    // Opening ECO codes (approximate public ECO assignments for the book's openings; used only for display)
+    const OPENING_ECO = [
+        [/albin/i, 'D08'], [/benko/i, 'A57'], [/blackburne/i, 'C41'], [/blackmar/i, 'D00'], [/budapest/i, 'A52'],
+        [/center game/i, 'C21'], [/danish/i, 'C21'], [/staunton/i, 'A82'], [/elephant/i, 'C40'], [/englund/i, 'A40'],
+        [/evans/i, 'C51'], [/falkbeer/i, 'C31'], [/fishing pole/i, 'C41'], [/fried liver/i, 'C57'], [/goring/i, 'C44'],
+        [/icelandic/i, 'B01'], [/italian/i, 'C50'], [/kieseritzky/i, 'C39'], [/muzio/i, 'C37'], [/lasker/i, 'D08'],
+        [/latvian/i, 'C40'], [/legal/i, 'C41'], [/marshall/i, 'C89'], [/max lange/i, 'C56'], [/siberian/i, 'B21'],
+        [/smith-morra/i, 'B21'], [/morra/i, 'B21'], [/poisoned pawn/i, 'B97'], [/ponziani/i, 'C44'], [/queen\'s gambit/i, 'D20'],
+        [/scandinavian/i, 'B01'], [/schliemann/i, 'C63'], [/scotch/i, 'C45'], [/stafford/i, 'C40'], [/traxler/i, 'C57'],
+        [/frankenstein/i, 'C27'], [/vienna/i, 'C27'], [/wing gambit/i, 'B20']
+    ];
+    function openingEco(name) {
+        const s = String(name || '');
+        if (!s) return '';
+        for (const [re, eco] of OPENING_ECO) if (re.test(s)) return eco;
+        return '';
     }

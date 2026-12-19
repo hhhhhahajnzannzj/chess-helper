@@ -35,6 +35,14 @@
         '• Premove hint: when your best reply is the same against the opponent\'s top 2 moves, it says so.\n' +
         '• Self-test: one click PASS/FAIL for the reader, the engines and the adapters.\n' +
         '• Site adapter modules: chess.com, lichess.org and the generic reader are separate modules, so one site change or error breaks only that adapter; OFF = generic reader only.\n' +
+        '• Move labels: select a move to see how it compares with Stockfish\'s top choice from the same position.\n' +
+        '• Accuracy: compare White\'s and Black\'s accuracy to see how closely each side\'s moves matched the engine\'s recommendations. Accuracy isn\'t the chance of winning; Book moves are left out.\n' +
+        '• Eval bar: see who stands better in the current position. + favors White, − favors Black, and M3 means the favored side can force mate in three.\n' +
+        '• Eval graph: select a point on the graph to jump to that position. Look for big swings to find turning points.\n' +
+        '• Best-move arrow: select a move to see the arrow for Stockfish\'s top choice from before that move was played.\n' +
+        '• Opening name: check the Opening field to see the last opening name matched in the moves played.\n' +
+        '• Coach comments: read the note under the selected move to see what it kept, missed, or gave up.\n' +
+        '• Retry: select Retry move on a reviewed move to see that position again and try another move; your original game stays unchanged.\n' +
         '• Device: a PC or laptop gets the PC layout, a phone gets the mobile layout (bigger buttons, touch first).\n' +
         '• Think time: Instant, Fast, Normal, Deep. With little time on your clock it thinks faster by itself.\n' +
         '• Hide the site arrows: hides the green hint arrow of chess.com.\n' +
@@ -94,7 +102,7 @@
             return e;
         };
         const api = {host, onChange() {}, onClose() {}, onReview() {}, onSelfTest() {}, debugLines: [], engineInfo: () => ''};
-        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0};
+        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0, showBest: true, retry: false};
         const shown = (k) => settings.shown[k] !== false;
         let howOpen = false, choosing = false, pickingGambit = false;
         let asking = null;                                  // {text, yesLabel, onYes}: a question shown inside the window (a page dialog may be blocked)
@@ -322,6 +330,7 @@
         api.hideReview = () => {
             reviewState.busy = false;
             reviewState.result = null;
+            reviewState.retry = false;
             api.refresh();
         };
         api.showReview = (result, mine, scoreText) => {
@@ -330,6 +339,8 @@
             reviewState.mine = mine;
             reviewState.score = scoreText || '';
             reviewState.ply = 0;
+            reviewState.showBest = true;
+            reviewState.retry = false;
             if (settings.collapsed) save('collapsed', false);
             api.refresh();
             try { $('rev').scrollIntoView({block: 'nearest'}); } catch (e) { /* not important */ }
@@ -343,7 +354,8 @@
         function boardSvg(ply, flipped) {
             const svg = svgEl('svg', {viewBox: '0 0 8 8'});
             svg.style.cssText = 'width:100%;max-width:280px;align-self:center;border-radius:4px;display:block';
-            const after = applyUci(ply.board, ply.move);
+            const retry = !!reviewState.retry;
+            const after = retry ? ply.board.slice() : applyUci(ply.board, ply.move);
             const cellOf = (i) => [flipped ? 7 - fileOf(i) : fileOf(i), flipped ? rankOf(i) : 7 - rankOf(i)];
             for (let i = 0; i < 64; i++) {
                 const [x, y] = cellOf(i);
@@ -351,7 +363,7 @@
             }
             const mv = parseUci(ply.move), bm = ply.best ? parseUci(ply.best) : null;
             const bestIsPlayed = bm && bm.from === mv.from && bm.to === mv.to;
-            for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
+            if (!retry) for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
             for (let i = 0; i < 64; i++) {
                 const pc = after[i];
                 if (pc === '.') continue;
@@ -366,9 +378,11 @@
                 svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.85}, svg);
                 svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.9}, svg);
             };
-            if (bm) arrow(bm, bestIsPlayed ? '#22a7ff' : '#81b64c', 0.12);
-            const [bx, by] = cellOf(mv.to);
-            drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            if (bm && (reviewState.showBest || retry)) arrow(bm, retry ? '#81b64c' : (bestIsPlayed ? '#22a7ff' : '#81b64c'), 0.12);
+            if (!retry) {
+                const [bx, by] = cellOf(mv.to);
+                drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            }
             return svg;
         }
         const reviewEngineLabel = () => REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19 Lite';
@@ -381,9 +395,9 @@
                 const star = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
                 drawBadge(star, 'best', 12, 12, 11);
                 h.appendChild(star);
-                h.appendChild(document.createTextNode('Game Review'));
+                h.appendChild(document.createTextNode('Game review'));
                 c.appendChild(h);
-                c.appendChild(el('div', '', reviewEngineLabel() + ' is reviewing every move… ' + reviewState.done + ' / ' + reviewState.total +
+                c.appendChild(el('div', '', 'Analyzing… ' + reviewEngineLabel() + ' · ' + reviewState.done + ' / ' + reviewState.total +
                     ' · Max time ' + (settings.reviewTime ? settings.reviewTime + ' s for the whole game' : 'Unlimited') + ' · ' + settings.reviewVars + ' variation' + (settings.reviewVars === 1 ? '' : 's')));
                 const bar = el('div', 'pbar'), i = el('i');
                 i.style.width = Math.round(100 * reviewState.done / Math.max(1, reviewState.total)) + '%';
@@ -399,26 +413,33 @@
             const star = svgEl('svg', {viewBox: '0 0 24 24', width: 22, height: 22});
             drawBadge(star, 'best', 12, 12, 11);
             h.appendChild(star);
-            h.appendChild(document.createTextNode('Game Review'));
+            h.appendChild(document.createTextNode('Game review'));
             const sp = el('span', 'sp');
             h.appendChild(sp);
             const close = el('button', '', '✕');
             close.addEventListener('click', () => api.hideReview());
             h.appendChild(close);
             card.appendChild(h);
-            // the accuracy boxes (white on the left, black on the right, like chess.com)
+            // the accuracy boxes (white on the left, black on the right)
+            card.appendChild(el('div', 'note', 'Accuracy'));
             const acc = el('div', 'acc');
             const mk = (cls, v, label) => { const d = el('div', 'box ' + cls, v === null ? '–' : v.toFixed(1)); d.appendChild(el('small', '', label)); return d; };
             acc.appendChild(mk('w', res.accuracy.w, reviewState.mine === 'w' ? 'White (you)' : 'White'));
             acc.appendChild(el('div', 'mid', reviewState.score || 'vs'));
             acc.appendChild(mk('b', res.accuracy.b, reviewState.mine === 'b' ? 'Black (you)' : 'Black'));
             card.appendChild(acc);
-            const selPos0 = res.positions && res.positions[Math.min(res.plies.length - 1, reviewState.ply)] ? res.positions[Math.min(res.plies.length - 1, reviewState.ply)] : null;
+            const rw = res.rating && res.rating.w !== null && res.rating.w !== undefined ? res.rating.w : '–';
+            const rb = res.rating && res.rating.b !== null && res.rating.b !== undefined ? res.rating.b : '–';
+            card.appendChild(el('div', 'note ratings', 'Estimated rating: White ' + rw + ' · Black ' + rb));
+            const selPlyIdx = Math.max(0, Math.min(res.plies.length - 1, reviewState.ply));
+            const selPos0 = res.positions && res.positions[selPlyIdx] ? res.positions[selPlyIdx] : null;
             let openName = '';
             try { openName = selPos0 ? gambits.openingName(selPos0.board, selPos0.turn) : ''; } catch (e) { openName = ''; }
-            card.appendChild(el('div', 'note', 'Opening: ' + (openName || 'not in the book')));
-            // the eval bar of the selected position (white share from the left) with its number / mate counter
-            const selPly0 = res.plies[Math.max(0, Math.min(res.plies.length - 1, reviewState.ply))];
+            const openEco = openName ? openingEco(openName) : '';
+            card.appendChild(el('div', 'note opening-rev', openName ? 'Opening: ' + openName + (openEco ? ' (ECO ' + openEco + ')' : '') : 'Opening: Opening not recognized'));
+            // the eval bar of the selected position (White's perspective, non-linear win%, 100% only for forced mate)
+            card.appendChild(el('div', 'note', 'Evaluation'));
+            const selPly0 = res.plies[selPlyIdx];
             const eb = el('div', 'ebar');
             eb.setAttribute('data-rev-eval', '1');
             const ebFill = el('i');
@@ -430,7 +451,8 @@
                 eb.appendChild(el('span', '', mdl.label || ''));
             }
             card.appendChild(eb);
-            // the eval graph: white's advantage fills from the bottom up (chess.com convention)
+            // the eval graph: White's advantage fills from the bottom up
+            card.appendChild(el('div', 'note', 'Eval graph'));
             const n = res.evs.length, W = 280, H = 60;
             const g = svgEl('svg', {class: 'graph', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none'});
             const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - Math.max(0, Math.min(100, whiteWin(res, i))) / 100 * H;
@@ -451,6 +473,7 @@
                 api.renderReview();
             });
             card.appendChild(g);
+            card.appendChild(el('div', 'note', 'Move breakdown'));
             // the skills table: White count | class icon + label | Black count
             const tbl = el('div', 'tbl');
             for (const cls of REVIEW_CLASSES) {
@@ -479,6 +502,7 @@
                 card.appendChild(bw);
                 const who = p.mover === 'w' ? 'White' : 'Black';
                 const mvText = describeMove(p.board, parseUci(p.move));
+                const bestText = p.best ? describeMove(p.board, parseUci(p.best)) : '';
                 const num = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...');
                 let t = num + ' ' + who + ' · ' + REVIEW_LABELS[p.cls] + ' — ' + mvText + (p.loss >= 1 ? ' (−' + p.loss.toFixed(0) + ' % win chance)' : '') + (p.accuracy !== null && p.accuracy !== undefined ? ' · acc ' + Math.round(p.accuracy) + '%' : '');
                 const info = el('div', 'ply');
@@ -488,12 +512,19 @@
                 const txt = el('span', '', t);
                 txt.style.color = REVIEW_COLORS[p.cls];
                 info.appendChild(txt);
-                if (p.cp !== null && p.cp !== undefined) {
-                    const ev = el('span', 'ev', p.mate !== null && p.mate !== undefined ? (p.mate > 0 ? '+' : '-') + 'M' + Math.abs(p.mate) : ((p.cp > 0 ? '+' : '') + (p.cp / 100).toFixed(2)));
-                    info.appendChild(ev);
+                if (p.cp !== null || p.mate !== null) {
+                    const mdl = evalBarModel(p.cp, p.mate, p.mover);
+                    info.appendChild(el('span', 'ev', mdl.label || ''));
                 }
                 card.appendChild(info);
-                if (settings.coachNotes) {
+                card.appendChild(el('div', 'note mvnote', 'Played move: ' + mvText + (bestText ? ' · Best move: ' + bestText : '')));
+                if (reviewState.retry) {
+                    card.appendChild(el('div', 'coach', 'Try another move from this position. The green arrow shows Stockfish\'s top choice (' + (bestText || mvText) + '). Your original game stays unchanged.'));
+                    const backRev = el('button', 'next', 'Back to review');
+                    backRev.addEventListener('click', () => { reviewState.retry = false; api.renderReview(); });
+                    card.appendChild(backRev);
+                } else if (settings.coachNotes) {
+                    card.appendChild(el('div', 'note', 'Coach note'));
                     card.appendChild(el('div', 'coach', coachNote(p)));
                     const lines = (p.lines && p.lines.length ? p.lines : (p.pv && p.pv.length ? [{move: p.best, cp: p.cp, mate: p.mate, pv: p.pv}] : [])).slice(0, 3);
                     if (lines.length) {
@@ -501,13 +532,13 @@
                         box.appendChild(el('b', '', 'Engine lines (' + (res.engineLabel || reviewEngineLabel()) + ')'));
                         lines.forEach((ln, i) => {
                             const pv = pvLineText(p.board, ln.pv, 8) || describeMove(p.board, parseUci(ln.move));
-                            const ev = ln.mate !== null && ln.mate !== undefined ? (ln.mate > 0 ? '+M' : '-M') + Math.abs(ln.mate) : (ln.cp !== null && ln.cp !== undefined ? (ln.cp >= 0 ? '+' : '') + (ln.cp / 100).toFixed(2) : '');
+                            const ev = (ln.cp !== null && ln.cp !== undefined) || (ln.mate !== null && ln.mate !== undefined) ? evalBarModel(ln.cp, ln.mate, p.mover).label : '';
                             box.appendChild(el('div', '', (i + 1) + ') ' + pv + (ev ? '  ' + ev : '')));
                         });
                         card.appendChild(box);
                     }
                 }
-                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); api.renderReview(); };
+                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); reviewState.retry = false; api.renderReview(); };
                 const ctl = el('div', 'ctl');
                 for (const [lab, fn] of [['⏮', () => go(0)], ['◀', () => go(sel - 1)], ['▶', () => go(sel + 1)], ['⏭', () => go(res.plies.length - 1)]]) {
                     const b = el('button', '', lab);
@@ -522,9 +553,20 @@
                     if (k >= 0) go(k);
                 });
                 card.appendChild(nm);
+                const sb = el('button', 'next', reviewState.showBest ? 'Hide best move' : 'Show best move');
+                sb.addEventListener('click', () => { reviewState.showBest = !reviewState.showBest; api.renderReview(); });
+                card.appendChild(sb);
+                if (!reviewState.retry && p.cls !== 'best' && p.cls !== 'book') {
+                    const rt = el('button', 'next', 'Retry move');
+                    rt.addEventListener('click', () => { reviewState.retry = true; reviewState.showBest = true; api.renderReview(); });
+                    card.appendChild(rt);
+                }
                 const again = el('button', 'next', 'Review again');
                 again.addEventListener('click', () => { if (api.onReview) api.onReview(); });
                 card.appendChild(again);
+                const bg = el('button', 'next', 'Back to game');
+                bg.addEventListener('click', () => api.hideReview());
+                card.appendChild(bg);
             }
             box.appendChild(card);
         };

@@ -382,7 +382,7 @@
 
     /** Lichess win chance (0..100) of a score in centipawns. */
     function winPct(cp) {
-        const c = Math.max(-1500, Math.min(1500, cp));
+        const c = Math.max(-1000, Math.min(1000, cp));
         return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * c)) - 1);
     }
 
@@ -760,7 +760,7 @@
         const nm = name !== undefined ? name : (typeof gambits !== 'undefined' && gambits.openingName ? gambits.openingName(board, turn) : '');
         const reps = topReplies(board, lines, 2);
         const parts = [];
-        if (nm) parts.push('Opening: ' + nm);
+        if (nm) { const eco = openingEco(nm); parts.push('Opening: ' + nm + (eco ? ' (ECO ' + eco + ')' : '')); }
         if (reps.length) parts.push('Opponent top replies: ' + reps.join(', '));
         return parts.join(' · ');
     }
@@ -792,17 +792,18 @@
         return b;
     }
 
-    // 7) Live eval bar with a mate counter
+    // 7) Live eval bar with a mate counter (always White's perspective; non-linear win% scaling; 100% only for forced mate)
     function evalBarModel(cp, mate, turn) {
-        let whitePct = 50, label = '';
+        let whitePct = 50, label = '0.0';
         if (mate !== null && mate !== undefined) {
             const whiteMate = turn === 'w' ? mate : -mate;
             whitePct = whiteMate > 0 ? 100 : 0;
-            label = (whiteMate > 0 ? '+M' : '-M') + Math.abs(whiteMate);
+            label = (whiteMate > 0 ? 'M' : '-M') + Math.abs(whiteMate);
         } else if (cp !== null && cp !== undefined) {
             const whiteCp = turn === 'w' ? cp : -cp;
-            whitePct = Math.max(2, Math.min(98, Math.round(winPct(whiteCp))));
-            label = (whiteCp >= 0 ? '+' : '') + (whiteCp / 100).toFixed(2);
+            whitePct = Math.max(2, Math.min(98, Math.round(winPct(whiteCp))));                 // non-linear; +10 pawns saturates below 100%, only mate reaches 100
+            const pawns = whiteCp / 100;
+            label = Math.abs(pawns) < 0.05 ? '0.0' : ((pawns > 0 ? '+' : '') + pawns.toFixed(1));
         }
         return {whitePct, blackPct: 100 - whitePct, label, mate: mate === null || mate === undefined ? null : mate};
     }
@@ -823,28 +824,34 @@
         return {ok, rows, text: 'Self-test: ' + (ok ? 'PASS' : 'FAIL') + '\n' + rows.map((r) => (r.pass ? 'PASS' : 'FAIL') + ' ' + r.name + (r.detail ? ' — ' + r.detail : '')).join('\n')};
     }
 
-    // Analysis game extras: plain-words coach notes and engine-line text (our own code, no copied text)
+    // Analysis game extras: plain-words coach notes and engine-line text (our own wording, no copied chess.com text)
     function coachNote(ply) {
         if (!ply) return '';
-        const loss = Math.max(0, Number(ply.loss) || 0);
-        const better = ply.best && ply.best !== ply.move && ply.cls !== 'book' && ply.cls !== 'best' ? describeMove(ply.board, parseUci(ply.best)) : '';
-        let note;
+        const mv = ply.board && ply.move ? describeMove(ply.board, parseUci(ply.move)) : 'This move';
+        const best = ply.best && ply.best !== ply.move && ply.board ? describeMove(ply.board, parseUci(ply.best)) : '';
+        const hadMate = ply.hadMate !== null && ply.hadMate !== undefined && ply.hadMate > 0 ? ply.hadMate : null;
+        const oppMate = ply.oppMate !== null && ply.oppMate !== undefined && ply.oppMate > 0 ? ply.oppMate : null;
         switch (ply.cls) {
-            case 'brilliant': note = 'Brilliant: a sound sacrifice that keeps the advantage.'; break;
-            case 'great': note = 'Great: the only move that keeps the win.'; break;
-            case 'tricky': note = 'Tricky: a trap that leaves the opponent only one good reply.'; break;
-            case 'best': note = 'Best: the engine\'s top choice.'; break;
-            case 'excellent': note = 'Excellent: almost as good as the engine\'s first choice.'; break;
-            case 'good': note = 'Good move, close to the engine\'s first choice.'; break;
-            case 'book': note = 'Book move from the opening book.'; break;
-            case 'inaccuracy': note = 'Inaccuracy: this move loses ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'mistake': note = 'Mistake: this move loses ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'miss': note = 'Missed win: this move gives away ' + loss.toFixed(0) + '% win chance.'; break;
-            case 'blunder': note = 'Blunder: this move gives away ' + loss.toFixed(0) + '% win chance.'; break;
-            default: note = ((typeof REVIEW_LABELS !== 'undefined' && REVIEW_LABELS[ply.cls]) || 'Move rated') + '.';
+            case 'brilliant': return 'A standout move. Replay the best reply to see why it works.' + (ply.sacrifice ? ' It gives up material, but the sacrifice works.' : '');
+            case 'great': return 'You found a key move in a tricky position.';
+            case 'tricky': return 'A tricky move: it leaves the opponent only one good reply.';
+            case 'best': return 'You found the best move. ' + mv + ' was Stockfish\'s top choice.';
+            case 'excellent': return 'Almost as strong as the engine\'s top choice.' + (best ? ' ' + best + ' does a little more.' : '');
+            case 'good': return 'A solid move, though the engine found a stronger option.' + (best ? ' Instead of this move, ' + best + ' would have been stronger.' : '');
+            case 'book': return mv + ' follows a known opening line.';
+            case 'inaccuracy': return 'A small slip.' + (best ? ' ' + best + ' would have kept a better position.' : '');
+            case 'mistake': return 'This makes your position noticeably worse.' + (best ? ' Compare it with ' + best + '.' : '');
+            case 'miss': {
+                if (hadMate) return 'You had a forced mate in ' + hadMate + (best ? ', starting with ' + best : '') + '.';
+                return 'A missed chance: this move fails to punish the opponent\'s mistake.' + (best ? ' ' + best + ' kept the advantage.' : '');
+            }
+            case 'blunder': {
+                if (oppMate) return 'This allows your opponent to force mate in ' + oppMate + '.';
+                if (hadMate) return 'You had a forced mate in ' + hadMate + (best ? ', starting with ' + best : '') + '.';
+                return 'This sharply worsens your position.' + (best ? ' Try ' + best + ' and compare what happens next.' : '');
+            }
+            default: return ((typeof REVIEW_LABELS !== 'undefined' && REVIEW_LABELS[ply.cls]) || 'Move rated') + '.';
         }
-        if (better) note += ' Better: ' + better + '.';
-        return note;
     }
     /** The first moves of an engine line in short notation: "Nf3 Nc6 Bb5". */
     function pvLineText(board, pv, n) {
@@ -856,6 +863,59 @@
             b = applyUci(b, u);
         }
         return out.join(' ');
+    }
+
+    // Accuracy: Lichess/chess.com-style blend (weighted arithmetic mean + harmonic mean), Book moves excluded.
+    /** Std-dev of White-perspective win% in a sliding window of up to 8 positions around move index `i`, floored at 0.5, capped at 12. */
+    function volatilityWeight(whiteWins, i) {
+        const arr = whiteWins || [];
+        const a = Math.max(0, i - 3), b = Math.min(arr.length, i + 5);             // positions i-3 .. i+4 (8 positions, centred on the position before the move)
+        const w = arr.slice(a, b);
+        if (w.length < 2) return 0.5;
+        const mean = w.reduce((x, y) => x + y, 0) / w.length;
+        const sd = Math.sqrt(w.reduce((s, x) => s + (x - mean) * (x - mean), 0) / w.length);
+        return Math.max(0.5, Math.min(12, sd));
+    }
+    /**
+     * Per-side game accuracy: mean of (a) the volatility-weighted arithmetic mean of per-move accuracy and
+     * (b) the harmonic mean of per-move accuracy. Moves with cls === 'book' or no accuracy are excluded.
+     * @param moves [{accuracy, cls, index}] in game order; whiteWins positions 0..n from White's perspective (0..100)
+     */
+    function computeGameAccuracy(moves, whiteWins) {
+        const list = (moves || []).filter((m) => m && m.cls !== 'book' && m.accuracy !== null && m.accuracy !== undefined && Number.isFinite(m.accuracy));
+        if (!list.length) return null;
+        let wsum = 0, wtot = 0;
+        for (const m of list) {
+            const w = volatilityWeight(whiteWins, m.index === undefined ? 0 : m.index);
+            wsum += m.accuracy * w;
+            wtot += w;
+        }
+        const weighted = wtot > 0 ? wsum / wtot : 0;
+        let inv = 0, hasZero = false;
+        for (const m of list) {
+            if (m.accuracy <= 0) { hasZero = true; break; }
+            inv += 1 / m.accuracy;
+        }
+        const harmonic = hasZero ? 0 : list.length / inv;
+        return (weighted + harmonic) / 2;
+    }
+
+    // Opening ECO codes (approximate public ECO assignments for the book's openings; used only for display)
+    const OPENING_ECO = [
+        [/albin/i, 'D08'], [/benko/i, 'A57'], [/blackburne/i, 'C41'], [/blackmar/i, 'D00'], [/budapest/i, 'A52'],
+        [/center game/i, 'C21'], [/danish/i, 'C21'], [/staunton/i, 'A82'], [/elephant/i, 'C40'], [/englund/i, 'A40'],
+        [/evans/i, 'C51'], [/falkbeer/i, 'C31'], [/fishing pole/i, 'C41'], [/fried liver/i, 'C57'], [/goring/i, 'C44'],
+        [/icelandic/i, 'B01'], [/italian/i, 'C50'], [/kieseritzky/i, 'C39'], [/muzio/i, 'C37'], [/lasker/i, 'D08'],
+        [/latvian/i, 'C40'], [/legal/i, 'C41'], [/marshall/i, 'C89'], [/max lange/i, 'C56'], [/siberian/i, 'B21'],
+        [/smith-morra/i, 'B21'], [/morra/i, 'B21'], [/poisoned pawn/i, 'B97'], [/ponziani/i, 'C44'], [/queen\'s gambit/i, 'D20'],
+        [/scandinavian/i, 'B01'], [/schliemann/i, 'C63'], [/scotch/i, 'C45'], [/stafford/i, 'C40'], [/traxler/i, 'C57'],
+        [/frankenstein/i, 'C27'], [/vienna/i, 'C27'], [/wing gambit/i, 'B20']
+    ];
+    function openingEco(name) {
+        const s = String(name || '');
+        if (!s) return '';
+        for (const [re, eco] of OPENING_ECO) if (re.test(s)) return eco;
+        return '';
     }
     // ====================================================================== per-site adapter: chess.com
     function visible(rect) {
@@ -4582,24 +4642,30 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
     const REVIEW_MARKS = {brilliant: '!!', great: '!', tricky: '!?', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
-     * Rates one move (chess.com's Game Review rules).
-     * @param i {winBefore, winAfter (both for the side that moved), playedIsBest, secondWin (win chance of the 2nd best move or null),
-     *           sacrifice (bool), afterSpread (win chance gap between the opponent's best and 2nd best reply after the move, or null)}
+     * Rates one move with the public Expected-Points rules (ΔE = win% lost, 0..100 for the side that moved).
+     * Best ΔE≈0; Excellent <=2; Good <=5; Inaccuracy <=10; Mistake <=20; Blunder >20.
+     * Brilliant = sound sacrifice, best/near-best, not losing, not already completely winning.
+     * Great = only move (2nd best >= 10 win% worse). Miss = missed mate or failed to punish the opponent's Mistake/Blunder.
+     * Tricky is our extra 11th label (a small-loss trap that leaves the opponent only one good reply).
+     * @param i {winBefore, winAfter, playedIsBest, secondWin, sacrifice, afterSpread, missedMate, missedPunish}
      */
     function classifyMove(i) {
         const loss = Math.max(0, i.winBefore - i.winAfter);
-        if (i.playedIsBest || loss <= 0.5) {
-            if (i.sacrifice && i.winAfter >= 45 && i.winBefore < 92) return 'brilliant';
-            if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 15 && i.winBefore < 97) return 'great';
-            return 'best';
+        if (i.playedIsBest || loss <= 2) {
+            if (i.sacrifice && i.winAfter >= 50 && i.winBefore < 90) return 'brilliant';
+            if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 10 && i.winBefore < 97) return 'great';
+            if (i.playedIsBest || loss <= 0.5) return 'best';
+            if (i.missedMate && i.winAfter >= 50) return 'miss';
+            if (i.afterSpread !== null && i.afterSpread !== undefined && i.afterSpread >= 12 && loss <= 6 && i.winAfter >= 35) return 'tricky';
+            return 'excellent';
         }
-        // Tricky: not the engine's first move, a small loss, and the opponent now has only one good reply (a trap like the Siberian Trap).
+        if (i.missedMate && loss <= 10 && i.winAfter >= 50) return 'miss';
         if (i.afterSpread !== null && i.afterSpread !== undefined && i.afterSpread >= 12 && loss <= 6 && i.winAfter >= 35) return 'tricky';
-        if (loss <= 2.5) return 'excellent';
+        if (i.missedPunish && loss > 5 && loss <= 20 && i.winAfter >= 45) return 'miss';
         if (loss <= 5) return 'good';
         if (loss <= 10) return 'inaccuracy';
-        if (loss > 20) return 'blunder';
-        return i.winBefore >= 65 ? 'miss' : 'mistake';
+        if (loss <= 20) return 'mistake';
+        return 'blunder';
     }
 
     /** A rough "game rating" from the accuracy (only an estimate: the real sites use their own tables). */
@@ -4664,9 +4730,15 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
             if (o.onProgress) o.onProgress(i + 1, n + 1);
         }
         const plies = [];
-        const sums = {w: 0, b: 0}, cnt = {w: 0, b: 0};
         const counts = {w: {}, b: {}};
         for (const c of REVIEW_CLASSES) counts.w[c] = counts.b[c] = 0;
+        const whiteWinOf = (e, idx) => {
+            const t = game.positions[idx].turn;
+            if (!e) return 50;
+            if (e.over) return e.over === 'mate' ? (t === 'b' ? 100 : 0) : 50;
+            return t === 'w' ? e.win : 100 - e.win;
+        };
+        const whiteWins = ev.map((e, idx) => whiteWinOf(e, idx));
         for (let i = 0; i < n; i++) {
             const mover = game.positions[i].turn;
             const before = ev[i], after = ev[i + 1];
@@ -4680,17 +4752,25 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
             }
             const loss = Math.max(0, winBefore - winAfter);
-            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice, afterSpread: after.spread});
+            const hadMate = before.mate !== null && before.mate !== undefined && before.mate > 0 ? before.mate : null;
+            const oppMate = after.mate !== null && after.mate !== undefined && after.mate > 0 ? after.mate : null;
+            const mateForMoverAfter = after.over === 'mate' || (after.mate !== null && after.mate !== undefined && after.mate < 0);
+            const missedMate = hadMate !== null && !mateForMoverAfter;
+            const prevOppCls = i > 0 ? plies[i - 1].cls : null;
+            const missedPunish = prevOppCls === 'mistake' || prevOppCls === 'blunder' || prevOppCls === 'miss';
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice, afterSpread: after.spread, missedMate, missedPunish});
             if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
-            const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
-            sums[mover] += acc;
-            cnt[mover]++;
+            const acc = cls === 'book' ? null : moveAccuracy(loss);        // Book moves are excluded from accuracy (both per-move and per-game)
             counts[mover][cls]++;
-            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv, lines: before.lines || [],
-                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate});
+            plies.push({n: i + 1, index: i, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv, lines: before.lines || [],
+                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate, hadMate, oppMate, sacrifice});
         }
-        const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
+        const accuracy = {
+            w: computeGameAccuracy(plies.filter((p) => p.mover === 'w'), whiteWins),
+            b: computeGameAccuracy(plies.filter((p) => p.mover === 'b'), whiteWins)
+        };
         const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
+
         return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
     }
     // ====================================================================== exact Auto move timing and small helpers
@@ -4721,7 +4801,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
         humanEloFor, effectiveElo, parseTrollStart, parseTrollPick, autoWaitMs, autoThinkBudget, detectDevice, detectSiteKind,
         pieceCount, boardFromFen, tablebaseText, tablebaseLookup, attacksSquare, attackersOf, pinnedToKing, dangerTags, safePick,
         shortMove, topReplies, openingLineText, opponentProfile, smartClockMs, evalBarModel, sameBestReply, premoveHintText, selfTestReport,
-        runAdapters, SITE_ADAPTERS, readChessCom, readLichess, readGeneric, readBoard, coachNote, pvLineText,
+        runAdapters, SITE_ADAPTERS, readChessCom, readLichess, readGeneric, readBoard, coachNote, pvLineText, volatilityWeight, computeGameAccuracy, openingEco,
         gambits, gambitChoice, GAMBIT_DATA, CUSTOM_TROLL_DATA, reviewGame, classifyMove, ratingFromAccuracy, REVIEW_CLASSES, REVIEW_LABELS, REVIEW_MARKS, REVIEW_COLORS, MOVE_COLORS, pieceFromText, autoPolicy, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
     if (typeof module !== 'undefined' && module.exports) {           // Node tests
@@ -5705,6 +5785,14 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
         '• Premove hint: when your best reply is the same against the opponent\'s top 2 moves, it says so.\n' +
         '• Self-test: one click PASS/FAIL for the reader, the engines and the adapters.\n' +
         '• Site adapter modules: chess.com, lichess.org and the generic reader are separate modules, so one site change or error breaks only that adapter; OFF = generic reader only.\n' +
+        '• Move labels: select a move to see how it compares with Stockfish\'s top choice from the same position.\n' +
+        '• Accuracy: compare White\'s and Black\'s accuracy to see how closely each side\'s moves matched the engine\'s recommendations. Accuracy isn\'t the chance of winning; Book moves are left out.\n' +
+        '• Eval bar: see who stands better in the current position. + favors White, − favors Black, and M3 means the favored side can force mate in three.\n' +
+        '• Eval graph: select a point on the graph to jump to that position. Look for big swings to find turning points.\n' +
+        '• Best-move arrow: select a move to see the arrow for Stockfish\'s top choice from before that move was played.\n' +
+        '• Opening name: check the Opening field to see the last opening name matched in the moves played.\n' +
+        '• Coach comments: read the note under the selected move to see what it kept, missed, or gave up.\n' +
+        '• Retry: select Retry move on a reviewed move to see that position again and try another move; your original game stays unchanged.\n' +
         '• Device: a PC or laptop gets the PC layout, a phone gets the mobile layout (bigger buttons, touch first).\n' +
         '• Think time: Instant, Fast, Normal, Deep. With little time on your clock it thinks faster by itself.\n' +
         '• Hide the site arrows: hides the green hint arrow of chess.com.\n' +
@@ -5764,7 +5852,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
             return e;
         };
         const api = {host, onChange() {}, onClose() {}, onReview() {}, onSelfTest() {}, debugLines: [], engineInfo: () => ''};
-        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0};
+        const reviewState = {busy: false, done: 0, total: 0, result: null, mine: 'w', score: '', ply: 0, showBest: true, retry: false};
         const shown = (k) => settings.shown[k] !== false;
         let howOpen = false, choosing = false, pickingGambit = false;
         let asking = null;                                  // {text, yesLabel, onYes}: a question shown inside the window (a page dialog may be blocked)
@@ -5992,6 +6080,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
         api.hideReview = () => {
             reviewState.busy = false;
             reviewState.result = null;
+            reviewState.retry = false;
             api.refresh();
         };
         api.showReview = (result, mine, scoreText) => {
@@ -6000,6 +6089,8 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
             reviewState.mine = mine;
             reviewState.score = scoreText || '';
             reviewState.ply = 0;
+            reviewState.showBest = true;
+            reviewState.retry = false;
             if (settings.collapsed) save('collapsed', false);
             api.refresh();
             try { $('rev').scrollIntoView({block: 'nearest'}); } catch (e) { /* not important */ }
@@ -6013,7 +6104,8 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
         function boardSvg(ply, flipped) {
             const svg = svgEl('svg', {viewBox: '0 0 8 8'});
             svg.style.cssText = 'width:100%;max-width:280px;align-self:center;border-radius:4px;display:block';
-            const after = applyUci(ply.board, ply.move);
+            const retry = !!reviewState.retry;
+            const after = retry ? ply.board.slice() : applyUci(ply.board, ply.move);
             const cellOf = (i) => [flipped ? 7 - fileOf(i) : fileOf(i), flipped ? rankOf(i) : 7 - rankOf(i)];
             for (let i = 0; i < 64; i++) {
                 const [x, y] = cellOf(i);
@@ -6021,7 +6113,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
             }
             const mv = parseUci(ply.move), bm = ply.best ? parseUci(ply.best) : null;
             const bestIsPlayed = bm && bm.from === mv.from && bm.to === mv.to;
-            for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
+            if (!retry) for (const sq of [mv.from, mv.to]) { const [x, y] = cellOf(sq); svgEl('rect', {x, y, width: 1, height: 1, fill: 'rgba(255,235,59,0.45)'}, svg); }
             for (let i = 0; i < 64; i++) {
                 const pc = after[i];
                 if (pc === '.') continue;
@@ -6036,9 +6128,11 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 svgEl('line', {x1: x1 + ux * 0.2, y1: y1 + uy * 0.2, x2: ex, y2: ey, stroke: col, 'stroke-width': w, 'stroke-linecap': 'round', opacity: 0.85}, svg);
                 svgEl('polygon', {points: [x2, y2, ex - uy * 0.26, ey + ux * 0.26, ex + uy * 0.26, ey - ux * 0.26].join(','), fill: col, opacity: 0.9}, svg);
             };
-            if (bm) arrow(bm, bestIsPlayed ? '#22a7ff' : '#81b64c', 0.12);
-            const [bx, by] = cellOf(mv.to);
-            drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            if (bm && (reviewState.showBest || retry)) arrow(bm, retry ? '#81b64c' : (bestIsPlayed ? '#22a7ff' : '#81b64c'), 0.12);
+            if (!retry) {
+                const [bx, by] = cellOf(mv.to);
+                drawBadge(svg, ply.cls, bx + 0.83, by + 0.17, 0.2);
+            }
             return svg;
         }
         const reviewEngineLabel = () => REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19 Lite';
@@ -6051,9 +6145,9 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 const star = svgEl('svg', {viewBox: '0 0 24 24', width: 20, height: 20});
                 drawBadge(star, 'best', 12, 12, 11);
                 h.appendChild(star);
-                h.appendChild(document.createTextNode('Game Review'));
+                h.appendChild(document.createTextNode('Game review'));
                 c.appendChild(h);
-                c.appendChild(el('div', '', reviewEngineLabel() + ' is reviewing every move… ' + reviewState.done + ' / ' + reviewState.total +
+                c.appendChild(el('div', '', 'Analyzing… ' + reviewEngineLabel() + ' · ' + reviewState.done + ' / ' + reviewState.total +
                     ' · Max time ' + (settings.reviewTime ? settings.reviewTime + ' s for the whole game' : 'Unlimited') + ' · ' + settings.reviewVars + ' variation' + (settings.reviewVars === 1 ? '' : 's')));
                 const bar = el('div', 'pbar'), i = el('i');
                 i.style.width = Math.round(100 * reviewState.done / Math.max(1, reviewState.total)) + '%';
@@ -6069,26 +6163,33 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
             const star = svgEl('svg', {viewBox: '0 0 24 24', width: 22, height: 22});
             drawBadge(star, 'best', 12, 12, 11);
             h.appendChild(star);
-            h.appendChild(document.createTextNode('Game Review'));
+            h.appendChild(document.createTextNode('Game review'));
             const sp = el('span', 'sp');
             h.appendChild(sp);
             const close = el('button', '', '✕');
             close.addEventListener('click', () => api.hideReview());
             h.appendChild(close);
             card.appendChild(h);
-            // the accuracy boxes (white on the left, black on the right, like chess.com)
+            // the accuracy boxes (white on the left, black on the right)
+            card.appendChild(el('div', 'note', 'Accuracy'));
             const acc = el('div', 'acc');
             const mk = (cls, v, label) => { const d = el('div', 'box ' + cls, v === null ? '–' : v.toFixed(1)); d.appendChild(el('small', '', label)); return d; };
             acc.appendChild(mk('w', res.accuracy.w, reviewState.mine === 'w' ? 'White (you)' : 'White'));
             acc.appendChild(el('div', 'mid', reviewState.score || 'vs'));
             acc.appendChild(mk('b', res.accuracy.b, reviewState.mine === 'b' ? 'Black (you)' : 'Black'));
             card.appendChild(acc);
-            const selPos0 = res.positions && res.positions[Math.min(res.plies.length - 1, reviewState.ply)] ? res.positions[Math.min(res.plies.length - 1, reviewState.ply)] : null;
+            const rw = res.rating && res.rating.w !== null && res.rating.w !== undefined ? res.rating.w : '–';
+            const rb = res.rating && res.rating.b !== null && res.rating.b !== undefined ? res.rating.b : '–';
+            card.appendChild(el('div', 'note ratings', 'Estimated rating: White ' + rw + ' · Black ' + rb));
+            const selPlyIdx = Math.max(0, Math.min(res.plies.length - 1, reviewState.ply));
+            const selPos0 = res.positions && res.positions[selPlyIdx] ? res.positions[selPlyIdx] : null;
             let openName = '';
             try { openName = selPos0 ? gambits.openingName(selPos0.board, selPos0.turn) : ''; } catch (e) { openName = ''; }
-            card.appendChild(el('div', 'note', 'Opening: ' + (openName || 'not in the book')));
-            // the eval bar of the selected position (white share from the left) with its number / mate counter
-            const selPly0 = res.plies[Math.max(0, Math.min(res.plies.length - 1, reviewState.ply))];
+            const openEco = openName ? openingEco(openName) : '';
+            card.appendChild(el('div', 'note opening-rev', openName ? 'Opening: ' + openName + (openEco ? ' (ECO ' + openEco + ')' : '') : 'Opening: Opening not recognized'));
+            // the eval bar of the selected position (White's perspective, non-linear win%, 100% only for forced mate)
+            card.appendChild(el('div', 'note', 'Evaluation'));
+            const selPly0 = res.plies[selPlyIdx];
             const eb = el('div', 'ebar');
             eb.setAttribute('data-rev-eval', '1');
             const ebFill = el('i');
@@ -6100,7 +6201,8 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 eb.appendChild(el('span', '', mdl.label || ''));
             }
             card.appendChild(eb);
-            // the eval graph: white's advantage fills from the bottom up (chess.com convention)
+            // the eval graph: White's advantage fills from the bottom up
+            card.appendChild(el('div', 'note', 'Eval graph'));
             const n = res.evs.length, W = 280, H = 60;
             const g = svgEl('svg', {class: 'graph', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none'});
             const X = (i) => (n > 1 ? i * W / (n - 1) : 0), Y = (i) => H - Math.max(0, Math.min(100, whiteWin(res, i))) / 100 * H;
@@ -6121,6 +6223,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 api.renderReview();
             });
             card.appendChild(g);
+            card.appendChild(el('div', 'note', 'Move breakdown'));
             // the skills table: White count | class icon + label | Black count
             const tbl = el('div', 'tbl');
             for (const cls of REVIEW_CLASSES) {
@@ -6149,6 +6252,7 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 card.appendChild(bw);
                 const who = p.mover === 'w' ? 'White' : 'Black';
                 const mvText = describeMove(p.board, parseUci(p.move));
+                const bestText = p.best ? describeMove(p.board, parseUci(p.best)) : '';
                 const num = Math.ceil(p.n / 2) + (p.mover === 'w' ? '.' : '...');
                 let t = num + ' ' + who + ' · ' + REVIEW_LABELS[p.cls] + ' — ' + mvText + (p.loss >= 1 ? ' (−' + p.loss.toFixed(0) + ' % win chance)' : '') + (p.accuracy !== null && p.accuracy !== undefined ? ' · acc ' + Math.round(p.accuracy) + '%' : '');
                 const info = el('div', 'ply');
@@ -6158,12 +6262,19 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                 const txt = el('span', '', t);
                 txt.style.color = REVIEW_COLORS[p.cls];
                 info.appendChild(txt);
-                if (p.cp !== null && p.cp !== undefined) {
-                    const ev = el('span', 'ev', p.mate !== null && p.mate !== undefined ? (p.mate > 0 ? '+' : '-') + 'M' + Math.abs(p.mate) : ((p.cp > 0 ? '+' : '') + (p.cp / 100).toFixed(2)));
-                    info.appendChild(ev);
+                if (p.cp !== null || p.mate !== null) {
+                    const mdl = evalBarModel(p.cp, p.mate, p.mover);
+                    info.appendChild(el('span', 'ev', mdl.label || ''));
                 }
                 card.appendChild(info);
-                if (settings.coachNotes) {
+                card.appendChild(el('div', 'note mvnote', 'Played move: ' + mvText + (bestText ? ' · Best move: ' + bestText : '')));
+                if (reviewState.retry) {
+                    card.appendChild(el('div', 'coach', 'Try another move from this position. The green arrow shows Stockfish\'s top choice (' + (bestText || mvText) + '). Your original game stays unchanged.'));
+                    const backRev = el('button', 'next', 'Back to review');
+                    backRev.addEventListener('click', () => { reviewState.retry = false; api.renderReview(); });
+                    card.appendChild(backRev);
+                } else if (settings.coachNotes) {
+                    card.appendChild(el('div', 'note', 'Coach note'));
                     card.appendChild(el('div', 'coach', coachNote(p)));
                     const lines = (p.lines && p.lines.length ? p.lines : (p.pv && p.pv.length ? [{move: p.best, cp: p.cp, mate: p.mate, pv: p.pv}] : [])).slice(0, 3);
                     if (lines.length) {
@@ -6171,13 +6282,13 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                         box.appendChild(el('b', '', 'Engine lines (' + (res.engineLabel || reviewEngineLabel()) + ')'));
                         lines.forEach((ln, i) => {
                             const pv = pvLineText(p.board, ln.pv, 8) || describeMove(p.board, parseUci(ln.move));
-                            const ev = ln.mate !== null && ln.mate !== undefined ? (ln.mate > 0 ? '+M' : '-M') + Math.abs(ln.mate) : (ln.cp !== null && ln.cp !== undefined ? (ln.cp >= 0 ? '+' : '') + (ln.cp / 100).toFixed(2) : '');
+                            const ev = (ln.cp !== null && ln.cp !== undefined) || (ln.mate !== null && ln.mate !== undefined) ? evalBarModel(ln.cp, ln.mate, p.mover).label : '';
                             box.appendChild(el('div', '', (i + 1) + ') ' + pv + (ev ? '  ' + ev : '')));
                         });
                         card.appendChild(box);
                     }
                 }
-                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); api.renderReview(); };
+                const go = (k) => { reviewState.ply = Math.max(0, Math.min(res.plies.length - 1, k)); reviewState.retry = false; api.renderReview(); };
                 const ctl = el('div', 'ctl');
                 for (const [lab, fn] of [['⏮', () => go(0)], ['◀', () => go(sel - 1)], ['▶', () => go(sel + 1)], ['⏭', () => go(res.plies.length - 1)]]) {
                     const b = el('button', '', lab);
@@ -6192,9 +6303,20 @@ qcJYUqGHAjE0hIgclxOyYszj2fuXeo+bKX9pxzInUWzkZxc2WGj010Bxw2tJaVycrOMoZoxnVZ4WNbbE
                     if (k >= 0) go(k);
                 });
                 card.appendChild(nm);
+                const sb = el('button', 'next', reviewState.showBest ? 'Hide best move' : 'Show best move');
+                sb.addEventListener('click', () => { reviewState.showBest = !reviewState.showBest; api.renderReview(); });
+                card.appendChild(sb);
+                if (!reviewState.retry && p.cls !== 'best' && p.cls !== 'book') {
+                    const rt = el('button', 'next', 'Retry move');
+                    rt.addEventListener('click', () => { reviewState.retry = true; reviewState.showBest = true; api.renderReview(); });
+                    card.appendChild(rt);
+                }
                 const again = el('button', 'next', 'Review again');
                 again.addEventListener('click', () => { if (api.onReview) api.onReview(); });
                 card.appendChild(again);
+                const bg = el('button', 'next', 'Back to game');
+                bg.addEventListener('click', () => api.hideReview());
+                card.appendChild(bg);
             }
             box.appendChild(card);
         };

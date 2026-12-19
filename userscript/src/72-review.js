@@ -8,24 +8,30 @@
     const REVIEW_MARKS = {brilliant: '!!', great: '!', tricky: '!?', best: '★', excellent: '👍', good: '✓', book: '📖', inaccuracy: '?!', mistake: '?', miss: '✕', blunder: '??'};
 
     /**
-     * Rates one move (chess.com's Game Review rules).
-     * @param i {winBefore, winAfter (both for the side that moved), playedIsBest, secondWin (win chance of the 2nd best move or null),
-     *           sacrifice (bool), afterSpread (win chance gap between the opponent's best and 2nd best reply after the move, or null)}
+     * Rates one move with the public Expected-Points rules (ΔE = win% lost, 0..100 for the side that moved).
+     * Best ΔE≈0; Excellent <=2; Good <=5; Inaccuracy <=10; Mistake <=20; Blunder >20.
+     * Brilliant = sound sacrifice, best/near-best, not losing, not already completely winning.
+     * Great = only move (2nd best >= 10 win% worse). Miss = missed mate or failed to punish the opponent's Mistake/Blunder.
+     * Tricky is our extra 11th label (a small-loss trap that leaves the opponent only one good reply).
+     * @param i {winBefore, winAfter, playedIsBest, secondWin, sacrifice, afterSpread, missedMate, missedPunish}
      */
     function classifyMove(i) {
         const loss = Math.max(0, i.winBefore - i.winAfter);
-        if (i.playedIsBest || loss <= 0.5) {
-            if (i.sacrifice && i.winAfter >= 45 && i.winBefore < 92) return 'brilliant';
-            if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 15 && i.winBefore < 97) return 'great';
-            return 'best';
+        if (i.playedIsBest || loss <= 2) {
+            if (i.sacrifice && i.winAfter >= 50 && i.winBefore < 90) return 'brilliant';
+            if (i.secondWin !== null && i.secondWin !== undefined && i.winBefore - i.secondWin >= 10 && i.winBefore < 97) return 'great';
+            if (i.playedIsBest || loss <= 0.5) return 'best';
+            if (i.missedMate && i.winAfter >= 50) return 'miss';
+            if (i.afterSpread !== null && i.afterSpread !== undefined && i.afterSpread >= 12 && loss <= 6 && i.winAfter >= 35) return 'tricky';
+            return 'excellent';
         }
-        // Tricky: not the engine's first move, a small loss, and the opponent now has only one good reply (a trap like the Siberian Trap).
+        if (i.missedMate && loss <= 10 && i.winAfter >= 50) return 'miss';
         if (i.afterSpread !== null && i.afterSpread !== undefined && i.afterSpread >= 12 && loss <= 6 && i.winAfter >= 35) return 'tricky';
-        if (loss <= 2.5) return 'excellent';
+        if (i.missedPunish && loss > 5 && loss <= 20 && i.winAfter >= 45) return 'miss';
         if (loss <= 5) return 'good';
         if (loss <= 10) return 'inaccuracy';
-        if (loss > 20) return 'blunder';
-        return i.winBefore >= 65 ? 'miss' : 'mistake';
+        if (loss <= 20) return 'mistake';
+        return 'blunder';
     }
 
     /** A rough "game rating" from the accuracy (only an estimate: the real sites use their own tables). */
@@ -90,9 +96,15 @@
             if (o.onProgress) o.onProgress(i + 1, n + 1);
         }
         const plies = [];
-        const sums = {w: 0, b: 0}, cnt = {w: 0, b: 0};
         const counts = {w: {}, b: {}};
         for (const c of REVIEW_CLASSES) counts.w[c] = counts.b[c] = 0;
+        const whiteWinOf = (e, idx) => {
+            const t = game.positions[idx].turn;
+            if (!e) return 50;
+            if (e.over) return e.over === 'mate' ? (t === 'b' ? 100 : 0) : 50;
+            return t === 'w' ? e.win : 100 - e.win;
+        };
+        const whiteWins = ev.map((e, idx) => whiteWinOf(e, idx));
         for (let i = 0; i < n; i++) {
             const mover = game.positions[i].turn;
             const before = ev[i], after = ev[i + 1];
@@ -106,16 +118,24 @@
                 sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
             }
             const loss = Math.max(0, winBefore - winAfter);
-            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice, afterSpread: after.spread});
+            const hadMate = before.mate !== null && before.mate !== undefined && before.mate > 0 ? before.mate : null;
+            const oppMate = after.mate !== null && after.mate !== undefined && after.mate > 0 ? after.mate : null;
+            const mateForMoverAfter = after.over === 'mate' || (after.mate !== null && after.mate !== undefined && after.mate < 0);
+            const missedMate = hadMate !== null && !mateForMoverAfter;
+            const prevOppCls = i > 0 ? plies[i - 1].cls : null;
+            const missedPunish = prevOppCls === 'mistake' || prevOppCls === 'blunder' || prevOppCls === 'miss';
+            let cls = classifyMove({winBefore, winAfter, playedIsBest: before.best === played, secondWin: before.second, sacrifice, afterSpread: after.spread, missedMate, missedPunish});
             if (o.isBook && o.isBook(game.positions[i + 1], i + 1) && loss <= 8) cls = 'book';
-            const acc = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
-            sums[mover] += acc;
-            cnt[mover]++;
+            const acc = cls === 'book' ? null : moveAccuracy(loss);        // Book moves are excluded from accuracy (both per-move and per-game)
             counts[mover][cls]++;
-            plies.push({n: i + 1, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv, lines: before.lines || [],
-                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate});
+            plies.push({n: i + 1, index: i, mover, move: played, fen: game.positions[i].fen, board: game.positions[i].board, best: before.best, pv: before.pv, lines: before.lines || [],
+                winBefore, winAfter, loss, cls, accuracy: acc, cp: before.cp, mate: before.mate, hadMate, oppMate, sacrifice});
         }
-        const accuracy = {w: cnt.w ? sums.w / cnt.w : null, b: cnt.b ? sums.b / cnt.b : null};
+        const accuracy = {
+            w: computeGameAccuracy(plies.filter((p) => p.mover === 'w'), whiteWins),
+            b: computeGameAccuracy(plies.filter((p) => p.mover === 'b'), whiteWins)
+        };
         const rating = {w: accuracy.w === null ? null : ratingFromAccuracy(accuracy.w), b: accuracy.b === null ? null : ratingFromAccuracy(accuracy.b)};
+
         return {plies, accuracy, counts, rating, final: game.positions[n], finalOver: ev[n].over, evs: ev, positions: game.positions};
     }
