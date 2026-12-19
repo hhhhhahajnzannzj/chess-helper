@@ -1,4 +1,3 @@
-
     // ====================================================================== Human-Like and "Type your elo" (a port of the app's HumanLike / Strength)
     const Rng = {
         gauss(rnd) {
@@ -46,6 +45,26 @@
 
     function clampElo(e) {
         return Math.max(ACC.ELO_MIN, Math.min(ACC.ELO_MAX, e));
+    }
+
+    /**
+     * The rating Human-Like plays like. When the opponent's rating (read from the page) is higher than mine, it plays just below
+     * the opponent's (enemy 2500, me 2000 -> 2450); otherwise like my own rating. 0 = not known.
+     */
+    function humanEloFor(me, opp) {
+        const m = Number(me) >= ACC.ELO_MIN ? clampElo(Number(me)) : 0;
+        const o = Number(opp) >= ACC.ELO_MIN ? clampElo(Number(opp)) : 0;
+        if (o > 0 && (m === 0 || o > m)) return clampElo(Math.max(m, o - 50));
+        return m;
+    }
+
+    /** The rating the helper plays like: a rating picked by hand wins; otherwise (auto) the page's ratings, adapted to the opponent. */
+    function effectiveElo(me, opp, ratingSetting) {
+        if (ratingSetting && ratingSetting !== 'auto') {
+            const n = parseInt(ratingSetting, 10);
+            return Number.isFinite(n) && n >= ACC.ELO_MIN ? Math.min(n, ACC.ELO_MAX) : 0;
+        }
+        return humanEloFor(me, opp);
     }
 
     /** The noise (centipawns) the typed elo adds to every move's score. */
@@ -205,4 +224,5 @@
         }
         return {index: pick, accuracy: acc[pick]};
     }
+
 

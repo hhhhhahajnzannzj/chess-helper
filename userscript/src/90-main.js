@@ -6,8 +6,10 @@
         job: 0, stableSig: '', stableCount: 0, actedSig: '', lastPos: '', mounted: false, closed: false, lastRd: null, lostSince: 0,
         everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
         rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
-        game: {positions: [], moves: []}, evals: new Map(), plies: [], tricky: new Map(), review: null, reviewBusy: false, reviewCancel: false, pre: null, predLine: '', engineLine: '', hidden: false,
-        anJob: 0, an: {key: '', anKey: '', running: false, done: false, job: 0}, view: null, varText: '', live: null, anInfo: null, anNote: '', curKey: '', curBoard: null, curTurn: null, lastWarn: false, three: null
+        game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
+        review: null, reviewBusy: false, reviewCancel: false, reviewRestart: false, reviewSig: '', reviewEvals: new Map(), trollT: 0,
+        posAt: 0, curFen: '', soundKey: '',
+        oppTimes: [], turnAt: 0, dangerLine: '', tbLine: '', openLine: '', oppLine: '', premoveLine: '', selfTestLine: '', oppStyle: '', selfTest: null
     };
     const sideName = (c) => (c === 'w' ? 'White' : 'Black');
     const keyOf = (board, turn) => board.join('') + turn;
@@ -37,18 +39,8 @@
         if (cp === null || cp === undefined) return '';
         return Math.round(winPct(cp)) + '%';
     };
-    /**
-     * The rating Human-Like plays like: mine; but against a stronger opponent it plays 50 below him (me 2000 against 2500: it plays like 2450).
-     * Never below my own rating. With no rating of mine it follows the opponent (50 below him).
-     */
-    function playRating() {
-        const mine = eloNumber(S.rating.me);
-        const o = Number(S.rating.opp);
-        const opp = Number.isFinite(o) && o >= ACC.ELO_MIN ? Math.min(o, ACC.ELO_MAX) : 0;
-        if (opp && opp > mine) return Math.max(mine, Math.min(ACC.ELO_MAX, opp - 50));
-        return mine;
-    }
-    const pickRating = playRating;
+    /** Human-Like rating: a rating set by hand, or (auto) mine read from the page — raised to just below a higher-rated opponent. */
+    const pickRating = () => effectiveElo(S.rating.me, S.rating.opp, settings.rating);
     /** The first moves of a line in short notation (an approximation: "Nf3 Nc6 Bb5"; two pieces that can go to the same square are not told apart). */
     function lineText(board, pv, n) {
         const out = [];
@@ -67,6 +59,13 @@
         }
         return out.join(' ');
     }
+    const scoreOfGame = () => {
+        const r = S.result;
+        if (!r) return '';
+        const w = r.winner === 'me' ? S.mine : r.winner === 'opp' ? other(S.mine) : (r.winner === 'w' || r.winner === 'b') ? r.winner : r.winner === 'draw' ? 'd' : null;
+        return w === 'w' ? '1-0' : w === 'b' ? '0-1' : w === 'd' ? '½-½' : '';
+    };
+
     function resultWords(r) {
         const who = r.winner === 'me' ? 'You won' : r.winner === 'opp' ? 'You lost' : r.winner === 'draw' ? 'Draw' : r.winner === 'w' ? 'White won' : r.winner === 'b' ? 'Black won' : 'Game over';
         const how = {checkmate: 'checkmate', resign: r.winner === 'me' ? 'the opponent gave up (resigned)' : r.winner === 'opp' ? 'you resigned' : 'resigned', timeout: 'on time', abandon: 'the game was abandoned', draw: '', over: ''}[r.how] || '';
@@ -75,34 +74,47 @@
     function debugLines() {
         const rd = S.lastRd;
         const out = [];
-        out.push('Reader: ' + (rd ? rd.kind + ', board at the bottom: ' + sideName(rd.bottom) : 'no board') + ' · I am ' + sideName(S.mine) + ' · turn: ' + (S.turn ? sideName(S.turn) : '?') + (S.guessed ? ' (guessed)' : ''));
+        out.push('Reader: ' + (rd ? (rd.adapter || rd.kind) + ', board at the bottom: ' + sideName(rd.bottom) : 'no board') + ' · I am ' + sideName(S.mine) + ' · turn: ' + (S.turn ? sideName(S.turn) : '?') + (S.guessed ? ' (guessed)' : ''));
+        if (SITE_ADAPTER_ERRORS.length) out.push('Adapter errors: ' + SITE_ADAPTER_ERRORS.join(' | '));
+        if (settings.oppProfile && S.oppLine) out.push(S.oppLine);
+        if (S.selfTestLine) out.push(S.selfTestLine.replace(/\n/g, ' · '));
         out.push(SF_NAME + ': ' + (Engines.sf.note || 'not started yet'));
+        if (Engines.sfFull.state !== 'idle') out.push(SF_FULL_NAME + ': ' + (Engines.sfFull.note || 'not started yet'));
         out.push(PAT_NAME + ': ' + (Engines.pat.note || 'not started yet'));
-        out.push('Analysis engine (' + anName() + '): ' + (settings.anEngine === 'off' ? 'OFF: no boxes for the mid and worst move, no instant icons' : (Engines.an.note || (wantAnalysis() ? 'not started yet' : 'not needed with these settings'))) + (S.anNote ? ' · ' + S.anNote : ''));
-        if (S.anInfo && settings.anEngine !== 'off') out.push('Analysis: quick pass depth ' + (S.anInfo.quickDepth || '?') + ' (' + (S.anInfo.moves || 0) + ' moves rated in ' + (S.anInfo.quickMs || '?') + ' ms) · long analysis: ' + S.anInfo.state + (S.anInfo.deepDepth ? ', depth ' + S.anInfo.deepDepth : '') + ' · max ' + anTimeName(settings.anTime) + ', ' + settings.anLines + ' variation(s)');
-        if (settings.three) out.push('Three moves: ' + (S.three ? S.three.state + (S.three.n ? ' (' + S.three.n + ' legal moves rated)' : '') : 'not yet'));
-        {
-            const n = S.game.moves.length, p = n ? S.plies[n - 1] : null;
-            if (settings.icons && p) out.push('Icon of the last move: ' + REVIEW_LABELS[p.cls] + ' (' + (p.prov ? 'provisional, from the quick pass' : 'final') + ', depth ' + (p.depth || '?') + ', ' + p.loss.toFixed(1) + ' % win chance given away)');
-        }
         if (S.engineLine) out.push('Last search: ' + S.engineLine);
-        out.push('Rating read from the page: me ' + (S.rating.me || '?') + ', opponent ' + (S.rating.opp || '?') + ' → plays like ' + (pickRating() || 'the default') + (settings.rating !== 'auto' ? ' (my rating set by hand)' : '') + (pickRating() && pickRating() > eloNumber(S.rating.me) ? ' (the opponent is stronger: 50 below him)' : ''));
+        const adapt = S.rating.opp && S.rating.me && S.rating.opp > S.rating.me && settings.rating === 'auto' ? ' (opponent adapted)' : '';
+        out.push('Rating read from the page: me ' + (S.rating.me || '?') + ', opponent ' + (S.rating.opp || '?') + ' → plays like ' + (pickRating() || 'the default') + adapt + (settings.rating !== 'auto' ? ' (set by hand)' : ''));
         out.push('Clock: me ' + (S.clocks.me === null ? '?' : S.clocks.me.toFixed(0) + ' s') + ', opponent ' + (S.clocks.opp === null ? '?' : S.clocks.opp.toFixed(0) + ' s') + (lowClock(30) ? ' (low: faster thinking)' : ''));
         out.push('Game: ' + S.game.moves.length + ' moves recorded · ' + (S.result ? 'RESULT: ' + resultWords(S.result).line : 'running'));
         out.push('Accuracy of my moves so far: ' + (meter.n ? meter.mean().toFixed(1) + ' % over ' + meter.n + ' moves' : 'no move yet') + ' (Human-Like aims at ' + (meter.target ? meter.target.toFixed(0) : ACC.TARGET) + ' %, inside ' + ACC.LOW + '-' + ACC.HIGH + ' %)');
         if (S.pre) out.push('Prediction: ' + (S.pre.text || '…') + (S.pre.res ? ' → my answer is ready' : ' → preparing my answer'));
         const bs = gambits.stats();
-        out.push('Book: ' + bs.lines + ' lines · ' + GAMBIT_NAMES[settings.gambit]);
+        out.push('Book: ' + bs.lines + ' lines (' + bs.curated + ' openings + ' + bs.custom + ' custom) · ' + GAMBIT_NAMES[settings.gambit] + (settings.gambit > 0 && settings.gambitName ? ' · opening: ' + settings.gambitName : '') +
+            ' · Troll Gambit: ' + (settings.trollOn ? 'ON' + (settings.trollPick ? ' (custom T:' + settings.trollPick + ')' : (S.trollT > 0 ? ' (T:' + S.trollT + ')' : ' (not in the book)')) : 'OFF'));
         const pol = automove.policy();
-        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : (pol.ask ? 'asks first. ' : 'not allowed. ') + pol.why));
-        for (const l of automove.log.slice(-6)) out.push('  auto: ' + l);
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · this page: ' + (pol.ok ? 'allowed (' + pol.why + ')' : (pol.ask ? 'asks first. ' : 'not allowed. ') + pol.why) + ' · delay ' + (settings.autoDelay ? (settings.autoDelay / 1000).toFixed(1) + ' s (exact)' : 'none') + ' · device: ' + deviceKind() + ' · site: ' + siteKind());
+        out.push('Game Review: ' + REVIEW_ENGINE_NAMES[settings.reviewEngine] + ' · max time ' + (settings.reviewTime ? settings.reviewTime + ' s' : 'Unlimited (deep)') + ' · ' + settings.reviewVars + ' variation' + (settings.reviewVars === 1 ? '' : 's') + ' · sound: ' + (settings.sound ? 'ON' : 'OFF') + ' · opening: ' + (settings.opening ? 'ON' : 'OFF'));
+        for (const l of automove.log.slice(-14)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
         return out;
     }
 
+    const featureInfoLines = () => [settings.tablebase && S.tbLine, settings.danger && S.dangerLine, settings.openingReplies && S.openLine,
+        settings.oppProfile && S.oppLine, settings.premoveHint && S.premoveLine, S.selfTestLine].filter(Boolean);
+    const refreshInfo = () => { try { panel.setInfoLines(featureInfoLines()); } catch (e) { /* no panel yet */ } };
+    function updateOppProfile() {
+        if (!settings.oppProfile) { S.oppLine = ''; S.oppStyle = ''; return; }
+        try {
+            const opp = other(S.mine);
+            const prof = opponentProfile(S.plies.filter((p) => p && p.mover === opp), S.oppTimes);
+            S.oppStyle = prof.style;
+            S.oppLine = prof.text;
+        } catch (e) { S.oppLine = ''; }
+    }
     function updateDebug() {
         panel.setDebug(debugLines());
-        panel.setRatingLine(S.rating, pickRating(), eloNumber(S.rating.me));
+        panel.setRatingLine(S.rating, pickRating());
+        refreshInfo();
         if (S.thinking) {
             const n = Engines.sf.state === 'loading' ? Engines.sf.note : (Engines.pat.state === 'loading' ? Engines.pat.note : '');
             panel.setStatus(S.thinkMsg + (n ? '\n' + n : ''));
@@ -112,89 +124,64 @@
 
     function say(text, move, warn) {
         S.thinking = false;
-        if (S.stopNote && Date.now() - S.stopNote.t < 30000) {                      // Auto move turned itself OFF a moment ago: the reason stays under every new message
-            text = (text ? text + '\n' : '') + S.stopNote.text;
-            warn = true;
-        }
         S.lastText = text;
         S.lastMove = move;
-        S.lastWarn = !!warn;
-        panel.setStatus(text + (S.varText ? '\n\n' + S.varText : ''), move, warn);
+        panel.setStatus(text, move, warn);
         updateDebug();
     }
     /** Adds a line about Auto move under the move that is already shown. */
     function sayAuto(line, warn) {
         if (S.lastText && S.lastText.indexOf(line) >= 0) return;
         S.lastText = (S.lastText ? S.lastText + '\n' : '') + line;
-        S.lastWarn = !!warn;
-        panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, warn);
+        panel.setStatus(S.lastText, S.lastMove, warn);
     }
     /** The "Auto move: played" line of a move that was played a moment ago (the new position is often shown before the check finishes). */
     const autoNoteText = () => (S.autoNote && Date.now() - S.autoNote.t < 20000 ? '\n' + S.autoNote.text : '');
-    panel.autoPolicy = () => automove.policy();
-    panel.attest = (yes) => automove.attest(yes);
 
-    // ---------------------------------------------------------------- what the engine said about every position (for the icons, the three moves and the prediction)
-    const goodLines = (lines) => (lines || []).filter((l) => l && (l.cp !== null && l.cp !== undefined || l.mate !== null && l.mate !== undefined));
-    const topFields = (l0, l1, depth) => ({win: winPct(lineScore(l0)), cp: l0.cp, mate: l0.mate, best: l0.move, second: l1 ? winPct(lineScore(l1)) : null, pv: (l0.pv || []).slice(0, 8), depth: l0.depth || depth || 0, over: null});
-    /** A search of the position (any depth): it replaces the top move and the score when it is not much shallower than what is known. Keeps the other parts. */
-    function storeEval(key, lines, depth) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const f = topFields(g[0], g[1], depth);
+    // ---------------------------------------------------------------- small extras: turn sound
+    let turnAudio = null;
+    /** A short two-tone beep when it becomes your turn ("Turn sound"). */
+    function playTurnSound() {
+        try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return;
+            if (!turnAudio) turnAudio = new AC();
+            if (turnAudio.state === 'suspended') turnAudio.resume();
+            const t0 = turnAudio.currentTime;
+            for (const [freq, at, dur] of [[880, 0, 0.11], [1175, 0.13, 0.16]]) {
+                const o = turnAudio.createOscillator(), g = turnAudio.createGain();
+                o.type = 'sine';
+                o.frequency.value = freq;
+                g.gain.setValueAtTime(0.0001, t0 + at);
+                g.gain.exponentialRampToValueAtTime(0.16, t0 + at + 0.01);
+                g.gain.exponentialRampToValueAtTime(0.0001, t0 + at + dur);
+                o.connect(g);
+                g.connect(turnAudio.destination);
+                o.start(t0 + at);
+                o.stop(t0 + at + dur + 0.02);
+            }
+        } catch (e) { /* no sound is possible on this page */ }
+    }
+    // ---------------------------------------------------------------- what the engine said about every position (for the icons, the review and the prediction)
+    function storeEval(key, lines, depth, src) {
+        if (!lines || !lines.length) return S.evals.get(key) || null;
+        const l0 = lines[0], l1 = lines[1];
+        if (l0.cp === null && l0.mate === null) return S.evals.get(key) || null;
+        const spread = l1 ? Math.max(0, winPct(lineScore(l0)) - winPct(lineScore(l1))) : null;
+        const ev = {win: winPct(lineScore(l0)), cp: l0.cp, mate: l0.mate, best: l0.move, second: l1 ? winPct(lineScore(l1)) : null, spread, pv: (l0.pv || []).slice(0, 8), top: lines.slice(0, 3).map((l) => ({move: l.move, cp: l.cp, mate: l.mate})), depth: l0.depth || depth || 0, over: null, src: src || ''};
         const old = S.evals.get(key);
-        if (!old || old.over || f.depth >= old.depth - 3) S.evals.set(key, Object.assign({}, old && !old.over ? old : {}, f));
+        if (!old || old.over || ev.depth >= old.depth - 3) S.evals.set(key, ev);
         return S.evals.get(key);
     }
-    /** The quick pass over every legal move: how good each one is (for the three boxes and the icon of the move that is played next). */
-    function storeQuick(key, lines, depth) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const moves = new Map();
-        for (const l of g) if (!moves.has(l.move)) moves.set(l.move, {win: winPct(lineScore(l)), cp: l.cp, mate: l.mate});
-        const q = {moves, quickTop: winPct(lineScore(g[0])), quickBest: g[0].move, quickDepth: g[0].depth || depth || 0};
-        const old = S.evals.get(key);
-        const base = old && !old.over ? old : null;
-        const f = !base || q.quickDepth >= base.depth ? topFields(g[0], g[1], depth) : {};
-        S.evals.set(key, Object.assign({}, base || {}, f, q));
-        return S.evals.get(key);
-    }
-    /** The long analysis of the analysis settings (max time, variations): the deepest score, and the lines that are shown. */
-    function storeDeep(key, lines, depth, anKey) {
-        const g = goodLines(lines);
-        if (!g.length) return S.evals.get(key) || null;
-        const old = S.evals.get(key) || {};
-        const f = topFields(g[0], g[1], depth);
-        const keep = old.over ? {} : old;
-        const ev = Object.assign({}, keep, (!keep.depth || f.depth >= keep.depth - 1) ? f : {}, {lines: g.slice(0, 5).map((l) => ({move: l.move, pv: l.pv || [l.move], cp: l.cp, mate: l.mate, depth: l.depth || depth || 0})), deepKey: anKey, deepDepth: f.depth});
-        S.evals.set(key, ev);
-        return ev;
-    }
-    /** The rating of move i of the recorded game, from what the engine said about both positions. Provisional while only the quick pass knows the move. */
+    /** The rating of move i of the recorded game (needs the engine's opinion of both positions). */
     function classifyPly(i) {
         const g = S.game;
         if (i < 0 || i >= g.moves.length) return null;
         const p0 = g.positions[i], p1 = g.positions[i + 1];
         const e0 = S.evals.get(keyOf(p0.board, p0.turn)), e1 = S.evals.get(keyOf(p1.board, p1.turn));
-        if (!e0 || e0.over) return null;
+        if (!e0 || !e1 || e0.over) return null;
         const mover = p0.turn, played = g.moves[i];
-        let winBefore, winAfter, best, second, prov = false, depth = 0;
-        if (e1 && (e1.over || e1.depth >= 10 || !(e0.moves && e0.moves.has(played)))) {                // the position after the move was searched: the usual way
-            winBefore = e0.win;
-            winAfter = e1.over ? (e1.over === 'mate' ? 100 : 50) : 100 - e1.win;
-            best = e0.best;
-            second = e0.second;
-            depth = e1.over ? e0.depth : Math.min(e0.depth, e1.depth);
-        } else if (e0.moves && e0.moves.has(played)) {                                                  // not yet: the quick pass already rated every legal move, so the icon is there at once
-            winBefore = e0.quickTop;
-            winAfter = e0.moves.get(played).win;
-            best = e0.quickBest;
-            second = null;
-            prov = true;
-            depth = e0.quickDepth;
-        } else {
-            return null;
-        }
+        const winBefore = e0.win, winAfter = e1.over ? (e1.over === 'mate' ? 100 : 50) : 100 - e1.win;
         let sacrifice = false;
         const p2 = g.positions[i + 2];
         if (p2) {
@@ -203,88 +190,73 @@
             sacrifice = d0 - d2 >= 2 && winAfter >= winBefore - 3;
         }
         const loss = Math.max(0, winBefore - winAfter);
-        let cls = classifyMove({winBefore, winAfter, playedIsBest: best === played, secondWin: second, sacrifice});
+        let cls = classifyMove({winBefore, winAfter, playedIsBest: e0.best === played, secondWin: e0.second, sacrifice, afterSpread: e1 && !e1.over ? e1.spread : null});
         if (loss <= 8 && gambits.isBook(p1.board, p1.turn) && i < 24) cls = 'book';
-        if (!prov && (cls === 'good' || cls === 'inaccuracy') && e1 && !e1.over) cls = trickyCheck(i, cls, e1, winAfter);
         const accuracy = cls === 'book' ? Math.max(moveAccuracy(loss), 95) : moveAccuracy(loss);
-        const old = S.plies[i];
-        if (old && !old.prov && prov) return old;                                                       // a final rating is never replaced by a provisional one
-        return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate, prov, depth});
-    }
-    /** The win chance gap between the opponent's best and second best reply (percent points), from the quick pass or from a search with two lines. */
-    function replyGap(e) {
-        if (e.moves && e.moves.size > 1) {
-            const w = [...e.moves.values()].map((x) => x.win).sort((a, b) => b - a);
-            return w[0] - w[1];
-        }
-        return e.second !== null && e.second !== undefined ? e.win - e.second : null;
-    }
-    /**
-     * Is this good or inaccurate move Tricky (see isTricky)? The cheap tests are made here at once; the threat test (what would the mover do if the opponent passed?)
-     * needs one short search by the analysis engine, which runs in the background and upgrades the icon when it is done.
-     */
-    function trickyCheck(i, cls, e1, winAfter) {
-        const g = S.game, p0 = g.positions[i], p1 = g.positions[i + 1], p2 = g.positions[i + 2], played = g.moves[i], mover = p0.turn;
-        const retreat = isRetreat(p0.board, played, mover);
-        const recapture = i > 0 && isRecapture(g.positions[i - 1].board, g.moves[i - 1], p0.board, played);
-        const gap = replyGap(e1);
-        if (retreat || recapture || gap === null || gap < 10) return cls;
-        let giveAway = false;
-        if (p2) {
-            const opp = other(mover);
-            giveAway = (materialOf(p0.board, mover) - materialOf(p0.board, opp)) - (materialOf(p2.board, mover) - materialOf(p2.board, opp)) >= 2;
-        }
-        let rec = S.tricky.get(i);
-        if (!rec && !giveAway && !givesCheck(p0.board, played) && settings.icons) {
-            rec = {state: 'pending', threat: null};
-            S.tricky.set(i, rec);
-            trickyThreat(i, rec, g, p1.fen, mover, winAfter);
-        }
-        const threat = rec && rec.state === 'done' ? rec.threat : null;
-        return isTricky({cls, retreat, recapture, sacrifice: giveAway, threat, hardSpot: gap}) ? 'tricky' : cls;
-    }
-    /** One short search of the position after the move with the mover to move again: how much would he gain if the opponent passed? */
-    async function trickyThreat(i, rec, g, fenAfter, mover, winAfter) {
-        const gone = () => S.game !== g || S.closed;
-        try {
-            const eng = Engines.an.state === 'ready' ? Engines.an.engine : null;
-            const nf = nullThreatFen(fenAfter, mover);
-            if (!eng || !nf) { rec.state = 'failed'; return; }
-            const r = await eng.analyze({fen: nf, movetime: 300, multipv: 1, cancelled: gone});
-            if (gone()) return;
-            const l0 = r && r.lines && r.lines[0];
-            if (!l0 || (r.depth || 0) < 8) { rec.state = 'failed'; return; }          // a search that was stopped early says nothing
-            rec.threat = winPct(lineScore(l0)) - winAfter;
-            rec.state = 'done';
-            classifyPly(i);
-            refreshBadge();
-            updateDebug();
-        } catch (e) {
-            rec.state = 'failed';
-        }
+        return (S.plies[i] = {n: i + 1, mover, move: played, fen: p0.fen, board: p0.board, best: e0.best, pv: e0.pv, winBefore, winAfter, loss, cls, accuracy, cp: e0.cp, mate: e0.mate});
     }
     function classifyLatest() {
         const n = S.game.moves.length;
         classifyPly(n - 2);
         classifyPly(n - 1);
     }
+    /**
+     * Fast move icon (Task 1): the badge of the move that was just played is worked out with a very short search (about a quarter of
+     * a second in total) instead of waiting for the full think of the main analysis. Missing evaluations only: what is already known
+     * at a usable depth is reused. The answer is drawn as soon as the short search is back.
+     */
+    async function fastRate() {
+        if (!settings.review || !settings.enabled || S.hidden) return;
+        const n = S.game.moves.length;
+        if (n < 1) return;
+        const i = n - 1;
+        if (S.plies[i]) return;                                                    // already rated from an earlier search
+        const p0 = S.game.positions[i], p1 = S.game.positions[i + 1];
+        if (!p0 || !p1) return;
+        const token = S.rateToken = (S.rateToken || 0) + 1;
+        const getEv = async (pos, mpv, ms) => {
+            const key = keyOf(pos.board, pos.turn);
+            const hit = S.evals.get(key);
+            if (hit && (hit.depth >= 6 || hit.over)) return hit;
+            try {
+                const r = await runEngines(['sf'], {fen: pos.fen, movetime: ms, multipv: mpv, cancelled: () => token !== S.rateToken || S.closed}, [], null);
+                if (token !== S.rateToken || S.closed) return null;
+                return storeEval(key, r.res.lines, r.res.depth, r.kind);
+            } catch (e) { return null; }
+        };
+        // the position before the move is usually known already; the one after it gets the short look (2 lines are enough for Tricky)
+        await getEv(p0, 2, 90);
+        if (token !== S.rateToken || S.closed) return;
+        await getEv(p1, 2, 70);
+        if (token !== S.rateToken || S.closed) return;
+        classifyLatest();
+        refreshBadge();
+        updateDebug();
+    }
     /** The icon of the move that was just played goes next to the piece (top right corner of the square it stands on). */
     function refreshBadge() {
         const rd = S.lastRd, n = S.game.moves.length;
-        if (!rd || !n || !settings.icons || !settings.enabled || S.hidden) return;
+        if (!rd) { if (overlay.badgeShown()) overlay.clear(); return; }
+        if (!n || !settings.review || !settings.enabled || S.hidden) {                  // the icon is switched off: take the old one off the board
+            if (overlay.badgeShown()) overlay.setBadges(rd.el, rd.flipped, []);
+            return;
+        }
         const p = S.plies[n - 1];
         const mv = p ? parseUci(p.move) : null;
-        overlay.setBadges(rd.el, rd.flipped, p && mv ? [{sq: mv.to, cls: p.cls, prov: p.prov}] : []);
+        overlay.setBadges(rd.el, rd.flipped, p && mv ? [{sq: mv.to, cls: p.cls}] : []);
     }
-    /** Remembers the position as part of the game that is being played (the icons need the moves). */
+    /** Remembers the position as part of the game that is being played (the Game Review button reviews it). */
     function recordPosition(rd, obs) {
         const g = S.game, cur = {fen: obs.fen, board: rd.board.slice(), turn: obs.turn};
         if (sameBoard(rd.board, START_BOARD)) {                                  // a new game
             S.game = {positions: [cur], moves: []};
             S.plies = [];
-            S.tricky = new Map();
             S.evals.clear();
-            forgetReview();
+            S.reviewEvals.clear();
+            S.review = null;
+            S.reviewCancel = true;
+            S.reviewRestart = false;
+            panel.hideReview();
             return;
         }
         const last = g.positions[g.positions.length - 1];
@@ -308,15 +280,13 @@
         } else {                                                                 // a jump: another game, two moves at once. Start again from here.
             S.game = {positions: [cur], moves: []};
             S.plies = [];
-            S.tricky = new Map();
-            forgetReview();
+            S.evals.clear();
+            S.reviewEvals.clear();
+            S.review = null;
+            S.reviewCancel = true;
+            S.reviewRestart = false;
+            panel.hideReview();
         }
-    }
-    /** A review belongs to one game: a new game (or a jump to another one) closes it. */
-    function forgetReview() {
-        S.review = null;
-        S.reviewCancel = true;
-        panel.hideReview();
     }
 
     // ---------------------------------------------------------------- the end of the game
@@ -327,11 +297,12 @@
         S.job++;
         stopAll();
         S.pre = null;
-        S.view = null;
+        S.trollT = 0;
         overlay.clear();
         blocker.clear();
+        panel.setTrollBox(null);
         const w = resultWords(r);
-        say('GAME OVER: ' + w.line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
+        say('GAME OVER: ' + w.line + '.\n' + (S.game.moves.length >= 2 ? 'Tap "Game Review" to review it.' : ''));
     }
     function mateResult(turn, kind, rd) {
         const sig = rd ? rd.board.join('') : '';
@@ -392,9 +363,9 @@
     }
 
     /**
-     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the page is
-     * still one where Auto move is allowed and that the board is still the same, then plays the move and checks that the board really
-     * changed. One try for each position; never two moves at the same time.
+     * Auto move: after a suggestion for MY turn it waits a moment (a human-like random time when Human-Like is on), checks that the board
+     * is still the same, then plays the move and checks that the board really changed. One try for each position; never two moves at
+     * the same time.
      */
     function maybeAutoMove(my, sig, ctx, res, mv, obs) {
         if (!settings.automove || !settings.enabled || S.closed) return;
@@ -413,8 +384,12 @@
         if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
         const fast = lowClock(20);
-        const wait = fast ? 80 : settings.human ? 700 + Math.random() * 1500 : 150 + Math.random() * 250;
-        sayAuto('Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…');
+        const delayMs = Math.max(0, Number(settings.autoDelay) || 0);
+        // The chosen delay is the exact time from when the new position appeared: no extra random wait and nothing added for
+        // Human-Like or low clock. The search was fitted inside it (autoThinkBudget), so what is left is what we wait here.
+        const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
+        const wait = fast ? Math.min(delayMs, 80) : autoWaitMs(delayMs, elapsed);
+        sayAuto(wait > 0 ? 'Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…' : 'Auto move: playing now…');
         setTimeout(async () => {
             if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
             let rd = null;
@@ -448,232 +423,81 @@
             updateDebug();
         }, wait);
     }
+
     /** Turns Auto move OFF (the page is not one where it may play) and says why. */
     function stopAuto(text) {
         if (settings.automove) save('automove', false);
         S.stopNote = {t: Date.now(), text};
         S.job++;
-        S.actedSig = '';
-        S.forceAgain = true;
         panel.refresh();
         panel.setStatus(text, null, true);
     }
 
     // ---------------------------------------------------------------- my turn
-    const makeCtx = (fen, board, turn, cancelled, onInfo) => ({
-        fen, board: board.slice(), turn, seen, meter, cancelled, onInfo,
-        opts: {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, troll: settings.troll, timeLeft: clockMe()}
-    });
+    const makeCtx = (fen, board, turn, cancelled, onInfo, extraOpts) => {
+        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, trollOn: settings.trollOn, trollPick: settings.trollPick, three: settings.three, timeLeft: clockMe(), autoGuard: 0, safeMode: settings.safeMode, smartClock: settings.smartClock, oppProfile: settings.oppProfile, oppStyle: S.oppStyle || ''};
+        if (extraOpts) Object.assign(opts, extraOpts);
+        return {fen, board: board.slice(), turn, seen, meter, cancelled, onInfo, opts};
+    };
     const moveObj = (mv, kind, label, sub) => ({from: mv.from, to: mv.to, kind, label, sub});
-    /** The squares that stay free while "Block other squares" is on: the two squares of a move (and the whole file when a pawn promotes). */
-    function blockAllow(board, mv) {
-        const allow = [mv.from, mv.to];
-        const pc = board[mv.from];
-        if ((pc === 'P' || pc === 'p') && (rankOf(mv.to) === 7 || rankOf(mv.to) === 0)) for (let r = 0; r < 8; r++) allow.push(idx(fileOf(mv.to), r));
+    /** The squares that stay free while "Block other squares" is on: the squares of every shown move (best, mid and worst), plus the
+     *  whole file of a promoting pawn. */
+    function blockAllow(board, ucis) {
+        const allow = [];
+        for (const uci of ucis || []) {
+            const mv = parseUci(uci);
+            if (!mv) continue;
+            allow.push(mv.from, mv.to);
+            const pc = board[mv.from];
+            if (uci.length > 4 || ((pc === 'P' || pc === 'p') && (rankOf(mv.to) === 7 || rankOf(mv.to) === 0))) for (let r = 0; r < 8; r++) allow.push(idx(fileOf(mv.to), r));
+        }
         return allow;
     }
-    /** Every square of every move that is shown stays free; all other squares are blocked (only for my own turn, and never when the turn is only guessed). */
-    function applyBlocker(rd, board, list) {
-        const v = S.view;
-        if (settings.block > 0 && settings.enabled && v && v.mine && !S.guessed && !S.hidden && !S.result && list.length) {
-            const allow = new Set();
-            for (const m of list) for (const sq of blockAllow(board, m)) allow.add(sq);
-            blocker.show(rd.el, rd.flipped, Array.from(allow), settings.block, v.sig);
-        } else if (blocker.active()) {
-            blocker.clear();
-        }
+    function applyBlocker(cur, board, ucis) {
+        if (settings.block > 0 && settings.enabled && !S.guessed && !S.hidden && !S.result && ucis && ucis.length) blocker.show(cur.el, cur.flipped, blockAllow(board, ucis), settings.block, board.join(''));
+        else if (blocker.active()) blocker.clear();
     }
 
-    const sortedMoves = (map) => Array.from(map.entries()).sort((x, y) => y[1].win - x[1].win || (y[1].cp || 0) - (x[1].cp || 0));
     /**
-     * Draws what is known about the position of my turn: the best move (blue; the move the helper recommends), a middle move (yellow) and the
-     * worst move (red), all from the same quick pass over every legal move, so that their percentages and accuracies can be compared.
+     * The middle and the worst move of the position: taken from the lines the main search has already returned (with Best / Mid /
+     * Worst boxes ON that search asks for every legal move), so all three boxes are drawn together with the best move.
      */
-    function renderMoves() {
-        const v = S.view, rd = S.lastRd;
-        if (!v || !rd || rd.board.join('') !== v.sig || S.hidden || !settings.enabled || S.result) return;
-        const ev = S.evals.get(v.key);
-        const map = ev && ev.moves ? ev.moves : null;
-        const best = v.decide ? v.decide.move : (ev && ev.quickBest) || null;
-        const bm = best ? parseUci(best) : null;
-        if (!bm) return;
-        const top = ev && ev.quickTop !== undefined ? ev.quickTop : null;
-        const accOf = (win) => (top === null ? '' : 'acc ' + Math.round(moveAccuracy(Math.max(0, top - win))));
-        const be = map ? map.get(best) : null;
-        let label = '', sub = '';
-        if (be) {
-            label = winLabel(be.cp, be.mate);
-            sub = accOf(be.win);
-        } else if (v.decide) {
-            label = winLabel(v.decide.cp, v.decide.mate);
-            sub = v.decide.accuracy !== null && v.decide.accuracy !== undefined ? 'acc ' + Math.round(v.decide.accuracy) : (v.decide.kind === 'gambit' ? 'book' : 'best');
+    function rankMoves(lines, bestMove) {
+        const valid = (lines || []).filter((l) => l && l.move && (l.cp !== null || l.mate !== null));
+        if (valid.length < 2) return [];
+        const topWin = winPct(lineScore(valid[0]));
+        const sub = (l) => 'acc ' + Math.round(moveAccuracy(Math.max(0, topWin - winPct(lineScore(l)))));
+        const worst = valid[valid.length - 1];
+        const midIdx = Math.floor(valid.length / 2);
+        let mid = valid[midIdx];
+        if (mid.move === worst.move || mid.move === bestMove) mid = valid.find((l, i) => i > 0 && i < valid.length - 1 && l.move !== bestMove && l.move !== worst.move && i >= midIdx - 1) || null;
+        const out = [];
+        if (mid && mid.move !== bestMove) {
+            const m = parseUci(mid.move);
+            if (m) out.push({uci: mid.move, obj: moveObj(m, 'mid', winLabel(mid.cp, mid.mate), sub(mid))});
         }
-        const list = [moveObj(bm, 'best', label, sub)];
-        S.three = {state: 'off', n: map ? map.size : 0};
-        if (settings.three && map && map.size >= 2) {
-            const rest = sortedMoves(map).filter((e) => e[0] !== best);
-            if (rest.length) {
-                const w = rest[rest.length - 1];
-                const midI = Math.floor((rest.length - 1) / 2);
-                const m = rest.length >= 2 ? rest[midI] : null;
-                if (m && m[0] !== w[0]) {
-                    const mm = parseUci(m[0]);
-                    if (mm) list.push(moveObj(mm, 'mid', winLabel(m[1].cp, m[1].mate), accOf(m[1].win)));
-                }
-                const wm = parseUci(w[0]);
-                if (wm) list.push(moveObj(wm, 'worst', winLabel(w[1].cp, w[1].mate), accOf(w[1].win)));
-            }
-            S.three = {state: list.length >= 3 ? 'shown' : 'few', n: map.size};
-        } else if (settings.three) {
-            S.three = {state: !wantAnalysis() ? 'no analysis' : 'waiting', n: 0};
+        if (worst.move !== bestMove) {
+            const m = parseUci(worst.move);
+            if (m) out.push({uci: worst.move, obj: moveObj(m, 'worst', winLabel(worst.cp, worst.mate), sub(worst))});
         }
-        overlay.show(rd.el, rd.flipped, list);
-        refreshBadge();
-        applyBlocker(rd, v.board, list);
+        return out;
     }
 
-    // ---------------------------------------------------------------- the analysis engine: a quick look at every legal move, then the long analysis of the settings
-    const QUICK_MS = 350;
-    const REVIEW_MS = 1000, REVIEW_NULL_MS = 400;                 // the Analysis game: about 1 s per position, 0.4 s for the Tricky check
-    const anKeyOf = () => settings.anEngine + ':' + settings.anTime + ':' + settings.anLines;
-    const anName = () => (settings.anEngine === 'full' ? 'Stockfish 19 (95 MB)' : 'Stockfish 19 Lite');
-    const wantAnalysis = () => settings.enabled && !S.reviewBusy && settings.anEngine !== 'off' && (settings.three || settings.icons || settings.predict || settings.lineShown);
-    function abortAnalysis() {
-        const e = Engines.an.engine;
-        if (e && e.abort) e.abort();
-    }
-    /** The lines of the long analysis as text, white's point of view like chess.com: "1) +0.45  e4 e5 Nf3". */
-    function variationsBlock() {
-        const key = S.curKey;
-        if (!settings.lineShown || !key || !S.curBoard || !S.curTurn || settings.anEngine === 'off') return '';
-        const live = S.live && S.live.key === key ? S.live : null;
-        const ev = S.evals.get(key);
-        const lines = live ? live.lines : (ev && ev.lines);
-        if (!lines || !lines.length) return '';
-        const sign = S.curTurn === 'w' ? 1 : -1;
-        const rows = lines.slice(0, settings.anLines).map((l, i) => {
-            const sc = l.mate !== null && l.mate !== undefined ? (l.mate * sign > 0 ? 'M' + Math.abs(l.mate) : '-M' + Math.abs(l.mate)) : ((l.cp * sign >= 0 ? '+' : '') + (l.cp * sign / 100).toFixed(2));
-            return (i + 1) + ') ' + sc + '  ' + lineText(S.curBoard, l.pv, 6);
-        });
-        const depth = live ? live.depth : (ev && ev.deepDepth) || 0;
-        return anName() + ' · depth ' + depth + (live && live.running ? ' · analysing…' : '') + ' · ' + settings.anLines + ' variation' + (settings.anLines > 1 ? 's' : '') + ' · max ' + anTimeName(settings.anTime) + '\n' + rows.join('\n');
-    }
-    function refreshStatus() {
-        if (S.thinking || !S.lastText) return;
-        if (S.lastRd && S.curBoard && S.lastRd.board.join('') !== S.curBoard.join('')) return;     // the page shows another position than the text is about: the old text is not shown again
-        panel.setStatus(S.lastText + (S.varText ? '\n\n' + S.varText : ''), S.lastMove, S.lastWarn);
-    }
-    let varTimer = 0;
-    function updateVariations() {
-        if (varTimer) return;
-        varTimer = setTimeout(() => {                                                        // at most a few times a second
-            varTimer = 0;
-            const txt = variationsBlock();
-            if (txt !== S.varText) {
-                S.varText = txt;
-                refreshStatus();
-            }
-        }, 250);
-    }
-    function afterQuick(key) {
-        classifyLatest();
-        refreshBadge();
-        if (S.view && S.view.key === key) renderMoves();
-        updateVariations();
-        updateDebug();
-    }
-    function afterDeep(key) {
-        classifyLatest();
-        refreshBadge();
-        updateVariations();
-        updateDebug();
-    }
-    function startAnalysis(rd, obs) {
-        const key = keyOf(rd.board, obs.turn), an = S.an;
-        if (!wantAnalysis()) {
-            S.anJob++;
-            abortAnalysis();
-            an.key = key;
-            an.running = false;
+    /** The top box "T:N": a typed custom move number (T:1..T:10000) when one is chosen, else the move number where the Troll
+     *  Gambit starts from the position on the page (live, worked out again on every move). */
+    function updateTrollBox(rd, turn) {
+        const pick = Math.max(0, Number(settings.trollPick) || 0);
+        if (settings.trollOn && pick > 0) {
+            S.trollT = pick;
+            panel.setTrollBox('T:' + pick);
             return;
         }
-        const anKey = anKeyOf();
-        if (an.key === key && an.anKey === anKey && (an.running || an.done)) return;       // the same position and the same settings: it is already being looked at
-        S.anJob++;
-        abortAnalysis();
-        const aj = S.anJob;
-        Object.assign(an, {key, anKey, running: true, done: false, job: aj});
-        runAnalysis(rd.board.slice(), obs.fen, obs.turn, key, anKey, aj).catch((e) => {
-            S.anNote = 'analysis: ' + errText(e);
-        }).then(() => {
-            if (an.job === aj) {
-                an.running = false;
-                an.done = true;
-            }
-            updateDebug();
-        });
-    }
-    async function runAnalysis(board, fen, turn, key, anKey, aj) {
-        const cancelled = () => aj !== S.anJob || S.closed;
-        let eng;
-        try {
-            eng = await Engines.analysis(settings.anEngine);
-        } catch (e) {
-            if (cancelled()) return;
-            S.anNote = anName() + ' could not start: ' + errText(e);
-            if (settings.anEngine === 'full') {                                                  // the big build is not reachable: the small one does the work
-                save('anEngine', 'lite');
-                panel.refresh();
-                say((S.lastText ? S.lastText + '\n' : '') + 'The 95 MB Stockfish 19 could not be loaded (' + errText(e) + '). The analysis uses Stockfish 19 Lite instead.', S.lastMove, true);
-                S.an.key = '';
-                if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
-            }
-            return;
+        let t = 0;
+        if (settings.trollOn && rd && turn) {
+            try { t = gambits.trollStartMove(rd.board, turn, S.mine); } catch (e) { t = 0; }
         }
-        if (!eng || cancelled()) return;
-        S.anNote = '';
-        let ev = S.evals.get(key);
-        if (!(ev && ev.moves)) {
-            let r;
-            try {
-                r = await eng.analyze({fen, movetime: lowClock(8) ? 200 : (settings.thinkLevel === 0 ? 250 : QUICK_MS), multipv: 128, cancelled});
-            } catch (e) {
-                if (!(e && e.cancelled)) S.anNote = 'quick pass: ' + errText(e);
-                return;
-            }
-            if (r.none) {                                                                         // no legal move: the game is over here
-                S.evals.set(key, {over: kingAttacked(board, turn) ? 'mate' : 'stalemate', win: 0, depth: 99, best: null, second: null, pv: [], moves: null});
-                if (!cancelled()) afterQuick(key);
-                return;
-            }
-            ev = storeQuick(key, r.lines, r.depth);
-            S.anInfo = {quickDepth: r.depth, quickMs: r.ms, moves: ev && ev.moves ? ev.moves.size : 0, deepDepth: 0, state: 'quick done'};
-            if (!cancelled()) afterQuick(key);
-        }
-        if (cancelled() || !ev || lowClock(15)) return;
-        if (ev.deepKey === anKey) return;                                                         // the same long analysis was done before for this position
-        const ms = settings.anTime ? settings.anTime * 1000 : 600000;                              // unlimited: until the position changes
-        S.anInfo = Object.assign(S.anInfo || {}, {state: 'analysing'});
-        let r2;
-        try {
-            r2 = await eng.analyze({
-                fen, movetime: ms, multipv: settings.anLines, cancelled,
-                onLines: (lines, info) => {
-                    if (cancelled()) return;
-                    S.live = {key, lines: goodLines(lines).map((l) => ({move: l.move, pv: l.pv || [l.move], cp: l.cp, mate: l.mate, depth: l.depth})), depth: info.depth, running: true};
-                    if (S.anInfo) S.anInfo.deepDepth = info.depth;
-                    updateVariations();
-                }
-            });
-        } catch (e) {
-            if (!(e && e.cancelled)) S.anNote = 'analysis: ' + errText(e);
-            return;
-        }
-        const stopped = cancelled();                                                              // the position changed (or the page closed) before the time was over
-        const ev2 = storeDeep(key, r2.lines, r2.depth, stopped ? 'partial' : anKey);              // what was found is kept: it improves the rating of the move that was just played
-        if (S.live && S.live.key === key) S.live = null;
-        S.anInfo = Object.assign(S.anInfo || {}, {deepDepth: r2.depth, deepMs: r2.ms, state: stopped ? 'stopped by the next position' : 'finished'});
-        if (ev2 && !S.closed) afterDeep(key);
+        S.trollT = t;
+        panel.setTrollBox(settings.trollOn && t > 0 ? 'T:' + t : null);
     }
 
     function analyze(rd, obs) {
@@ -681,7 +505,6 @@
         S.autoNote = null;
         const key = keyOf(rd.board, obs.turn);
         const sig = rd.board.join('');
-        S.view = {sig, key, board: rd.board.slice(), turn: obs.turn, mine: obs.turn === S.mine, decide: null};
         const hit = S.pre && S.pre.key === key ? S.pre : null;                    // the opponent played what I expected: my answer is (nearly) ready
         if (!hit) {
             if (S.pre) S.pre.dead = true;
@@ -691,14 +514,13 @@
         S.thinking = true;
         S.thinkMsg = hit ? 'Prediction was right: my answer is ready…' : 'Thinking…';
         panel.setStatus(S.thinkMsg);
+        const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
+        const autoGuard = settings.automove && obs.turn === S.mine && !obs.turnGuessed && settings.autoDelay > 0 ? autoThinkBudget(settings.autoDelay, elapsed) : 0;
         const ctx = makeCtx(obs.fen, rd.board, obs.turn, () => my !== S.job, (i) => {
             if (my !== S.job || !S.thinking) return;
             S.thinkMsg = 'Thinking… depth ' + i.depth + (i.nodes ? ' · ' + fmtNum(i.nodes) + ' nodes' : '') + (i.ms ? ' · ' + (i.ms / 1000).toFixed(1) + ' s' : '');
             panel.setStatus(S.thinkMsg);
-        });
-        // the boxes do not wait for the long think: as soon as the quick pass has rated the legal moves they are drawn (the best move is provisional until the engine answers)
-        const known = S.evals.get(key);
-        if (known && known.moves) renderMoves();
+        }, {autoGuard});
         const got = hit ? hit.promise.then((r) => r || decide(ctx)) : decide(ctx);
         got.then((res) => {
             if (my !== S.job || S.closed) return;
@@ -714,17 +536,50 @@
                 return;
             }
             if (hit) S.pre = null;
-            if (res.lines) storeEval(key, res.lines, res.info && res.info.depth);
+            if (res.lines) storeEval(key, res.lines, res.info && res.info.depth, res.info && res.info.kind);
             classifyLatest();
-            if (S.view && S.view.key === key) S.view.decide = {move: res.move, cp: res.cp, mate: res.mate, accuracy: res.accuracy, kind: res.kind};
-            renderMoves();
+            const cur = S.lastRd;
+            const bestObj = {obj: moveObj(mv, 'best', winLabel(res.cp, res.mate), res.accuracy !== null && res.accuracy !== undefined ? 'acc ' + Math.round(res.accuracy) : (res.kind === 'gambit' ? 'book' : 'acc ' + Math.round(moveAccuracy(0)))), sig, board: ctx.board};
+            // Best / Mid / Worst from the same search: the three boxes (and the squares left free by "Block other squares") are
+            // drawn together with the best move, never a moment later.
+            const ranks = settings.three && !lowClock(30) ? rankMoves(res.lines, res.move) : [];
+            const shown = [bestObj.obj].concat(ranks.map((r) => r.obj));
+            const shownUcis = [res.move].concat(ranks.map((r) => r.uci));
+            if (settings.danger) {
+                const dg = dangerTags(ctx.board, obs.turn, {lines: res.lines, mate: res.mate});
+                S.dangerLine = dg.danger ? dg.text : '';
+                if (cur && cur.board.join('') === sig) overlay.setDanger(dg.danger ? 'Danger: ' + dg.tags.slice(0, 2).join('; ') : null);
+            } else { S.dangerLine = ''; overlay.setDanger(null); }
+            if (settings.evalBar && cur && cur.board.join('') === sig) overlay.setEvalBar(evalBarModel(res.cp, res.mate, obs.turn));
+            if (cur && cur.board.join('') === sig) {
+                overlay.show(cur.el, cur.flipped, shown);
+                applyBlocker(cur, ctx.board, shownUcis);
+                refreshBadge();
+            }
             S.expectBoard = applyUci(ctx.board, res.move);
             S.expectAcc = res.accuracy;
             S.engineLine = engineText(res.info) + (hit ? ' (prepared while the opponent was thinking)' : '');
             const evalLine = evalText(res.cp, res.mate, obs.turn);
-            say([res.note, evalLine, S.engineLine ? 'Engine: ' + S.engineLine : (res.engine ? 'Engine: ' + res.engine : '')].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv),
+            const lineLine = settings.lineShown && res.pv && res.pv.length > 1 ? 'Line: ' + lineText(ctx.board, res.pv, 6) : '';
+            say([res.note, evalLine, S.engineLine ? 'Engine: ' + S.engineLine : (res.engine ? 'Engine: ' + res.engine : ''), lineLine].filter(Boolean).join('\n') + (S.guessed ? '\n(Whose turn it is was guessed.)' : ''), describeMove(ctx.board, mv),
                 !!(res.info && res.info.kind === 'cloud'));
-            updateVariations();
+            if (settings.openingReplies) {
+                try { S.openLine = openingLineText(ctx.board, obs.turn, [], gambits.openingName(ctx.board, obs.turn)); } catch (e) { S.openLine = ''; }
+            } else S.openLine = '';
+            updateOppProfile();
+            refreshInfo();
+            if (settings.tablebase && pieceCount(ctx.board) <= TB_MAX_PIECES) {
+                tablebaseLookup(ctx.fen).then((r) => {
+                    if (my !== S.job || S.closed || !r.text) return;
+                    S.tbLine = 'Tablebase: ' + r.text;
+                    refreshInfo();
+                    const c2 = S.lastRd;
+                    if (c2 && c2.board.join('') === sig && S.lastText && S.lastText.indexOf('Tablebase:') < 0) {
+                        S.lastText += '\n' + S.tbLine;
+                        panel.setStatus(S.lastText, S.lastMove, false);
+                    }
+                }).catch(() => {});
+            }
             maybeAutoMove(my, sig, ctx, res, mv, obs);
         }).catch((e) => {
             if (my !== S.job || S.closed || (e && e.cancelled)) return;
@@ -732,12 +587,38 @@
         });
     }
 
+    /** Premove hint: search our best answer to the opponent's top 2 moves; if it is the same move, show the hint. */
+    async function premoveHintFor(my, rd, obs, lines) {
+        try {
+            const next = other(obs.turn);
+            const top2 = lines.filter((l) => l && l.move).slice(0, 2);
+            if (top2.length < 2) return;
+            const answers = [];
+            const pf0 = tracker.predictFen(rd.board, top2[0].move, next);
+            const bFirst = pf0.board;
+            for (const l of top2) {
+                const pf = tracker.predictFen(rd.board, l.move, next);
+                try {
+                    const rr = await runEngines(['sf', 'pat'], {fen: pf.fen, movetime: 220, multipv: 1, cancelled: () => my !== S.job}, []);
+                    answers.push(rr.res.best);
+                } catch (e) { answers.push(null); }
+            }
+            if (my !== S.job || S.closed) return;
+            if (sameBestReply(answers)) {
+                const ansText = shortMove(bFirst, answers[0]) || answers[0];
+                S.premoveLine = premoveHintText(topReplies(rd.board, top2, 2), ansText);
+            } else S.premoveLine = '';
+            refreshInfo();
+        } catch (e) { /* no hint */ }
+    }
+
     // ---------------------------------------------------------------- the opponent's turn: rate my last move, predict the reply, prepare my answer
     async function watch(rd, obs) {
         const my = S.job;
         const key = keyOf(rd.board, obs.turn);
-        if (!settings.enabled || S.guessed || lowClock(15) || (!settings.predict && !settings.icons)) return;
+        if (!settings.enabled || S.guessed || lowClock(15) || (!settings.predict && !settings.review)) return;
         let ev = S.evals.get(key);
+        let rLines = null;
         if (!ev || ev.over || ev.depth < 10) {
             const T = Math.max(250, Math.min(1000, Math.round(thinkTime(THINK_MS[settings.thinkLevel], clockMe()) * 0.4)));
             let r;
@@ -748,10 +629,19 @@
                 return;
             }
             if (my !== S.job || S.closed) return;
-            ev = storeEval(key, r.res.lines, r.res.depth);
+            rLines = r.res.lines;
+            ev = storeEval(key, r.res.lines, r.res.depth, r.kind);
             classifyLatest();
             refreshBadge();
         }
+        if (!rLines && ev && ev.top) rLines = ev.top;
+        if (settings.evalBar && ev) overlay.setEvalBar(evalBarModel(ev.cp, ev.mate, obs.turn));
+        if (settings.openingReplies) {
+            try { S.openLine = openingLineText(rd.board, obs.turn, rLines || [], gambits.openingName(rd.board, obs.turn)); } catch (e) { S.openLine = ''; }
+        } else S.openLine = '';
+        updateOppProfile();
+        refreshInfo();
+        if (settings.premoveHint && rLines && rLines.length >= 2 && ev && ev.best) premoveHintFor(my, rd, obs, rLines);
         if (!settings.predict || !ev || !ev.best || my !== S.job) return;
         const predMove = parseUci(ev.best);
         if (!predMove) return;
@@ -764,25 +654,25 @@
         S.pre = pre;
         const pctx = makeCtx(pf.fen, pf.board, next, () => pre.dead, null);
         pre.promise = decide(pctx).then((res) => {
-            if (res && res.lines && !pre.dead) storeEval(pkey, res.lines, res.info && res.info.depth);
+            if (res && res.lines && !pre.dead) storeEval(pkey, res.lines, res.info && res.info.depth, res.info && res.info.kind);
             pre.res = res;
             if (S.pre === pre && my === S.job) updateDebug();
             return res;
         }).catch(() => null);
         if (my === S.job) say(S.lastText || '', S.lastMove);
         S.predLine = 'Prediction: the opponent probably plays ' + pre.text.replace(/^Move the /, '') + '. My answer is being prepared in advance.';
-        if (my === S.job) say(waitText(obs));
+        if (my === S.job) panel.setStatus(waitText(obs), null, false);
     }
     const waitText = (obs) => 'Waiting for the opponent…\nYou play ' + sideName(S.mine) + ', it is ' + sideName(obs.turn) + "'s turn." + (obs.turnGuessed ? '\n(Whose turn it is was guessed. If that is wrong, set "My piece".)' : '') +
         (S.predLine && S.pre ? '\n' + S.predLine : '') + autoNoteText();
 
-    function onPosition(rd, fresh) {
+    async function onPosition(rd, fresh) {
         overlay.clear();
         S.job++;
-        S.view = null;
+        stopAll();                                                      // an old search (e.g. the Best/Mid/Worst pass) must not hold the engine while the move icon is rated
         const obs = tracker.observe(rd.board, rd.last, rd.bottom);
         S.mine = settings.side === 'auto' ? rd.bottom : settings.side;
-        if (!obs) {                                                  // a piece in the air, or a page that is changing: the blocked squares stay as they are
+        if (!obs) {
             S.turn = null;
             say('Waiting: the position on the page does not look like a real position (a piece may be in the air).', null, true);
             return;
@@ -805,14 +695,23 @@
             return;
         }
         S.variantAsked = null;
+        panel.clearAsk();                                                // a "this looks like a variant" question from an earlier page goes away
+        if (fresh && S.turn && S.turn !== obs.turn) {
+            if (S.turn === other(S.mine) && obs.turn === S.mine) S.oppTimes.push(Math.max(0, Math.min(600, (Date.now() - (S.turnAt || Date.now())) / 1000)));
+            S.turnAt = Date.now();
+        } else if (!S.turnAt) S.turnAt = Date.now();
         S.turn = obs.turn;
         S.guessed = obs.turnGuessed;
+        S.curFen = obs.fen;
+        S.tbLine = ''; S.dangerLine = ''; S.premoveLine = ''; S.openLine = '';
+        overlay.setDanger(null);
+        updateTrollBox(rd, obs.turn);
+        try {
+            const opName = settings.opening ? gambits.openingName(rd.board, obs.turn) : '';
+            panel.setOpeningLine(opName ? 'Opening: ' + opName : '');
+            if (settings.openingReplies) S.openLine = openingLineText(rd.board, obs.turn, [], opName);
+        } catch (e) { panel.setOpeningLine(''); }
         const key = rd.board.join('') + obs.turn;
-        S.curKey = key;
-        S.curBoard = rd.board.slice();
-        S.curTurn = obs.turn;
-        if (S.live && S.live.key !== key) S.live = null;
-        S.varText = '';
         if (fresh) {
             if (sameBoard(rd.board, START_BOARD)) {                    // a new game
                 meter.reset();
@@ -820,6 +719,11 @@
                 S.expectBoard = null;
                 S.result = null;
                 S.pre = null;
+                S.soundKey = '';
+            }
+            if (settings.sound && obs.turn === S.mine && !obs.turnGuessed && S.soundKey !== key) {
+                S.soundKey = key;
+                playTurnSound();
             }
             if (S.result && S.resultSig && S.resultSig !== rd.board.join('')) S.result = null;       // the game goes on (a take-back) or it is another game
             if (S.expectBoard && sameBoard(S.expectBoard, rd.board) && S.expectAcc !== null && S.expectAcc !== undefined) meter.add(S.expectAcc);
@@ -828,11 +732,21 @@
             S.lastPos = key;
             recordPosition(rd, obs);
             classifyLatest();
+            updateOppProfile();
+            refreshInfo();
         }
         refreshBadge();
+        if (!S.result && settings.enabled && !S.hidden && settings.review) {
+            const nm = S.game.moves.length;
+            if (nm && !S.plies[nm - 1]) {
+                // the move icon comes first (about 0.2 s), before the main analysis / prediction claims the engine
+                await fastRate();
+                if (S.lastRd && S.lastRd.board.join('') !== rd.board.join('')) return;  // the page moved on while the icon was rated
+            }
+        }
         if (S.result) {
             blocker.clear();
-            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Analysis game" to review it.' : ''));
+            say('GAME OVER: ' + resultWords(S.result).line + '.' + (S.game.moves.length >= 2 ? '\nTap "Game Review" to review it.' : ''));
             return;
         }
         if (!settings.enabled) {
@@ -840,7 +754,6 @@
             say('The helper is OFF.');
             return;
         }
-        startAnalysis(rd, obs);                                    // the analysis engine looks at every position, mine or the opponent's
         if (!settings.both && obs.turn !== S.mine) {
             blocker.clear();
             if (S.pre && S.pre.dead) S.pre = null;
@@ -857,12 +770,8 @@
             setTimeout(tick, 80);
             return;
         }
-        if (settings.automove) {
-            const pol = automove.policy();
-            if (!pol.ok) stopAuto('Auto move turned itself OFF: ' + pol.why);
-        }
         S.polls = (S.polls || 0) + 1;
-        let delayMs = S.everFound ? 150 : Math.min(8000, 1500 + S.polls * 400);          // a page without a board is looked at less and less often
+        let delayMs = S.everFound ? (settings.automove ? (settings.autoDelay > 0 && settings.autoDelay <= 300 ? 30 : 60) : 120) : Math.min(8000, 1500 + S.polls * 400);   // faster when Auto move is ON (the delay counts from the new position)
         try {
             siteArrows.set(settings.hideArrows && S.everFound);
             if (document.hidden) {
@@ -901,11 +810,16 @@
                         Engines.get('sf').catch(() => {});
                     }
                     S.lastRd = rd;
+                    if (settings.automove) {
+                        const pol = automove.policy();
+                        if (!pol.ok) stopAuto('Auto move turned itself OFF: ' + pol.why);
+                    }
                     pageInfo(rd);
                     const sig = rd.board.join('') + (rd.flipped ? 'f' : 'n');
                     if (sig !== S.stableSig) {
                         S.stableSig = sig;
                         S.stableCount = 1;
+                        S.posAt = Date.now();                                     // the Auto move delay counts from this moment
                     } else {
                         S.stableCount++;
                     }
@@ -923,72 +837,155 @@
         setTimeout(tick, delayMs);
     }
 
+    // ---------------------------------------------------------------- Game Review (chess.com style: engine, max time and variations from the settings)
+    /** What a finished or running Game Review depends on: changing any of these resets it and starts it again with the new one. */
+    const reviewSigNow = () => [settings.reviewEngine, settings.reviewTime, settings.reviewVars, settings.aggressive].join('|');
+    /** Called when the engine (or the review settings) changed while a review is open: cancel it, clear the old result, start again. */
+    function restartReviewForSettings() {
+        S.reviewCancel = true;
+        S.review = null;
+        S.reviewRestart = false;
+        for (const k of ['sf', 'sfFull']) {                              // stop the search of the old engine at once
+            try { const e = Engines[k] && Engines[k].engine; if (e && e.abort) e.abort(); } catch (err) { /* not running */ }
+        }
+        panel.hideReview();
+        if (settings.reviewEngine === 'off') {
+            panel.setStatus('Game Review was reset because the engine changed. The review engine is OFF — choose Stockfish 19 Lite or Stockfish 19 (full) to review again.', null, true);
+            return;
+        }
+        if (!S.game || S.game.moves.length < 2) return;
+        panel.setStatus('Engine changed: the Game Review starts again with ' + (REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19') + '…');
+        if (S.reviewBusy) { S.reviewRestart = true; return; }
+        startReview();
+    }
+    async function startReview() {
+        if (S.reviewBusy) return;
+        const g = S.game;
+        if (g.moves.length < 2) {
+            panel.setStatus('Game Review: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
+            return;
+        }
+        if (settings.reviewEngine === 'off') {
+            panel.setStatus('Game Review: the analysis engine is OFF. Tap "Review engine" and choose Stockfish 19 Lite or Stockfish 19 (full).', null, true);
+            return;
+        }
+        S.reviewBusy = true;
+        S.reviewCancel = false;
+        S.reviewSig = reviewSigNow();
+        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
+        panel.reviewProgress(0, snapshot.moves.length + 1);
+        try {
+            const engKind = settings.reviewEngine === 'full' ? 'sfFull' : 'sf';
+            const eng = await Engines.get(engKind);
+            if (S.reviewCancel || S.closed) throw new Error('cancelled');
+            // chess.com's analysis settings: Max time (3/5/10/20/30 s) or Unlimited, and Number of variations (1-5).
+            // Max time is the TOTAL budget for the whole review: every position gets a share of what is left of it.
+            // Unlimited has no time limit: every move is searched to a fixed deep depth (20 Lite / 22 full), like chess.com's
+            // unlimited analysis, and the answers are kept for this engine so a second review with it is instant.
+            const secs = REVIEW_TIMES.indexOf(Number(settings.reviewTime)) >= 0 ? Number(settings.reviewTime) : 5;
+            const totalMs = secs === 0 ? 0 : secs * 1000;
+            const depth = secs === 0 ? (engKind === 'full' ? 22 : 20) : 0;
+            const analyzeFn = async (fen, mpv, ms, pos, dep) => {
+                const r = await eng.analyze({fen, movetime: ms, depth: dep || depth || 0, multipv: mpv, cancelled: () => S.reviewCancel || S.closed});
+                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
+                return r;
+            };
+            const result = await reviewGame(snapshot, analyzeFn, {
+                movetime: 300, totalMs, depth, variations: Number(settings.reviewVars) || 3, cancel: () => S.reviewCancel || S.closed,
+                cached: (pos) => {
+                    const k = keyOf(pos.board, pos.turn);
+                    const need = depth || 12;                                          // Unlimited needs the deep depth, a timed review a usable one
+                    const e = S.reviewEvals.get(engKind + '|' + k);                   // the same engine's earlier review of this position
+                    if (e && !e.over && e.depth >= need && e.pv && e.pv.length) return e;
+                    const live = S.evals.get(k);                                       // a live search of the SAME engine only (never another engine's)
+                    return live && !live.over && live.depth >= need && live.pv && live.pv.length && live.src === engKind ? live : null;
+                },
+                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
+                onProgress: (d, t) => panel.reviewProgress(d, t)
+            });
+            result.names = {me: S.mine};
+            result.engineLabel = REVIEW_ENGINE_NAMES[settings.reviewEngine] || 'Stockfish 19';
+            for (let i = 0; i < snapshot.positions.length; i++) {
+                const p = snapshot.positions[i];
+                const ev = result.evs[i];
+                if (ev && !ev.over) {
+                    const k = keyOf(p.board, p.turn);
+                    const stored = Object.assign({}, ev, {depth: ev.depth || depth || 14, src: engKind});
+                    S.reviewEvals.set(engKind + '|' + k, stored);
+                    S.evals.set(k, stored);
+                }
+            }
+            S.review = result;
+            panel.showReview(result, S.mine, scoreOfGame());
+        } catch (e) {
+            if (!(e && e.message === 'cancelled')) panel.setStatus('Game Review failed: ' + errText(e), null, true);
+            panel.hideReview();
+        } finally {
+            S.reviewBusy = false;
+            if (S.reviewRestart) {
+                S.reviewRestart = false;
+                if (settings.reviewEngine !== 'off' && !S.closed) startReview();
+            }
+        }
+    }
+    panel.onReview = startReview;
+    /** One-click self-test: reader, engines and isolated adapters, PASS/FAIL. */
+    async function runSelfTest() {
+        const rows = [];
+        let rd = null;
+        try { rd = readBoard(); } catch (e) { rd = null; }
+        rows.push({name: 'reader', pass: !!(rd && rd.board && rd.board.length === 64 && boardIsSane(rd.board)),
+            detail: rd ? (rd.adapter || rd.kind) + ' board, ' + sideName(rd.bottom) + ' at the bottom' : 'no board read'});
+        let engOk = false, engDetail = '';
+        try {
+            const eng = await Engines.get(settings.aggressive ? 'pat' : 'sf');
+            const res = await eng.analyze({fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', movetime: 120, multipv: 1, cancelled: () => S.closed});
+            engOk = !!(res && res.best && /^[a-h][1-8][a-h][1-8]/.test(res.best));
+            engDetail = (eng.label || 'engine') + ' answered ' + (res && res.best);
+        } catch (e) { engDetail = errText(e); }
+        rows.push({name: 'engines', pass: engOk, detail: engDetail});
+        const adOk = SITE_ADAPTERS.length >= 3 && SITE_ADAPTERS.every((a) => a && typeof a.read === 'function' && typeof a.match === 'function');
+        let iso = null;
+        try { iso = runAdapters([{id: 'broken', match: () => true, read() { throw new Error('test'); }}, {id: 'ok', match: () => true, read() { return {board: START_BOARD.slice()}; }}], 'selftest').rd; } catch (e) { iso = null; }
+        rows.push({name: 'adapters', pass: adOk && !!(iso && iso.adapter === 'ok'), detail: SITE_ADAPTERS.map((a) => a.id).join(', ')});
+        rows.push({name: 'settings', pass: parseTrollPick('T:42') === 42 && tablebaseText({category: 'draw'}) === 'TB draw', detail: 'helpers and settings'});
+        S.selfTest = selfTestReport(rows);
+        S.selfTestLine = S.selfTest.text;
+        refreshInfo();
+        panel.setStatus(S.selfTest.text, null, !S.selfTest.ok);
+        updateDebug();
+        try { if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') window.__chessHelperDebug.selfTest = S.selfTest; } catch (e) { /* debug only */ }
+        return S.selfTest;
+    }
+    panel.onSelfTest = () => { runSelfTest().then(() => updateDebug(), (e) => panel.setStatus('Self-test failed: ' + errText(e), null, true)); };
+    panel.autoPolicy = () => automove.policy();
+    panel.attest = (yes) => automove.attest(yes);
+
     panel.onChange = () => {                                         // a setting changed: look at the position again with the new setting
+        // Engine / review settings changed while a review is shown or running: reset it and start again with the new engine.
+        const rsig = reviewSigNow();
+        if (S.reviewSig && rsig !== S.reviewSig) {
+            S.reviewSig = rsig;
+            if (panel.reviewOpen()) restartReviewForSettings();
+        } else {
+            S.reviewSig = rsig;
+        }
         S.actedSig = '';
         S.forceAgain = true;
         if (S.pre) S.pre.dead = true;
         S.pre = null;
         blocker.clear();
+        if (!settings.trollOn) { S.trollT = 0; panel.setTrollBox(null); }
         siteArrows.set(settings.hideArrows && S.everFound);
         if (!settings.enabled) overlay.clear();
+        else refreshBadge();
         if (settings.aggressive) Engines.get('pat').catch(() => {});
         updateDebug();
     };
-    // ---------------------------------------------------------------- Analysis game
-    const scoreOfGame = () => (S.result ? resultWords(S.result).line : '');
-    async function startReview() {
-        if (S.reviewBusy) return;
-        const g = S.game;
-        if (g.moves.length < 2) {
-            panel.setStatus('Analysis game: play at least two moves first. The helper has recorded ' + g.moves.length + ' move' + (g.moves.length === 1 ? '' : 's') + ' of this game.', null, true);
-            return;
-        }
-        S.reviewBusy = true;
-        S.reviewCancel = false;
-        S.anJob++;                                                  // the live analysis stops: the review needs the analysis engine
-        abortAnalysis();
-        const snapshot = {positions: g.positions.slice(), moves: g.moves.slice()};
-        panel.reviewProgress(0, snapshot.moves.length + 1);
-        try {
-            let eng = null, name = 'Stockfish 19 Lite';
-            if (settings.anEngine !== 'off') {
-                try {
-                    eng = await Engines.analysis(settings.anEngine);
-                    name = anName();
-                } catch (e) { eng = null; }
-            }
-            if (!eng) eng = await Engines.get('sf');
-            const cancel = () => S.reviewCancel || S.closed;
-            const analyzeFn = async (fen, mpv, ms, pos) => {
-                const r = await eng.analyze({fen, movetime: ms, multipv: mpv, cancelled: cancel});
-                if (r.none) return {over: kingAttacked(pos.board, pos.turn) ? 'mate' : 'stalemate'};
-                return r;
-            };
-            const result = await reviewGame(snapshot, analyzeFn, {
-                movetime: REVIEW_MS, nullMs: REVIEW_NULL_MS, cancel,
-                cached: (pos) => { const e = S.evals.get(keyOf(pos.board, pos.turn)); return e && !e.over && e.depth >= 12 && e.pv && e.pv.length && e.second !== null && e.second !== undefined ? e : null; },
-                isBook: (pos, ply) => ply < 24 && gambits.isBook(pos.board, pos.turn),
-                onProgress: (d, t) => panel.reviewProgress(d, t)
-            });
-            result.engineName = name;
-            S.review = result;
-            panel.showReview(result, S.mine, scoreOfGame());
-        } catch (e) {
-            if (!(e && (e.message === 'cancelled' || e.cancelled))) panel.setStatus('Analysis game failed: ' + errText(e), null, true);
-            panel.hideReview();
-        } finally {
-            S.reviewBusy = false;
-            S.an.key = '';
-            if (S.lastRd && !S.closed) setTimeout(() => { if (S.lastRd) onPosition(S.lastRd, false); }, 0);
-        }
-    }
-    panel.onReview = startReview;
-    panel.onReviewCancel = () => { S.reviewCancel = true; };
-
     panel.onClose = () => {
         S.closed = true;
-        S.reviewCancel = true;
         S.job++;
+        S.reviewCancel = true;
         overlay.clear();
         overlay.host.remove();
         blocker.clear();
@@ -1004,6 +1001,7 @@
         overlay.host.style.display = S.hidden ? 'none' : '';
         if (S.hidden) blocker.clear();
         else { S.actedSig = ''; S.forceAgain = true; }
+        refreshBadge();
         e.preventDefault();
     }, true);
 
@@ -1017,3 +1015,4 @@
         setTimeout(tick, 1200);
     }
 })();
+

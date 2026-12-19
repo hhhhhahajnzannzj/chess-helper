@@ -1,92 +1,5 @@
-
-    // ====================================================================== reading the board from the page
-    function visible(rect) {
-        return rect.width >= 120 && rect.height >= 120 && rect.bottom > 0 && rect.right > 0;
-    }
-
-    function readChessCom() {
-        const el = document.querySelector('wc-chess-board, chess-board');
-        if (!el) return null;
-        const rect = el.getBoundingClientRect();
-        if (!visible(rect)) return null;
-        const board = new Array(64).fill('.');
-        let count = 0;
-        for (const p of el.querySelectorAll('.piece')) {
-            let code = null, sq = null;
-            for (const c of p.classList) {
-                if (/^[wb][pnbrqk]$/.test(c)) code = c;
-                else {
-                    const m = /^square-([1-8])([1-8])$/.exec(c);
-                    if (m) sq = [Number(m[1]) - 1, Number(m[2]) - 1];
-                }
-            }
-            if (!code || !sq) continue;
-            board[idx(sq[0], sq[1])] = code[0] === 'w' ? code[1].toUpperCase() : code[1];
-            count++;
-        }
-        if (count < 2) return null;
-        const last = [];
-        for (const h of el.querySelectorAll('.highlight')) {
-            for (const c of h.classList) {
-                const m = /^square-([1-8])([1-8])$/.exec(c);
-                if (m) last.push(idx(Number(m[1]) - 1, Number(m[2]) - 1));
-            }
-        }
-        const flipped = el.classList.contains('flipped');
-        return {board, last: last.length === 2 ? last : [], bottom: flipped ? 'b' : 'w', flipped, el, rect, kind: 'chess.com'};
-    }
-
-    function readLichess() {
-        let cb = document.querySelector('.main-board cg-board');
-        if (!cb) {
-            let best = null, bw = 0;
-            for (const c of document.querySelectorAll('cg-board')) {
-                const w = c.getBoundingClientRect().width;
-                if (w > bw) {
-                    bw = w;
-                    best = c;
-                }
-            }
-            cb = best;
-        }
-        if (!cb) return null;
-        const rect = cb.getBoundingClientRect();
-        if (!visible(rect)) return null;
-        const wrap = cb.closest('.cg-wrap');
-        const flipped = !!(wrap && wrap.classList.contains('orientation-black'));
-        const cw = rect.width / 8, chh = rect.height / 8;
-        const toIdx = (el) => {
-            const r = el.getBoundingClientRect();
-            const c = Math.floor((r.left + r.width / 2 - rect.left) / cw);
-            const rw = Math.floor((r.top + r.height / 2 - rect.top) / chh);
-            if (c < 0 || c > 7 || rw < 0 || rw > 7) return -1;
-            return flipped ? (7 - rw) * 8 + (7 - c) : rw * 8 + c;
-        };
-        const board = new Array(64).fill('.');
-        const roles = {pawn: 'p', knight: 'n', bishop: 'b', rook: 'r', queen: 'q', king: 'k'};
-        let count = 0;
-        for (const p of cb.querySelectorAll('piece')) {
-            const cl = p.classList;
-            if (cl.contains('ghost') || cl.contains('dragging') || cl.contains('anim') || cl.contains('fading')) return null;   // a piece is moving: wait
-            const white = cl.contains('white'), black = cl.contains('black');
-            let role = null;
-            for (const c of cl) if (roles[c]) role = roles[c];
-            if (!role || white === black) continue;
-            const i = toIdx(p);
-            if (i < 0) continue;
-            board[i] = white ? role.toUpperCase() : role;
-            count++;
-        }
-        if (count < 2) return null;
-        const last = [];
-        for (const s of cb.querySelectorAll('square.last-move')) {
-            const i = toIdx(s);
-            if (i >= 0) last.push(i);
-        }
-        return {board, last: last.length === 2 ? last : [], bottom: flipped ? 'b' : 'w', flipped, el: cb, rect, kind: 'lichess'};
-    }
-
-    // ---- any other chess website: find the pieces by what the page says about them, then lay them on an 8 x 8 grid
+    // ====================================================================== per-site adapter: generic (any other chess website)
+    // Find the pieces by what the page says about them, then lay them on an 8 x 8 grid
     const PIECE_SELECTOR = [
         '[data-piece]', '[data-pc]', '[data-figure]', '[data-chess-piece]', '[data-role]', 'piece', 'chess-piece', 'img[alt]', 'img[src]',
         '[class*="piece" i]', '[class*="figure" i]', '[class*="chessman" i]', '[class*="pawn" i]', '[class*="knight" i]',
@@ -372,15 +285,8 @@
         return {board, last, bottom: flipped ? 'b' : 'w', flipped, el: container, rect, kind: 'generic'};
     }
 
-    function readBoard() {
-        const h = location.hostname;
-        try {
-            let rd = null;
-            if (h.endsWith('chess.com')) rd = readChessCom();
-            else if (h.endsWith('lichess.org')) rd = readLichess();
-            if (rd) return rd;
-            return readGeneric();
-        } catch (e) { /* the page changed under us: try again on the next look */ }
-        return null;
-    }
-
+    const genericAdapter = {
+        id: 'generic',
+        match() { return true; },
+        read: readGeneric
+    };

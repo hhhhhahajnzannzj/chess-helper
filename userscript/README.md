@@ -1,4 +1,4 @@
-# Chess Helper userscript (version 2.6)
+# Chess Helper userscript (version 2.7)
 
 Install `chess-helper.user.js` in Tampermonkey or Violentmonkey, then open any chess game, puzzle or analysis page. The helper window opens by itself when a chess board is on the page (it stays hidden on other pages).
 
@@ -13,14 +13,31 @@ Use it for analysis, puzzles, practice and games against the computer. chess.com
 
 ## Files
 
-* `src/*.js` + `build.js`: the 2.3 pieces, joined in file-name order by `node build.js` into `chess-helper.user.js`. Note: version 2.6 was made on the 2.5 script (not from these pieces), so `chess-helper.user.js` in this repository is the current 2.6 build; running `build.js` would rebuild 2.3.
+* `src/*.js` + `build.js`: the 2.7 pieces (now in step with `chess-helper.user.js`; the 2.6 file was split back into modules, including the separate per-site readers `30a-adapter-chesscom.js`, `30b-adapter-lichess.js`, `30c-adapter-generic.js` and the registry `31-readers.js`), joined in file-name order by `node build.js` into `chess-helper.user.js`.
 * `engines/`: `build-patricia-wasm.sh` (+ `patricia_patch.py`, `noexc.c`, `tbstub.c`) compile Patricia 5.1 (MIT, (c) Adam Kulju, see `../licenses/Patricia-MIT.txt`) to one-thread WebAssembly; `patricia-5.1.wasm` is the result.
-* `test/`: `core_test.js` and `logic_test.js` (Node, with the real engines), `browser_test.js` (Chromium and Playwright on mock pages: chess.com-like, lichess-like, four other board styles, a page without a board, a page that forbids workers, no network).
+* `test/`: `core_test.js`, `logic_test.js` (Node, with the real engines), `features_test.js` (2.7 pure logic), `book_test.js` (lossless 10,000-row book check), `browser_test.js` (Chromium and Playwright on mock pages: chess.com-like, lichess-like, four other board styles, a page without a board, a page that forbids workers, no network). `CHROME_PATH=/usr/bin/google-chrome node test/browser_test.js engines/ engines/patricia-5.1.wasm` uses a system Chrome.
 
 Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This script is GPL-3.0-or-later.
 
 Not tried on the live sites or in a real userscript manager.
 
+
+## What is new in 2.7.0
+
+* **Audit fixes.** The Auto move page policy (never in a game against a person) is back in the 2.6-based build and checked when the button is tapped, every tick, and again during a move. Stockfish multipv lines are de-duplicated (no duplicate boxes). The Best box also shows its accuracy. The raw-GitHub Stockfish copy is a third download source. `src/` now rebuilds exactly this file. Dead helpers (`eloNumber`, `evalOf`) removed. The 10,000 custom Troll Gambit lines are stored losslessly in a compact bit-packed form (same sha256 of all rows, about 450 KB smaller).
+* **Copy feature removed:** no Copy FEN, Copy PGN or Copy report buttons or clipboard code.
+* **Ten new toggles, each with a "How to use" line and a test:**
+  1. **Tablebase (7 pieces or fewer)** — Lichess tablebase, shown as `TB win in N` / `TB draw` / `TB loss in N`.
+  2. **Danger check** — red `Danger` tag before the move for a hanging piece, fork, pin or mate in 2.
+  3. **Safe-Move mode** — when ahead picks the lowest-risk move, never a trick/gambit.
+  4. **Opening + opponent replies** — opening name from the book plus the opponent's top 2 replies.
+  5. **Opponent profile** — move speed and blunder rate this game, then traps vs solid moves.
+  6. **Smart clock** — more time on critical moves, instant under 10 s, anti-flag in bullet.
+  7. **Eval bar + mate counter** — live bar beside the board with `+M3` / `-M2`.
+  8. **Premove hint** — says when your best reply is the same against the opponent's top 2 moves.
+  9. **Self-test button** — one click PASS/FAIL for reader, engines, adapters and settings.
+  10. **Isolated per-site adapter modules** — chess.com, lichess.org and generic readers are separate source modules; a broken adapter falls through to the next (toggle OFF = generic only).
+* **Analysis game / Game Review (our own code + open-source Stockfish 19 WASM in the browser):** move classes (Brilliant, Great, Tricky, Best, Excellent, Good, Book, Inaccuracy, Mistake, Miss, Blunder), total and per-move accuracy %, eval graph and eval bar, engine lines, best-move arrows, opening name, plain-words coach notes, and a Review again flow, with a Coach notes + engine lines toggle. Nothing is copied from chess.com's page, scripts, markup or images, and no paywall is bypassed; the saved chess.com review HTML was only used to see the feature list.
 
 ## What is new in 2.6
 

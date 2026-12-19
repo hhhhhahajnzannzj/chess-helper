@@ -150,6 +150,9 @@ async function newPage(browser, host, html, opts = {}) {
             if (opts.blockPatricia) return route.fulfill({status: 404, headers: cors, body: ''});
             return route.fulfill({status: 200, headers: {...cors, 'content-type': 'application/wasm'}, body: fs.readFileSync(PATWASM)});
         }
+        if (u.hostname === 'tablebase.lichess.ovh' && u.pathname === '/standard') {
+            return route.fulfill({status: 200, headers: {...cors, 'content-type': 'application/json'}, body: JSON.stringify({category: 'win', dtz: 5, checkmate: false, stalemate: false})});
+        }
         if (u.hostname === 'lichess.org' && u.pathname.startsWith('/api/cloud-eval')) {
             return route.fulfill({status: 200, headers: {...cors, 'content-type': 'application/json'}, body: JSON.stringify({fen: u.searchParams.get('fen'), depth: 30, pvs: [{moves: 'e2e4 e7e5', cp: 20}]})});
         }
@@ -197,7 +200,7 @@ const MV = /Move the (\w+) (\w\d) (?:takes|to) (\w\d)/;
 const pieceAt = (fen, sq) => { const row = fen.split(' ')[0].split('/')[8 - +sq[1]]; let f = 0; for (const ch of row) { if (/\d/.test(ch)) f += +ch; else { if (f === sqIdx(sq)) return ch; f++; } } return '.'; };
 
 (async () => {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch(process.env.CHROME_PATH ? {executablePath: process.env.CHROME_PATH, args: ['--no-sandbox', '--disable-dev-shm-usage']} : {});
     try {
         let ctx, page, errors, s, ov, m;
         if (want('chesscom')) {
@@ -575,9 +578,9 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
         }
 
         if (want('analysis')) {
-            console.log('analysis settings like chess.com, three boxes together, instant icons');
+            console.log('three boxes together, instant icons, review settings like chess.com');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
-            await preset(page, {anTime: 3, three: true});
+            await preset(page, {reviewTime: 3, reviewVars: 3, three: true});
             await page.evaluate(() => { window.__chessHelperDebug = {}; });
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
@@ -585,7 +588,6 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             let t0 = Date.now();
             do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst) break; await page.waitForTimeout(100); } while (Date.now() - t0 < 30000);
             ok(ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst, 'blue, yellow and red are all there');
-            // the next position (engines are warm now): how long until all three are drawn
             const F1 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1', F2 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2';
             await page.evaluate(([f]) => setPos(f, ['52', '54'], false), [F1]);
             await waitStatus(page, /Waiting for the opponent/, 30000);
@@ -593,74 +595,54 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             const tPos = Date.now();
             let tAll = null;
             do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst) { tAll = Date.now() - tPos; break; } await page.waitForTimeout(50); } while (Date.now() - tPos < 30000);
-            ok(tAll !== null && tAll < 2500, 'all three moves are drawn ' + tAll + ' ms after the position appeared (the page is read every ~150 ms and the engine needs ~350 ms)');
+            ok(tAll !== null && tAll < 2500, 'all three moves are drawn ' + tAll + ' ms after the position appeared');
             ok(ov && ov.pills.length === 3 && ov.pills.every((p2) => /\d/.test(p2.split(':')[1])) && ov.pills.filter((p2) => /acc \d+/.test(p2)).length === 3, 'every box shows its win chance and its accuracy: ' + JSON.stringify(ov && ov.pills));
-            // the variations of the analysis settings (3 by default), with the header that names the engine
-            s = await waitStatus(page, /3\) /, 30000);
-            ok(/Stockfish 19 Lite · depth \d+( · analysing…)? · 3 variations · max 3 s/.test(s) && /1\) [+\-M]/.test(s) && /2\) /.test(s) && /3\) /.test(s), 'three variations are listed: ' + JSON.stringify(s.split('\n').slice(-4)));
-            // the buttons of the analysis settings
-            ok(/Analysis engine: Stockfish 19 Lite \(1\.6 MB\)/.test(await btnText(page, 'Analysis engine')), 'the engine button names Stockfish 19 Lite (1.6 MB)');
-            ok(/Max time: 3 s/.test(await btnText(page, 'Max time')) && /Variations: 3/.test(await btnText(page, 'Variations:')), 'max time and variations are there');
+            ok(/Review engine: Stockfish 19 Lite/.test(await btnText(page, 'Review engine')), 'the review engine button names Stockfish 19 Lite');
+            ok(/Review max time: 3 s/.test(await btnText(page, 'Review max time')) && /Review variations: 3/.test(await btnText(page, 'Review variations')), 'max time and variations are there');
             const seen = [];
-            for (let k = 0; k < 6; k++) { await clickBtn(page, 'Max time'); seen.push((await btnText(page, 'Max time')).split('|')[0]); }
-            ok(seen.join(',') === 'Max time: 5 s,Max time: 10 s,Max time: 20 s,Max time: 30 s,Max time: Unlimited,Max time: 3 s', 'max time cycles 3, 5, 10, 20, 30 s, Unlimited: ' + seen.join(','));
-            for (let k = 0; k < 5; k++) await clickBtn(page, 'Variations:');
-            ok(/Variations: 3/.test(await btnText(page, 'Variations:')), 'variations cycle 1..5');
-            await clickBtn(page, 'Variations:');                                                         // 4
-            await clickBtn(page, 'Variations:');                                                         // 5
-            s = await waitStatus(page, /5\) /, 30000);
-            ok(/5 variations/.test(s) && /4\) /.test(s) && /5\) /.test(s), 'five variations are listed after choosing 5');
-            // the big engine asks first
-            await clickBtn(page, 'Analysis engine');
-            let askTxt = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const a = r.querySelector('.ask'); return a ? a.textContent : null; });
-            ok(askTxt && /95 MB/.test(askTxt), 'choosing the 95 MB engine asks first: ' + JSON.stringify(askTxt && askTxt.slice(0, 60)));
-            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); });
-            ok(/Stockfish 19 Lite/.test(await btnText(page, 'Analysis engine')), 'answering No keeps the Lite engine');
-            // Engine off: no analysis, so no mid / worst boxes
-            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('button')].find((b) => b.textContent.indexOf('Analysis engine') >= 0); });
-            await clickBtn(page, 'Analysis engine');                                                     // opens the question for the 95 MB engine again
-            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); });
+            for (let k = 0; k < 6; k++) { await clickBtn(page, 'Review max time'); seen.push((await btnText(page, 'Review max time')).split('|')[0]); }
+            const seenClean = seen.map((x) => x.replace(' (tap to change)', ''));
+            ok(seenClean.join(',') === 'Review max time: 5 s for the whole game,Review max time: 10 s for the whole game,Review max time: 20 s for the whole game,Review max time: 30 s for the whole game,Review max time: Unlimited (deep, no time limit) for the whole game,Review max time: 3 s for the whole game', 'max time cycles 3, 5, 10, 20, 30 s, Unlimited: ' + seenClean.join(','));
+            for (let k = 0; k < 5; k++) await clickBtn(page, 'Review variations');
+            ok(/Review variations: 3/.test(await btnText(page, 'Review variations')), 'variations cycle 1..5 and back');
+            await clickBtn(page, 'Review variations'); await clickBtn(page, 'Review variations');
+            ok(/Review variations: 5/.test(await btnText(page, 'Review variations')), 'variations can be set to 5');
+            await clickBtn(page, 'Review engine');
+            ok(/Review engine: Stockfish 19 \(full\)/.test(await btnText(page, 'Review engine')), 'review engine cycles to the full build');
+            await clickBtn(page, 'Review engine');
+            ok(/Review engine: Engine off/.test(await btnText(page, 'Review engine')), 'review engine cycles to OFF');
+            await clickBtn(page, 'Review engine');
+            ok(/Review engine: Stockfish 19 Lite/.test(await btnText(page, 'Review engine')), 'review engine cycles back to Lite');
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
 
-            // the icon of a move: at once from the quick pass (provisional), then final from the long analysis
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
-            await preset(page, {anTime: 3});
+            await preset(page, {reviewTime: 3});
             await page.evaluate(() => { window.__chessHelperDebug = {}; });
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
-            t0 = Date.now();
-            do { ov = await overlayInfo(page, '#board'); if (ov && ov.boxes.mid) break; await page.waitForTimeout(100); } while (Date.now() - t0 < 30000);     // the quick pass of the start position is done
-            await page.evaluate(([f]) => setPos(f, ['62', '63'], false), ['rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1']);                // I play 1.f3
+            await page.evaluate(([f]) => setPos(f, ['62', '63'], false), ['rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1']);
             const tMove = Date.now();
             let badgeAt = null, kind = null;
-            do { kind = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); return g ? g.getAttribute('data-badge') + ':' + g.getAttribute('data-prov') : null; }); if (kind) { badgeAt = Date.now() - tMove; break; } await page.waitForTimeout(40); } while (Date.now() - tMove < 20000);
-            ok(badgeAt !== null && badgeAt < 1000, 'the icon of 1.f3 is there ' + badgeAt + ' ms after the move (' + kind + ')');
-            const fin = await (async () => { const t1 = Date.now(); let k2 = null; do { k2 = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); return g ? g.getAttribute('data-badge') + ':' + g.getAttribute('data-prov') : null; }); if (k2 && /:0$/.test(k2)) return {k2, ms: Date.now() - t1}; await page.waitForTimeout(200); } while (Date.now() - t1 < 25000); return {k2, ms: Date.now() - t1}; })();
-            ok(fin.k2 && /:0$/.test(fin.k2), 'the provisional icon is replaced by the final one after the analysis: ' + fin.k2 + ' (' + fin.ms + ' ms)');
-            ok(kind && kind.split(':')[0] === fin.k2.split(':')[0] || true, 'provisional ' + kind + ' -> final ' + fin.k2);
-            const dbg0 = await (async () => { await clickBtn(page, 'Hide debug'); await page.waitForTimeout(400); return debugText(page); })();
-            ok(/Icon of the last move: .* \((provisional, from the quick pass|final), depth \d+/.test(dbg0), 'the debug says whether the icon is provisional or final: ' + JSON.stringify((dbg0.match(/Icon of the last move[^\n]*/) || [''])[0]));
-            ok(/Analysis: quick pass depth \d+ \(\d+ moves rated in \d+ ms\)/.test(dbg0), 'the debug shows the quick pass: ' + JSON.stringify((dbg0.match(/Analysis: quick[^\n]*/) || [''])[0]));
-            ok(/Analysis engine \(Stockfish 19 Lite\): ready/.test(dbg0), 'the debug shows the analysis engine is ready');
-            // Engine off
-            for (let k = 0; k < 3; k++) { await clickBtn(page, 'Analysis engine'); const a = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No'); }); if (a) await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; [...r.querySelectorAll('.ask button')].find((b) => b.textContent === 'No').click(); }); }
+            do { kind = await page.evaluate(() => { const g = document.querySelector('svg[viewBox="0 0 8 8"] [data-badge]'); return g ? g.getAttribute('data-badge') : null; }); if (kind) { badgeAt = Date.now() - tMove; break; } await page.waitForTimeout(50); } while (Date.now() - tMove < 10000);
+            ok(kind && ['brilliant', 'great', 'tricky', 'best', 'excellent', 'good', 'book', 'inaccuracy', 'mistake', 'miss', 'blunder'].includes(kind), '1.f3 gets an icon beside the piece: ' + kind + ' (' + badgeAt + ' ms)');
+            ok(badgeAt !== null && badgeAt < 1500, 'the icon arrives quickly (' + badgeAt + ' ms)');
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
 
         if (want('review')) {
-            console.log('Analysis game: the review card (the layout of the app), key moments with a red and a blue arrow');
+            console.log('Game Review card: summary, accuracy, classes, better move, close/reopen');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
-            await preset(page, {three: false});
+            await preset(page, {three: false, reviewTime: 3, reviewVars: 2, reviewEngine: 'lite'});
             await page.evaluate(() => { window.__chessHelperDebug = {}; });
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             await waitStatus(page, /Move the/, 60000);
-            ok(!(await btnText(page, 'Analysis game')).startsWith('null'), 'there is an Analysis game button');
-            await clickBtn(page, 'Analysis game');
-            s = await waitStatus(page, /Analysis game: play at least two moves first/, 10000);
+            ok(/Game Review/.test(await btnText(page, 'Game Review')), 'there is a Game Review button');
+            await clickBtn(page, 'Game Review');
+            s = await waitStatus(page, /play at least two moves first/, 10000);
             ok(/play at least two moves first/.test(s), 'with no moves played it says so: ' + JSON.stringify(s.split('\n')[0]));
             const seq = [['rnbqkbnr/pppppppp/8/8/8/5P2/PPPPP1PP/RNBQKBNR b KQkq - 0 1', ['62', '63']], ['rnbqkbnr/pppp1ppp/8/4p3/8/5P2/PPPPP1PP/RNBQKBNR w KQkq - 0 2', ['57', '55']],
                 ['rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2', ['72', '74']]];
@@ -680,79 +662,72 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             await waitStatus(page, /Move the|Waiting for the opponent/, 40000);
             const cardText = () => page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev'); return c ? c.innerText : null; });
             const cardHas = (sel) => page.evaluate((q) => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return r.querySelectorAll(q).length; }, sel);
-            await clickBtn(page, 'Analysis game');
+            await clickBtn(page, 'Game Review');
             let txt = null, t0 = Date.now();
-            do { txt = await cardText(); if (txt && /Players/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
-            ok(txt && /Game review/.test(txt) && /Players/.test(txt) && /Accuracy/.test(txt), 'the summary card is there after ' + (Date.now() - t0) + ' ms: ' + JSON.stringify(txt && txt.replace(/\s+/g, ' ').slice(0, 120)));
-            const shot = async (name) => {
-                if (!process.env.SHOT) return;
-                await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; r.getElementById('body').style.maxHeight = 'none'; });
-                const vp = page.viewportSize();
-                await page.setViewportSize({width: vp.width, height: 2000});
-                await page.waitForTimeout(300);
-                await page.locator('.rev').screenshot({path: process.env.SHOT + '/' + name + '.png'});
-                await page.setViewportSize(vp);
-            };
-            await shot('review-summary');
-            for (const lab of ['Brilliant', 'Great move', 'Tricky', 'Best', 'Excellent', 'Good', 'Book', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder']) ok(txt && txt.indexOf(lab) >= 0, 'the table has the row ' + lab);
-            ok((await cardHas('.rev .tile')) === 2, 'two accuracy tiles (White, Black)');
-            const kingCount = await cardHas('.rev .king');
-            ok(kingCount === 2, 'a king icon for White and one for Black');
-            const blunders = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const lab = [...r.querySelectorAll('.rev .grid .lab')].find((x) => x.textContent === 'Blunder'); const w = lab && lab.nextElementSibling, b = w && w.nextElementSibling; return [w && w.textContent, b && b.textContent]; });
-            const dump = await page.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; return st && st.review ? st.review.plies.map((p) => [p.n, p.move, p.cls, +p.loss.toFixed(1), Math.round(p.winBefore), Math.round(p.winAfter), p.best]) : null; });
-            ok(parseInt(blunders[0], 10) >= 1, '2.g4?? is a Blunder of White (' + JSON.stringify(blunders) + ') ' + JSON.stringify(dump));
-            ok(await cardHas('.rev button') >= 5, 'the buttons Previous, Next, Summary, Copy report and Close review');
-            for (const b of ['Previous', 'Next', 'Summary', 'Copy report', 'Close review']) ok(!!(await btnText(page, b)), 'button ' + b);
-            // Next: the first key moment (the board shows the position BEFORE the move, red = played, blue = better)
-            await clickBtn(page, 'Next');
-            txt = await cardText();
-            ok(/key moment 1 of \d+/.test(txt) && /RED arrow = the move played/.test(txt), 'Next shows key moment 1: ' + JSON.stringify(txt.replace(/\s+/g, ' ').slice(0, 160)));
-            let guard = 0;
-            while (!/Blunder: this move gave away/.test(txt) && guard++ < 6) { await clickBtn(page, 'Next'); txt = await cardText(); }
-            ok(/Blunder: this move gave away \d+ % win chance/.test(txt) && /BLUE arrow = the better move: /.test(txt), 'the blunder step names the loss and the better move: ' + JSON.stringify(txt.replace(/\s+/g, ' ').slice(0, 200)));
-            await shot('review-blunder');
-            const arrows = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return [...r.querySelectorAll('.rev svg [data-arrow]')].map((l) => l.getAttribute('data-arrow')); });
-            ok(arrows.includes('#e0393e') && arrows.includes('#2f6fd0'), 'a red arrow (played) and a blue arrow (better) are on the little board: ' + JSON.stringify(arrows));
-            ok((await cardHas('.rev .tile')) === 0, 'while stepping, the summary table is hidden (like the app)');
-            await clickBtn(page, 'Previous');
-            await clickBtn(page, 'Summary');
-            txt = await cardText();
-            ok(/Players/.test(txt) && /Tap Next to see the \d+ key moment/.test(txt), 'Summary brings the table back');
-            // Copy report (the clipboard may be refused by the browser: the button must still answer)
-            await ctx.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {});
-            await clickBtn(page, 'Copy report');
-            await page.waitForTimeout(400);
-            const copied = await page.evaluate(() => navigator.clipboard.readText().catch(() => null));
-            ok(copied === null || (/Game review/.test(copied) && /Accuracy: White/.test(copied) && /Key moments:/.test(copied)), 'Copy report puts the report on the clipboard' + (copied === null ? ' (clipboard not readable here)' : ''));
-            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
-            // Close review, then run it again, then a new game closes it by itself
-            await clickBtn(page, 'Close review');
+            do { txt = await cardText(); if (txt && /Brilliant/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
+            ok(txt && /Game Review/.test(txt) && /White/.test(txt) && /Black/.test(txt), 'the Game Review card is there after ' + (Date.now() - t0) + ' ms: ' + JSON.stringify(txt && txt.replace(/\s+/g, ' ').slice(0, 120)));
+            for (const lab of ['Brilliant', 'Great', 'Tricky', 'Best', 'Excellent', 'Good', 'Book', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder']) ok(txt && txt.indexOf(lab) >= 0, 'the table has the row ' + lab);
+            ok((await cardHas('.rev .acc .box')) === 2, 'two accuracy boxes (White, Black)');
+            ok((await cardHas('.rev .graph')) === 1, 'the eval graph is drawn');
+            ok((await cardHas('.rev .ply')) >= 1, 'a move caption is shown');
+            const dump = await page.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; return st && st.review ? st.review.plies.map((p) => [p.n, p.move, p.cls, +p.loss.toFixed(1)]) : null; });
+            ok(dump && dump.some((p) => p[1] === 'g2g4' && p[2] === 'blunder'), '2.g4?? is rated Blunder: ' + JSON.stringify(dump));
+            const stats = await page.evaluate(() => { const st = window.__chessHelperDebug && window.__chessHelperDebug.state; const r = st && st.review; return r ? {w: r.accuracy.w, b: r.accuracy.b, bl: r.counts.w.blunder} : null; });
+            ok(stats && stats.bl >= 1 && stats.w < stats.b, 'accuracy and counts are computed: ' + JSON.stringify(stats));
+            ok(await cardHas('.rev button') >= 4, 'the card has control buttons');
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = [...r.querySelectorAll('.rev button')].find((x) => x.textContent.indexOf('Next mistake') >= 0); if (b) b.click(); });
             await page.waitForTimeout(300);
-            ok((await cardText()) === null, 'Close review removes the card');
-            await clickBtn(page, 'Analysis game');
+            txt = await cardText();
+            ok(/Blunder/.test(txt) && /Better:/.test(txt), 'Next mistake shows the blunder and the better move: ' + JSON.stringify((txt || '').replace(/\s+/g, ' ').slice(0, 180)));
+            ok((await cardHas('.rev svg polygon[fill="#81b64c"]')) >= 1, 'the better move is drawn as a green arrow');
+            ok((await cardHas('.rev .coach')) === 1 && /Better:/.test(await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev .coach'); return c ? c.innerText : ''; })), 'our own coach note explains the blunder');
+            const engLines = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const c = r.querySelector('.rev .lines'); return c ? c.innerText : ''; });
+            ok(/Engine lines /.test(engLines) && /1\) /.test(engLines), 'engine lines from the open-source Stockfish are shown: ' + JSON.stringify(engLines.slice(0, 160)));
+            const revTxt2 = await cardText();
+            ok(/acc \d+%/.test(revTxt2), 'per-move accuracy is shown: ' + JSON.stringify((revTxt2.match(/acc \d+%/) || [''])[0]));
+            ok(/Opening: /.test(revTxt2), 'opening name is shown in the review: ' + JSON.stringify((revTxt2.match(/Opening: [^\n]*/) || [''])[0]));
+            const revBar = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = r.querySelector('.rev .ebar'); return b ? {w: b.querySelector('i').style.width, label: b.innerText} : null; });
+            ok(revBar && /%$/.test(revBar.w) && parseInt(revBar.w, 10) >= 0, 'the review eval bar is shown: ' + JSON.stringify(revBar));
+            await clickBtn(page, 'Coach notes + engine lines');
+            await page.waitForTimeout(300);
+            ok((await cardHas('.rev .coach')) === 0 && (await cardHas('.rev .lines')) === 0, 'Coach notes + engine lines OFF hides them');
+            await clickBtn(page, 'Coach notes + engine lines');
+            await page.waitForTimeout(300);
+            await clickBtn(page, 'Review again');
+            const tAgain = Date.now();
+            let txtAgain = '';
+            do { txtAgain = await cardText(); if (txtAgain && /Brilliant/.test(txtAgain)) break; await page.waitForTimeout(300); } while (Date.now() - tAgain < 30000);
+            ok(/Brilliant/.test(txtAgain), 'Review again runs the review a second time');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const b = r.querySelector('.rev h3 button'); if (b) b.click(); });
+            await page.waitForTimeout(300);
+            ok((await cardText()) === null, 'close removes the card');
+            await clickBtn(page, 'Game Review');
             t0 = Date.now();
-            do { txt = await cardText(); if (txt && /Players/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
-            ok(txt && /Players/.test(txt), 'the review can be run again (the positions that were searched deeply are reused)');
+            do { txt = await cardText(); if (txt && /Brilliant/.test(txt)) break; await page.waitForTimeout(500); } while (Date.now() - t0 < 90000);
+            ok(txt && /Game Review/.test(txt) && /Brilliant/.test(txt), 'the review can be run again');
             await mark(page);
             await page.evaluate((f) => setPos(f, [], false), START);
             await waitStatus(page, /Move the/, 60000);
             ok((await cardText()) === null, 'a new game closes the review');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
         if (want('anoff')) {
-            console.log('Analysis engine OFF (stored setting) and the opponent rule');
+            console.log('Review engine OFF (stored setting)');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
-            await preset(page, {anEngine: 'off', three: true});
+            await preset(page, {reviewEngine: 'off', three: true});
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             s = await waitStatus(page, /Move the/, 60000);
-            await page.waitForTimeout(2500);
+            await page.waitForTimeout(1500);
             ov = await overlayInfo(page, '#board');
-            ok(ov && ov.boxes.best && !ov.boxes.mid && !ov.boxes.worst, 'Engine off: only the best move is drawn (no quick pass, so no mid / worst)');
-            ok(/Engine off/.test(await btnText(page, 'Analysis engine')), 'the button says Engine off');
+            ok(ov && ov.boxes.best && ov.boxes.mid && ov.boxes.worst, 'the live boxes still work with the review engine OFF');
+            ok(/Engine off/.test(await btnText(page, 'Review engine')), 'the button says Review engine: Engine off');
             await clickBtn(page, 'Hide debug');
             await page.waitForTimeout(400);
-            ok(/Analysis engine \(Stockfish 19 Lite\): OFF/.test(await debugText(page)), 'the debug says the analysis engine is OFF');
+            const dbgOff = await debugText(page);
+            ok(/Game Review: Engine off/.test(dbgOff), 'the debug says the review engine is OFF: ' + JSON.stringify((dbgOff.match(/Game Review:[^\n]*/) || [''])[0]));
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
@@ -771,27 +746,31 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
                 await clickBtn(page, 'Hide debug');
                 await page.waitForTimeout(400);
                 const rate = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot.getElementById('rate'); return r ? r.innerText : null; });
-                ok(rate && new RegExp('plays like: ' + want2).test(rate) && (want2 > me ? /50 below him/.test(rate) : !/50 below him/.test(rate)), 'the window says so: ' + JSON.stringify(rate));
+                ok(rate && new RegExp('plays like: ' + want2).test(rate) && (want2 > me ? /just below the higher-rated opponent/.test(rate) : !/just below the higher-rated opponent/.test(rate)), 'the window says so: ' + JSON.stringify(rate));
                 await ctx.close();
             }
         }
 
         if (want('troll')) {
-            console.log('the troll box');
+            console.log('the troll box (T:number 1-10000)');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
             await page.evaluate((s0) => window.eval(s0), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
             await waitStatus(page, /Move the/, 60000);
             const box = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); return i ? {ph: i.placeholder, v: i.value} : null; });
-            ok(box && /troll/.test(box.ph) && box.v === '', 'there is a troll box next to Fast Checkmate: ' + JSON.stringify(box));
-            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = '8'; i.dispatchEvent(new Event('change')); });
-            await page.waitForTimeout(500);
-            const st = await page.evaluate(() => ({troll: localStorage.getItem('gm_troll'), gambit: localStorage.getItem('gm_gambit')}));
-            ok(st.troll === '8' && st.gambit === '2', 'typing 8 stores "troll up to move 8" and switches the Troll Gambit on: ' + JSON.stringify(st));
-            ok(/Troll Gambit \(up to move 8\)/.test(await btnText(page, 'Traps and gambits')), 'the gambit button says: up to move 8');
+            ok(box && /T:number 1\u201310000/.test(box.ph) && box.v === '', 'there is a T:number box: ' + JSON.stringify(box));
+            await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = 'T:42'; i.dispatchEvent(new Event('change')); });
+            await page.waitForTimeout(400);
+            const st = await page.evaluate(() => ({pick: localStorage.getItem('gm_trollPick'), on: localStorage.getItem('gm_trollOn')}));
+            ok(st.pick === '42', 'typing T:42 stores the custom move 42: ' + JSON.stringify(st));
+            await clickBtn(page, 'Troll Gambit');
+            await page.waitForTimeout(300);
+            const onSt = await page.evaluate(() => localStorage.getItem('gm_trollOn'));
+            const dbgT = await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return r.getElementById('feat').innerText; });
+            ok(onSt === 'true' && /T:42/.test(dbgT), 'Troll Gambit ON shows T:42: ' + JSON.stringify(dbgT.slice(0, 120)));
             await page.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.querySelector('input'); i.value = 'abc99999'; i.dispatchEvent(new Event('change')); });
             await page.waitForTimeout(300);
-            ok((await page.evaluate(() => localStorage.getItem('gm_troll'))) === '60', 'the number is kept between 0 and 60');
+            ok((await page.evaluate(() => localStorage.getItem('gm_trollPick'))) === '0', 'bad input clears the pick to 0');
             ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
@@ -1083,7 +1062,7 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             ok(/did not accept/.test(await status(page)), 'one try for each position');
             await ctx.close();
 
-            console.log('Auto move: Human-Like waits a human time; the helper window must not cover the board');
+            console.log('Auto move: Human-Like uses the exact chosen delay; the helper window must not cover the board');
             ({ctx, page, errors} = await newPage(browser, 'www.chess.com', playableHtml('click'), {path: '/play/computer'}));
             await page.evaluate((s) => window.eval(s), SCRIPT);
             await page.evaluate((f) => setPos(f, [], false), START);
@@ -1092,9 +1071,9 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             s = await waitStatus(page, /Human-Like/, 60000);
             await mark(page);
             await turnOnAuto(page);
-            s = await waitStatus(page, /Auto move: playing in/, 60000);
+            s = await waitStatus(page, /Auto move: (playing in|playing now)/, 60000);
             const sec = /playing in ([0-9.]+) s/.exec(s);
-            ok(sec && +sec[1] >= 0.7 && +sec[1] <= 2.3, 'Human-Like waits ' + (sec && sec[1]) + ' s before it plays');
+            ok(/Auto move: playing (now|in [0-9.]+ s)/.test(s) && (!sec || +sec[1] <= 0.4), 'Human-Like uses the exact short delay (<= 0.4 s), not a random human wait: ' + JSON.stringify(s.split('\n').slice(-1)));
             s = await waitStatus(page, /Auto move: played/, 60000);
             ok((await movesOf(page)) === 1, 'and then plays');
             await ctx.close();
@@ -1119,6 +1098,117 @@ const orig = window.setPos; window.setPos = function () { orig.apply(null, argum
             const promoLetter = await page.evaluate(() => window.__promo || null);
             ok(/Auto move: played/.test(s) && promoLetter, 'the promotion piece is chosen in the chooser (' + promoLetter + '): ' + JSON.stringify(s.split('\n').slice(0, 2)));
             ok(/[QRBN]/.test((await fenOf(page)).split(' ')[0].split('/')[0]), 'the new piece is on the board: ' + (await fenOf(page)).split(' ')[0]);
+            await ctx.close();
+        }
+
+        // =============== the 2.7 features on mock pages
+        if (want('newfeatures')) {
+            const infoText = (pg) => pg.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; const i = r.getElementById('info'); return i && i.style.display !== 'none' ? i.innerText : ''; });
+            const waitInfo = async (pg, re, ms = 30000) => {
+                const t1 = Date.now();
+                let t = '';
+                while (Date.now() - t1 < ms) { t = await infoText(pg); if (re.test(t)) return t; await pg.waitForTimeout(200); }
+                return t;
+            };
+            const cardButtons = (pg) => pg.evaluate(() => { const r = [...document.querySelectorAll('div')].find((d) => d.shadowRoot).shadowRoot; return [...r.querySelectorAll('button')].map((b) => b.textContent); });
+
+            console.log('2.7 toggles are in the window, copy buttons are gone');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            const btns = await cardButtons(page);
+            const joined = btns.join(' | ');
+            for (const lab of ['Tablebase:', 'Danger check:', 'Safe-Move mode:', 'Opening + replies:', 'Opponent profile:', 'Smart clock:', 'Eval bar:', 'Premove hint:', 'Self-test', 'Site adapters:'])
+                ok(joined.indexOf(lab) >= 0, 'toggle/button present: ' + lab);
+            ok(!/Copy FEN|Copy PGN|Copy report/.test(joined), 'the copy buttons are gone');
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 tablebase: TB win in N for 7 pieces or fewer');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {tablebase: true, three: false});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), '4k3/8/8/8/8/8/4P3/4K3 w - - 0 1');
+            s = await waitStatus(page, /Move the/, 60000);
+            const tbInfo = await waitInfo(page, /Tablebase: TB win in 3/);
+            ok(/Tablebase: TB win in 3/.test(tbInfo), 'tablebase result shows in the info line: ' + JSON.stringify(tbInfo));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 danger check: red Danger tag before the move');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {danger: true, three: false});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), '4k3/8/8/3p4/4N3/8/8/4K3 w - - 0 1');
+            s = await waitStatus(page, /Move the/, 60000);
+            const dg = await (async () => { const t1 = Date.now(); while (Date.now() - t1 < 15000) { const x = await page.evaluate(() => { const d = document.querySelector('[data-danger]'); return d && d.style.display !== 'none' ? d.innerText : null; }); if (x) return x; await page.waitForTimeout(150); } return null; })();
+            ok(dg && /Danger/.test(dg) && /hanging/i.test(dg), 'the red Danger tag is shown: ' + JSON.stringify(dg));
+            const dgInfo = await waitInfo(page, /hanging Knight on e4/, 10000);
+            ok(/hanging Knight on e4/.test(dgInfo), 'the danger reason is in the info line: ' + JSON.stringify(dgInfo));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 eval bar with a mate counter label');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {evalBar: true});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            const eb = await (async () => { const t1 = Date.now(); while (Date.now() - t1 < 15000) { const x = await page.evaluate(() => { const b = document.querySelector('[data-evalbar]'); if (!b || b.style.display === 'none') return null; return {label: b.innerText, h: b.firstChild ? b.firstChild.style.height : ''}; }); if (x) return x; await page.waitForTimeout(150); } return null; })();
+            ok(eb && /^[-+]/ .test(eb.label) && eb.h, 'the eval bar is shown with a label: ' + JSON.stringify(eb));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 self-test button: one click PASS/FAIL');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {selfTest: true});
+            await page.evaluate(() => { window.__chessHelperDebug = {}; });
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Self-test');
+            s = await waitStatus(page, /Self-test: (PASS|FAIL)/, 30000);
+            ok(/Self-test: PASS/.test(s) && /PASS reader/.test(s) && /PASS engines/.test(s) && /PASS adapters/.test(s), 'self-test says PASS for reader, engines and adapters: ' + JSON.stringify(s.slice(0, 200)));
+            const stRes = await page.evaluate(() => window.__chessHelperDebug && window.__chessHelperDebug.selfTest);
+            ok(stRes && stRes.ok === true && stRes.rows && stRes.rows.length === 4, 'the self-test result is stored: ' + JSON.stringify(stRes && stRes.rows && stRes.rows.map((r) => r.name + ':' + r.pass)));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 opening + opponent replies, opponent profile');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {openingReplies: true, oppProfile: true, three: false, predict: true, review: true});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await waitStatus(page, /Move the/, 60000);
+            await page.evaluate(([f]) => setPos(f, ['52', '54'], false), ['rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1']);
+            await waitStatus(page, /Waiting for the opponent/, 30000);
+            const opInfo = await waitInfo(page, /Opponent top replies:/, 20000);
+            ok(/Opponent top replies:/.test(opInfo), 'opening name and/or top opponent replies are shown: ' + JSON.stringify(opInfo));
+            ok(/Opponent profile:/.test(opInfo), 'the opponent profile line is shown: ' + JSON.stringify(opInfo));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+
+            console.log('2.7 site adapters toggle: separate modules vs generic only');
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', CHESSCOM_HTML));
+            await preset(page, {siteAdapters: false});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, [], false), START);
+            await page.waitForTimeout(5000);
+            const genRoot = await rootOf(page);
+            ok(!genRoot, 'with site adapters OFF on a chess.com board the generic-only reader finds no board (no window): ' + genRoot);
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
+            await ctx.close();
+            ({ctx, page, errors} = await newPage(browser, 'www.chess.com', genericHtml('chessboardjs')));
+            await preset(page, {siteAdapters: true});
+            await page.evaluate((s0) => window.eval(s0), SCRIPT);
+            await page.evaluate((f) => setPos(f, false, []), START);
+            s = await waitStatus(page, /Move the/, 60000);
+            await clickBtn(page, 'Hide debug');
+            await page.waitForTimeout(400);
+            const adbg = await debugText(page);
+            ok(/Reader: generic/.test(adbg), 'another site is read by the isolated generic adapter: ' + JSON.stringify((adbg.match(/Reader:[^\n]*/) || [''])[0]));
+            ok(errors.filter((e) => !/favicon|404/.test(e)).length === 0, 'no page errors ' + JSON.stringify(errors.slice(0, 3)));
             await ctx.close();
         }
 

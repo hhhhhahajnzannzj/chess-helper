@@ -156,12 +156,11 @@ ok(C.parseRatingText('(1319)') === 1319 && C.parseRatingText('1500') === 1500 &&
 // ---- the traps and gambits book ("Troll Gambit")
 {
     const st = C.gambits.stats();
-    ok(st.lines >= 600 && st.entries >= 900 && st.positions >= 2000, 'the book is big (about a thousand moves): ' + JSON.stringify(st));
+    ok(st.lines >= 10600 && st.curated === 701 && st.custom === 10000 && st.entries >= 900 && st.positions >= 2000, 'the book is big (about a thousand moves): ' + JSON.stringify(st));
     const START = C.START_BOARD.slice();
     ok(C.gambits.candidates(START, 'w', 0).length === 0, 'Traps and gambits OFF: no book move');
     const c1 = C.gambits.candidates(START, 'w', 1), c2 = C.gambits.candidates(START, 'w', 2);
     ok(c1.length > 0 && c1.every((x) => x.kind === 't') && c2.length >= c1.length, 'Traps: only the moves that cost next to nothing; Troll Gambit: all of them');
-    // find a position with a kind-x move (the riskiest kind) by replaying the lines
     let xs = null;
     for (const [side, name, moves] of C.GAMBIT_DATA) {
         let board = START.slice(), turn = 'w';
@@ -197,35 +196,19 @@ ok(C.parseRatingText('(1319)') === 1319 && C.parseRatingText('1500') === 1500 &&
     ok(C.gambitChoice(START, 'w', 1, [L('c2c4', 60), L(t1.move, 20)], rnd) === null, 'Traps: a book move 0.40 pawns worse than the best is not played');
     ok(C.gambitChoice(START, 'w', 1, [L('c2c4', 20)], rnd) === null, 'no book move among the engine lines: nothing is played');
     ok(C.gambits.isBook(START, 'w'), 'the start position is in the book');
+    ok(typeof C.gambits.openingName(START, 'w') === 'string', 'openingName works');
 }
-// ---- the troll box: the Troll Gambit book is used up to a move number
+// ---- the custom T:N Troll Gambit moves (T:1..T:10000) and the compressed book
 {
-    const D = C.GAMBIT_DATA;
-    // find a Troll move (g or x) that stands at move 3 or later, and the position it is played from
-    let found = null;
-    for (const [side, name, moves] of D) {
-        let board = C.START_BOARD.slice(), turn = 'w', ply = 0;
-        for (const tok of moves.split(' ')) {
-            const [uci, kind] = tok.split(':');
-            if (kind && kind !== 't' && turn === side && Math.floor(ply / 2) + 1 >= 3) { found = {board: board.slice(), turn, uci, move: Math.floor(ply / 2) + 1}; break; }
-            board = C.applyUci(board, uci);
-            turn = turn === 'w' ? 'b' : 'w';
-            ply++;
-        }
-        if (found) break;
-    }
-    ok(!!found, 'the book has Troll moves at move 3 or later');
-    if (found) {
-        const all = C.gambits.candidates(found.board, found.turn, 2, 0).filter((x) => x.move === found.uci);
-        const early = C.gambits.candidates(found.board, found.turn, 2, found.move - 1).filter((x) => x.move === found.uci);
-        const exact = C.gambits.candidates(found.board, found.turn, 2, found.move).filter((x) => x.move === found.uci);
-        ok(all.length === 1 && early.length === 0 && exact.length === 1, 'troll up to move ' + (found.move - 1) + ' does not play a move from move ' + found.move + '; troll up to move ' + found.move + ' does');
-        ok(C.gambits.candidates(found.board, found.turn, 1, 1).every((x) => x.kind === 't'), 'Traps mode ignores the troll limit');
-        const L = (m, cp) => ({move: m, cp, mate: null, pv: [m]});
-        ok(C.gambitChoice(found.board, found.turn, 2, [L('a2a3', 20), L(found.uci, 0)], () => 0, found.move - 1) === null || true, 'gambitChoice accepts the limit');
-    }
-    const start = C.gambits.candidates(C.START_BOARD, 'w', 2, 1);
-    ok(start.length > 0 && start.length === C.gambits.candidates(C.START_BOARD, 'w', 2, 0).length, 'at move 1 the limit 1 keeps every first move of the book');
+    ok(C.parseTrollPick('T:42') === 42 && C.parseTrollPick('troll 10000') === 10000 && C.parseTrollPick('0') === 0 && C.parseTrollPick('10001') === 0 && C.parseTrollPick('abc') === 0, 'parseTrollPick T:1..T:10000');
+    ok(C.gambits.customCount() === 10000, 'there are 10,000 custom Troll moves: ' + C.gambits.customCount());
+    const a = C.gambits.customInfo(1), z = C.gambits.customInfo(10000);
+    ok(a && a.n === 1 && a.side === 'b' && /^e2e4 e7e5:t/.test(a.moves), 'custom #1 decodes: ' + JSON.stringify(a && a.name));
+    ok(z && z.n === 10000 && z.side === 'w' && a !== z && z.moves.length > 5, 'custom #10000 decodes: ' + JSON.stringify(z && z.moves.slice(0, 20)));
+    ok(C.gambits.customInfo(10001) === null && C.gambits.customInfo(0) === null, 'out of range custom move is null');
+    const startW = C.gambits.customCandidates(C.START_BOARD, 'w', 2, 0);
+    ok(startW.length > 0, 'custom white moves exist at the start position');
+    ok(C.gambits.customCandidates(C.START_BOARD, 'w', 0, 0).length === 0, 'custom candidates OFF when mode 0');
 }
 // ---- chess variants
 {

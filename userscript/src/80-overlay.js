@@ -6,11 +6,15 @@
         if (parent) parent.appendChild(e);
         return e;
     };
-    /** Draws the icon of a move class (a coloured disc with a sign) into `parent`, centred on cx, cy with the radius r. */
+    /**
+     * Draws the icon of a move class into `parent`, centred on cx, cy with the radius r.
+     * The chess.com Game Review badges are flat coloured circles with a bold white glyph (no outline): the new Tricky one is
+     * the purple "!?" disc, the same set shown in the 9388.jpg screenshot.
+     */
     function drawBadge(parent, cls, cx, cy, r) {
         const col = REVIEW_COLORS[cls] || '#888';
         const g = svgEl('g', {'data-badge': cls}, parent);
-        svgEl('circle', {cx, cy, r, fill: col, stroke: '#ffffff', 'stroke-width': r * 0.16}, g);
+        svgEl('circle', {cx, cy, r, fill: col}, g);
         const u = r / 10;                                                 // the sign is drawn in a 20 x 20 box around the centre
         const t = (txt, size) => {
             const e = svgEl('text', {x: cx, y: cy + size * 0.36, 'text-anchor': 'middle', 'font-size': size, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: '#fff'}, g);
@@ -20,7 +24,7 @@
         switch (cls) {
             case 'brilliant': t('!!', u * 11); break;
             case 'great': t('!', u * 13); break;
-            case 'tricky': t('!?', u * 11); break;
+            case 'tricky': t('!?', u * 10.5); break;                      // the new chess.com classification: a trap move
             case 'best': {
                 const pts = [];
                 for (let i = 0; i < 10; i++) {
@@ -52,6 +56,20 @@
         svg.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible;pointer-events:none;';
         host.appendChild(svg);
         let state = null;                                  // {el, flipped, moves: [{from, to, kind, label, sub}], badges: [{sq, cls}]}
+        let lastRect = null;
+        const bar = document.createElement('div');
+        bar.setAttribute('data-evalbar', '1');
+        bar.style.cssText = 'position:fixed;width:14px;border-radius:3px;overflow:hidden;background:#1b1b1b;border:1px solid #cfd6e6;z-index:2147483000;pointer-events:none;display:none;box-sizing:border-box';
+        const barFill = document.createElement('div');
+        barFill.style.cssText = 'position:absolute;left:0;right:0;bottom:0;background:#f4f4f4;height:50%';
+        const barLabel = document.createElement('div');
+        barLabel.style.cssText = 'position:absolute;left:0;right:0;bottom:2px;text-align:center;font:800 9px/1 system-ui,Arial,sans-serif;color:#111;text-shadow:0 0 2px #fff';
+        bar.appendChild(barFill);
+        bar.appendChild(barLabel);
+        const dangerEl = document.createElement('div');
+        dangerEl.setAttribute('data-danger', '1');
+        dangerEl.style.cssText = 'position:fixed;background:#d32f2f;color:#fff;font:800 12px/1.2 system-ui,Arial,sans-serif;padding:4px 8px;border-radius:6px;z-index:2147483001;pointer-events:none;display:none;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+        dangerEl.textContent = 'Danger';
         const cell = (i, flipped) => {
             const f = fileOf(i), r = rankOf(i);
             return [flipped ? 7 - f : f, flipped ? r : 7 - r];
@@ -72,17 +90,14 @@
             svgEl('line', {x1: x1 + ux * 0.28, y1: y1 + uy * 0.28, x2: ex, y2: ey, stroke: col, 'stroke-width': main ? 0.17 : 0.13, 'stroke-linecap': 'round', opacity: main ? 0.92 : 0.82, 'data-line': m.kind}, svg);
             const px = -uy, py = ux;
             svgEl('polygon', {points: [x2 - ux * 0.08, y2 - uy * 0.08, ex + px * head, ey + py * head, ex - px * head, ey - py * head].join(','), fill: col, opacity: main ? 0.96 : 0.86, 'data-arrow': m.kind}, svg);
-            if (m.label) {                                  // the label: a dark box next to the destination square, big enough to read on a phone
-                const w = 1.4, h = m.sub ? 0.7 : 0.42;
-                const px0 = Math.min(Math.max(tx + 0.5 - w / 2, 0.02), 8 - w - 0.02);
-                let py0 = ty - h - 0.02 - stacked * (h + 0.03);                 // above the square when there is room, else below it
-                if (py0 < 0.02) py0 = Math.min(ty + 1.02 + stacked * (h + 0.03), 8 - h - 0.02);
+            if (m.label) {                                  // the label: a dark box on top of the destination square, big enough to read
+                const py0 = Math.min(Math.max(ty + 0.02 + stacked * 0.44, 0.02), 7.52);
                 const g = svgEl('g', {'data-pill': m.kind}, svg);
-                svgEl('rect', {x: px0, y: py0, width: w, height: h, rx: 0.1, fill: '#0b0f16', 'fill-opacity': 0.95, stroke: col, 'stroke-width': 0.06}, g);
-                const t1 = svgEl('text', {x: px0 + w / 2, y: py0 + (m.sub ? 0.32 : 0.31), 'text-anchor': 'middle', 'font-size': 0.31, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
+                svgEl('rect', {x: tx + 0.03, y: py0, width: 0.94, height: m.sub ? 0.42 : 0.3, rx: 0.08, fill: '#0b0f16', 'fill-opacity': 0.94, stroke: col, 'stroke-width': 0.045}, g);
+                const t1 = svgEl('text', {x: tx + 0.5, y: py0 + 0.24, 'text-anchor': 'middle', 'font-size': 0.25, 'font-weight': 800, 'font-family': 'system-ui,Arial,sans-serif', fill: col}, g);
                 t1.textContent = m.label;
                 if (m.sub) {
-                    const t2 = svgEl('text', {x: px0 + w / 2, y: py0 + 0.58, 'text-anchor': 'middle', 'font-size': 0.21, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
+                    const t2 = svgEl('text', {x: tx + 0.5, y: py0 + 0.38, 'text-anchor': 'middle', 'font-size': 0.115, 'font-weight': 700, 'font-family': 'system-ui,Arial,sans-serif', fill: '#e6ebf5'}, g);
                     t2.textContent = m.sub;
                 }
             }
@@ -101,21 +116,30 @@
             }
             for (const b of state.badges) {                  // the icon of the move that was just played, beside the piece (top right corner of its square)
                 const [x, y] = cell(b.sq, state.flipped);
-                const g = drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
-                if (b.prov) g.setAttribute('opacity', '0.75');                   // provisional: from the quick pass, the long analysis may still change it
-                g.setAttribute('data-prov', b.prov ? '1' : '0');
+                drawBadge(svg, b.cls, x + 0.83, y + 0.17, 0.19);
             }
         }
         function place() {
             if (!state || !state.el.isConnected) {
                 host.style.width = host.style.height = '0';
+                if (!lastRect) { bar.style.display = 'none'; dangerEl.style.display = 'none'; }
+                else positionExtras(lastRect);
                 return;
             }
             const r = state.el.getBoundingClientRect();
+            lastRect = {left: r.left, top: r.top, width: r.width, height: r.height};
             host.style.left = r.left + 'px';
             host.style.top = r.top + 'px';
             host.style.width = r.width + 'px';
             host.style.height = r.height + 'px';
+            positionExtras(lastRect);
+        }
+        function positionExtras(r) {
+            bar.style.left = (r.left - 22) + 'px';
+            bar.style.top = r.top + 'px';
+            bar.style.height = r.height + 'px';
+            dangerEl.style.left = r.left + 'px';
+            dangerEl.style.top = Math.max(0, r.top - 28) + 'px';
         }
         let raf = 0;
         function loop() {
@@ -124,6 +148,8 @@
         }
         const start = () => {
             if (!host.isConnected) document.documentElement.appendChild(host);
+            if (!bar.isConnected) document.documentElement.appendChild(bar);
+            if (!dangerEl.isConnected) document.documentElement.appendChild(dangerEl);
             draw();
             place();
             if (!raf) raf = requestAnimationFrame(loop);
@@ -143,9 +169,35 @@
             clear() {
                 state = null;
                 draw();
+                dangerEl.style.display = 'none';
+                bar.style.display = 'none';
                 place();
             },
+            /** Red "Danger" tag above the board (text from dangerTags().text). */
+            setDanger(text) {
+                if (!text) { dangerEl.style.display = 'none'; return; }
+                if (!dangerEl.isConnected) document.documentElement.appendChild(dangerEl);
+                dangerEl.textContent = text.length > 70 ? text.slice(0, 67) + '…' : text;
+                dangerEl.style.display = 'block';
+                if (lastRect) positionExtras(lastRect);
+            },
+            /** Live eval bar beside the board with a mate counter label. */
+            setEvalBar(model) {
+                if (!model) { bar.style.display = 'none'; return; }
+                if (!bar.isConnected) document.documentElement.appendChild(bar);
+                barFill.style.height = Math.max(0, Math.min(100, model.whitePct)) + '%';
+                barLabel.textContent = model.label || '';
+                barLabel.style.color = model.whitePct >= 50 ? '#111' : '#fff';
+                barLabel.style.textShadow = model.whitePct >= 50 ? '0 0 2px #fff' : '0 0 2px #000';
+                barLabel.style.bottom = model.whitePct >= 50 ? '2px' : 'auto';
+                barLabel.style.top = model.whitePct >= 50 ? 'auto' : '2px';
+                bar.style.display = 'block';
+                if (lastRect) positionExtras(lastRect);
+            },
+            evalBarShown: () => bar.style.display === 'block',
+            dangerShown: () => dangerEl.style.display === 'block',
             shown: () => !!state && state.moves.length > 0,
             badgeShown: () => !!state && state.badges.length > 0
         };
     })();
+
