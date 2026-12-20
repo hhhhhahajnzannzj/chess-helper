@@ -348,6 +348,13 @@ jobs:
           done
           if unzip -l "$A64" | grep -q "libchessllama.so"; then echo "Local model runtime is in the 64-bit APK"; else echo "Local model runtime: not in this build"; fi
           if unzip -l "$A64" | grep -q "libengdp_reckless.so"; then echo "Engine Agent (Reckless) is in the 64-bit APK"; else echo "Engine Agent: no second engine in this build"; fi
+          for A in "$A64" "$A32"; do
+            for f in chess-helper.user.js stockfish-19-lite-single.js stockfish-19-lite-single.wasm patricia-5.1.wasm; do
+              unzip -l "$A" | grep -q "assets/browser/$f" || { echo "::error::$f is missing from $(basename "$A")"; exit 1; }
+            done
+            unzip -p "$A" 'classes*.dex' | grep -a -q "BrowserActivity" || { echo "::error::BrowserActivity is missing from $(basename "$A")"; exit 1; }
+            echo "Chess Helper Browser is in $(basename "$A")"
+          done
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           for f in "$GITHUB_WORKSPACE"/ChessHelper-*.apk; do
