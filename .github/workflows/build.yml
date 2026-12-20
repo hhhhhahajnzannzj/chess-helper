@@ -274,6 +274,15 @@ jobs:
           path: desk-pack
           retention-days: 3
 
+      - name: Put the website userscript and its engines into the app (Chess Helper Browser)
+        shell: bash
+        run: |
+          set -e
+          A="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/browser"
+          mkdir -p "$A"
+          cp userscript/chess-helper.user.js userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm userscript/engines/patricia-5.1.wasm "$A/"
+          ls -la "$A"
+
       - name: Accept Android SDK licences
         shell: bash
         run: |
