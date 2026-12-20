@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Helper - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.9.0
+// @version      2.9.1
 // @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Traps and gambits, Human-Like (elo adapts to a higher-rated opponent), opponent prediction, block other squares, Auto move on any page with a free-text delay box (Human, 1s, 0.5s: Human plays with natural varying timing, faster on easy moves and bullet pace on a low clock; a number of seconds is exact), Turn sound, opening name, PC / Mobile layout, Smart Clock (risk), Danger check, Safe-Move mode, opening + top replies and premove hint. The engine search was upgraded (stronger narrow MultiPV search, deeper check of close moves, wider Best/Mid/Worst pass, more hash and think time). The helper window opens by itself.
 // @author       Chess Helper
 // @license      GPL-3.0-or-later
@@ -792,78 +792,32 @@
         return b;
     }
 
-    // 6b) Auto move delay: a free text box ("Human", "1s", "0.5s") and the Human timing
+    // 6b) Auto move delay: a free text box ("1s", "0.5s", "0.05s")
     /**
-     * Parses the Auto move delay text: "Human" makes the helper play like a human (timing below), "1s" / "0.5s" / "300ms"
-     * is an exact time in seconds (or milliseconds), "0"/blank/"off" is no delay. Returns {human, ms}, or null for text
-     * that is not a delay (the box then keeps the old value).
+     * Parses the Auto move delay text: "1s" / "0.5s" / "0.05s" / "300ms" is an exact time in seconds (or milliseconds; a bare number
+     * is seconds), "0"/blank/"off" is no delay. Returns {ms}, or null for text that is not a delay (the box then keeps the old value).
      */
     function parseAutoDelay(text) {
         const raw = String(text === null || text === undefined ? '' : text).trim().toLowerCase().replace(/,/g, '.');
-        if (!raw || raw === '0' || raw === '0s' || raw === 'none' || raw === 'off' || raw === 'no') return {human: false, ms: 0};
-        if (/^(human|human-like|humanlike|person|manusia)$/.test(raw)) return {human: true, ms: 0};
+        if (!raw || raw === '0' || raw === '0s' || raw === 'none' || raw === 'off' || raw === 'no') return {ms: 0};
         const m = /^(\d+(?:\.\d+)?)\s*(ms|msec|s|sec|secs|second|seconds)?$/.exec(raw);
         if (!m) return null;
         const v = parseFloat(m[1]);
         if (!Number.isFinite(v)) return null;
         const ms = (m[2] === 'ms' || m[2] === 'msec') ? v : v * 1000;
-        return {human: false, ms: Math.max(0, Math.min(60000, Math.round(ms)))};
+        return {ms: Math.max(0, Math.min(60000, Math.round(ms)))};
     }
-    /** The text the Auto move delay box shows for a saved setting: "Human", "0.5s", "1s", "0s". */
-    function autoDelayText(human, ms) {
-        if (human) return 'Human';
+    /** The text the Auto move delay box shows for a saved setting: "0.5s", "1s", "0.01s", "0s". */
+    function autoDelayText(ms) {
         const sec = Math.max(0, Number(ms) || 0) / 1000;
         if (!sec) return '0s';
         return (Math.round(sec * 1000) / 1000) + 's';
     }
-    /** The saved Auto move delay as {human, ms}. An old version stored only the milliseconds (a number). */
+    /** The saved Auto move delay as {ms}. An old version stored only the milliseconds (a number). */
     function autoDelayModel() {
-        if (settings.autoDelayHuman) return {human: true, ms: 0};
         const n = Number(settings.autoDelay);
-        return {human: false, ms: Number.isFinite(n) && n > 0 ? Math.min(60000, Math.round(n)) : 0};
+        return {ms: Number.isFinite(n) && n > 0 ? Math.min(60000, Math.round(n)) : 0};
     }
-    /**
-     * The Auto move timing when "Human" is chosen, in ms from the moment the new position appeared.
-     * It works like Smart Clock (risk): more time on critical positions, anti-flag pace in bullet and an instant response
-     * under 10 s — but like a person: every move a different time, quick on an easy/obvious move, and never the same
-     * number twice. A human is slower on a hard position and faster when the clock is short.
-     * @param baseMs   think time of the Think time setting
-     * @param timeLeft seconds on my clock (null = not known)
-     * @param opts     {critical: danger on the board, easy: obvious move (mate, book, far best), bullet}
-     * @returns milliseconds (includes the short human reaction pause)
-     */
-    function humanAutoDelayMs(baseMs, timeLeft, opts) {
-        const o = opts || {};
-        const b = Math.max(120, Math.round(Number(baseMs) || 900));
-        const r = Math.random();
-        const tl = timeLeft === null || timeLeft === undefined || !Number.isFinite(Number(timeLeft)) ? null : Math.max(0, Number(timeLeft));
-        if (tl !== null && tl < 10) {                               // almost no clock: a bullet click, a few dozen milliseconds
-            const quick = Math.max(40, Math.min(240, Math.round(tl * 1000 / 9)));
-            return Math.max(25, Math.round(quick * (0.4 + r * 0.55)));
-        }
-        if (tl !== null && (tl <= 60 || o.bullet)) {                // bullet: anti-flag like Smart Clock, but a range not a fixed number
-            const cap = Math.max(50, Math.min(b, Math.floor(tl * 1000 / 45) - 60));
-            return Math.max(25, Math.round(cap * (0.4 + r * 0.55)));
-        }
-        let t;
-        if (o.critical) t = b * (1.45 + r * 0.65);                  // hard / dangerous position: a longer think
-        else if (o.easy) t = b * (0.22 + r * 0.26);                 // obvious move (forced mate, book, clearly best): quick
-        else t = b * (0.68 + r * 0.62);                             // ordinary move: varies every time, never a fixed delay
-        if (tl !== null) t = Math.min(t, Math.max(150, tl * 1000 * 0.12));   // never burn much of a long clock on one move
-        return Math.max(120, Math.round(t));
-    }
-    /** Is this the kind of obvious move a human clicks quickly? (forced mate, book move, the only line, or far ahead.) */
-    function isEasyMove(res, lines, board, turn) {
-        if (!res) return false;
-        if (res.kind === 'mate' || res.kind === 'gambit' || res.kind === 'over') return true;
-        const ls = (lines || []).filter((l) => l && l.move);
-        if (ls.length <= 1) return true;
-        const top = lineScore(ls[0]), second = lineScore(ls[1]);
-        if (top >= MATE_SCORE - 100) return true;
-        if (second <= -MATE_SCORE + 200) return true;
-        return top - second >= 250 || (top >= 350 && top - second >= 150);
-    }
-
     // 7) Live eval bar with a mate counter (always White's perspective; non-linear win% scaling; 100% only for forced mate)
     function evalBarModel(cp, mate, turn) {
         let whitePct = 50, label = '0.0';
@@ -1033,12 +987,19 @@
         let count = 0;
         for (const p of cb.querySelectorAll('piece')) {
             const cl = p.classList;
-            if (cl.contains('ghost') || cl.contains('dragging') || cl.contains('anim') || cl.contains('fading')) return null;   // a piece is moving: wait
+            if (cl.contains('ghost') || cl.contains('dragging')) return null;           // a piece is being carried: wait
+            if (cl.contains('fading')) continue;                                         // a captured piece fading out is already gone from the position
+            let sliding = -1;
+            if (cl.contains('anim')) {                                                   // Lichess slides the piece for about 0.25 s: its own element already knows the square it is going to
+                const k = p.cgKey;                                                       // (Chessground's key; not visible from an isolated script sandbox, then the old wait applies)
+                if (typeof k !== 'string' || !/^[a-h][1-8]$/.test(k)) return null;
+                sliding = sqFromName(k);
+            }
             const white = cl.contains('white'), black = cl.contains('black');
             let role = null;
             for (const c of cl) if (roles[c]) role = roles[c];
             if (!role || white === black) continue;
-            const i = toIdx(p);
+            const i = sliding >= 0 ? sliding : toIdx(p);
             if (i < 0) continue;
             board[i] = white ? role.toUpperCase() : role;
             count++;
@@ -2451,7 +2412,7 @@
     // ====================================================================== settings
     const DEFAULTS = {
         enabled: true, side: 'auto', thinkLevel: 2, rating: 'auto', human: false, aggressive: false, fastMate: true, avoidDraws: false, three: true, block: 0, lineShown: true, automove: false,
-        autoDelay: 300, autoDelayHuman: false,
+        autoDelay: 500,
         gambit: 1, gambitName: '', predict: true, hideArrows: true, deviceMode: 'auto',
         sound: false, opening: false,
         // hidden features: off by default and their buttons are not shown in the window
@@ -2525,6 +2486,11 @@
         settings[k] = v;
         store.set(k, v);
     };
+    if (!store.get('autoDelayV291', false)) {                           // 2.9.1: the "Human" delay is gone and the default is 0.5 s
+        if (store.get('autoDelayHuman', false) || settings.autoDelay === 300) save('autoDelay', 500);
+        save('autoDelayHuman', false);
+        save('autoDelayV291', true);
+    }
 
     /** The chess website of this page: 'chess.com', 'lichess.org' or 'other' (from the address, or the board's own elements). */
     function detectSiteKind(host, chessComDom, lichessDom) {
@@ -2838,7 +2804,43 @@
         }
         throw new Error(errors.join(' | '));
     }
-    const startStockfish = (note) => startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
+    /**
+     * The Chess Helper Android app's browser puts its own native engines (the same official Stockfish 19 and Patricia 5.1, faster than
+     * WebAssembly, several threads) behind window.ChessHelperNative: no download, and the page's security policy cannot block it.
+     * Anywhere else this returns null and the WebAssembly engine below is used.
+     */
+    async function startNativeEngine(kind, label, note) {
+        const N = typeof window !== 'undefined' ? window.ChessHelperNative : null;
+        if (!N) return null;
+        let tr = null;
+        try {
+            if (!N.has(kind)) return null;
+            note('Starting the built-in ' + label + ' (native)...');
+            const feed = window.__chEngines || (window.__chEngines = {});
+            tr = {
+                onLine() {},
+                post(cmd) { N.send(kind, String(cmd)); },
+                terminate() { delete feed[kind]; try { N.stop(kind); } catch (e) { /* gone */ } }
+            };
+            feed[kind] = (l) => {
+                if (l === null) {                                                // the program ended: finish the waiting search at once
+                    tr.crashed = true;
+                    tr.onLine('info string error the built-in engine stopped');
+                    tr.onLine('bestmove (none)');
+                } else tr.onLine(l);
+            };
+            window.__chEngLines = (list) => { for (const e of list) { const f = (window.__chEngines || {})[e[0]]; if (f) f(e[1]); } };
+            if (!N.start(kind)) throw new Error('it did not start');
+            const eng = new UciEngine(label, tr);
+            await eng.init();
+            eng.mode = 'native, built into the app';
+            return eng;
+        } catch (e) {
+            if (tr) tr.terminate();
+            return null;                                                         // the WebAssembly engine takes over
+        }
+    }
+    const startStockfish = async (note) => (await startNativeEngine('sf', SF_NAME, note)) || startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
     const startStockfishFull = (note) => startStockfishFiles(note, SF_FULL_NAME, SF_FULL_FILES, ['sf19full.js', 'sf19full.wasm'], '95 MB');
 
     function patriciaWorkerSource() {
@@ -2857,6 +2859,8 @@
 
     /** Patricia 5.1 from this project's repository: first in a Web Worker, and when the page forbids that, straight in the page. */
     async function startPatricia(note) {
+        const nat = await startNativeEngine('pat', PAT_NAME, note);
+        if (nat) return nat;
         note('Downloading Patricia 5.1 (6 MB, once)...');
         const bytes = await fetchFile('patricia-5.1.wasm', PAT_FILES, 'bin', (p) => note('Downloading Patricia 5.1... ' + Math.round(p * 100) + ' %'));
         const errors = [];
@@ -3279,7 +3283,7 @@
     const CORE = {START_BOARD, idx, fileOf, rankOf, sqName, sqFromName, colorOf, other, sameBoard, kingAttacked, moverOf, moverFromLast, boardIsSane,
         PositionTracker, inferMove, materialOf, boardToFen, parseClockText, parseRatingText, variantFromText, variantFromBoard, classifyResultText, parseUci, describeMove, evalText, parseInfo, applyUci, naturalness,
         winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
-        humanEloFor, effectiveElo, parseAutoDelay, autoDelayText, autoDelayModel, humanAutoDelayMs, isEasyMove, autoWaitMs, autoThinkBudget, detectDevice, detectSiteKind,
+        humanEloFor, effectiveElo, parseAutoDelay, autoDelayText, autoDelayModel, autoWaitMs, autoThinkBudget, detectDevice, detectSiteKind,
         pieceCount, boardFromFen, tablebaseText, tablebaseLookup, attacksSquare, attackersOf, pinnedToKing, dangerTags, safePick,
         shortMove, topReplies, openingLineText, opponentProfile, smartClockMs, evalBarModel, sameBestReply, premoveHintText,
         runAdapters, SITE_ADAPTERS, readChessCom, readLichess, readGeneric, readBoard, coachNote, pvLineText, openingEco,
@@ -3460,6 +3464,10 @@
     // never sent twice.
     const automove = (() => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        /** The pauses inside one move (between the two clicks, the polls that check the board) are short on chess.com and lichess, whatever the Auto move
+         *  delay is (the delay is the exact time before the move; nothing is added on top), so a move is just as fast on both. Other websites keep the
+         *  normal pauses with 0.5 s or more and shrink them with a shorter delay. */
+        const nap = (ms) => sleep(Math.max(4, Math.round(ms * (siteKind() === 'other' ? Math.max(0.04, Math.min(1, autoDelayModel().ms / 500)) : 0.1))));
         const T0 = Date.now();
         const logLines = [];
         /** One line of the Auto move log (shown in the helper window when "Hide debug" is off, and in the browser console as "debug"). */
@@ -3588,7 +3596,7 @@
             if (!t) return false;
             hover(t, pt.x, pt.y);
             down(t, pt.x, pt.y);
-            await sleep(40 + Math.random() * 40);
+            await nap(40 + Math.random() * 40);
             up(t, pt.x, pt.y);
             fireMouse(t, 'click', pt.x, pt.y, 0);
             return true;
@@ -3605,7 +3613,7 @@
             if (!t1) return false;
             hover(t1, a.x, a.y);
             down(t1, a.x, a.y);
-            await sleep(60);
+            await nap(60);
             const steps = 6;
             for (let i = 1; i <= steps; i++) {
                 const x = a.x + (b.x - a.x) * i / steps, y = a.y + (b.y - a.y) * i / steps;
@@ -3613,7 +3621,7 @@
                 move(t, x, y, 1);
                 try { document.dispatchEvent(new PointerEvent('pointermove', mouseInit(x, y, 1, {pointerId: 1, pointerType: 'mouse', isPrimary: true}))); } catch (e) { /* no PointerEvent */ }
                 document.dispatchEvent(new MouseEvent('mousemove', mouseInit(x, y, 1)));        // pages that listen on the document (chessground)
-                await sleep(25);
+                await nap(25);
             }
             const t2 = boardEl ? boardEl : (playerTarget(b, avoid, boardEl) || t1);
             up(t2, b.x, b.y);
@@ -3632,7 +3640,7 @@
             hover(t, pt.x, pt.y);
             t.dispatchEvent(new TouchEvent('touchstart', init([tp], [tp])));
             firePointer(t, 'pointerdown', pt.x, pt.y, 1, 'touch');
-            await sleep(50);
+            await nap(50);
             t.dispatchEvent(new TouchEvent('touchend', init([], [tp])));
             try { document.dispatchEvent(new TouchEvent('touchend', init([], [tp]))); } catch (e) { /* no touch here */ }
             firePointer(t, 'pointerup', pt.x, pt.y, 0, 'touch');
@@ -3689,7 +3697,7 @@
         async function chessComPointerMove(el, a, b) {
             if (!el) return false;
             firePointer(el, 'pointerdown', a.x, a.y, 1, 'mouse');
-            await sleep(35 + Math.random() * 45);
+            await nap(35 + Math.random() * 45);
             firePointer(el, 'pointerup', b.x, b.y, 0, 'mouse');
             return true;
         }
@@ -3774,7 +3782,7 @@
                 const s = readNow();
                 if (s !== null && s === last) return s;
                 last = s;
-                await sleep(90);
+                await nap(90);
             }
             return null;
         }
@@ -3784,7 +3792,7 @@
             const t0 = Date.now();
             let other = null, otherCount = 0;
             while (Date.now() - t0 < ms) {
-                await sleep(100);
+                await nap(100);
                 const s = readNow();
                 if (s === null) continue;
                 if (s === want) return 'expected';
@@ -3862,14 +3870,14 @@
             // the ways to play the move, in the order that fits this website
             const clickTry = {name: 'click', run: async () => {
                 if (!(await clickAt(a, avoid))) return false;
-                await sleep(120 + Math.random() * 120);
+                await nap(120 + Math.random() * 120);
                 if (await moved()) return 'moved';
                 return clickAt(b, avoid);
             }};
             const boardClickTry = {name: 'board-click', run: async () => {
                 if (!rd.el) return false;
                 await boardClickAt(a, rd.el);
-                await sleep(120 + Math.random() * 120);
+                await nap(120 + Math.random() * 120);
                 if (await moved()) return 'moved';
                 return boardClickAt(b, rd.el);
             }};
@@ -3877,14 +3885,14 @@
             const boardDragTry = {name: 'board-drag', run: async () => dragAt(a, b, avoid, rd.el)};
             const tapTry = {name: 'tap', run: async () => {
                 if (!(await tapAt(a, avoid))) return false;
-                await sleep(150);
+                await nap(150);
                 if (await moved()) return 'moved';
                 return tapAt(b, avoid);
             }};
             const boardTapTry = {name: 'board-tap', run: async () => {
                 if (!rd.el) return false;
                 await tapOn(rd.el, a);
-                await sleep(150);
+                await nap(150);
                 if (await moved()) return 'moved';
                 return tapOn(rd.el, b);
             }};
@@ -4321,20 +4329,19 @@
             if (shown('delay')) {                                     // free text: "Human", "1s", "0.5s" ...
                 const inp = document.createElement('input');
                 inp.type = 'text';
-                inp.placeholder = 'Human / 1s / 0.5s';
-                inp.title = 'Auto move delay: Human (plays like a human, bullet pace on a low clock) or seconds like 1s or 0.5s';
-                inp.value = autoDelayText(settings.autoDelayHuman, settings.autoDelay);
+                inp.placeholder = '1s / 0.5s / 0.05s';
+                inp.title = 'Auto move delay in seconds: 1s, 0.5s, 0.05s, 0.01s (0 = no delay). The same on every website.';
+                inp.value = autoDelayText(settings.autoDelay);
                 inp.addEventListener('change', () => {
                     const p = parseAutoDelay(inp.value);
-                    if (!p) { inp.value = autoDelayText(settings.autoDelayHuman, settings.autoDelay); return; }
-                    save('autoDelayHuman', p.human);
+                    if (!p) { inp.value = autoDelayText(settings.autoDelay); return; }
                     save('autoDelay', p.ms);
-                    inp.value = autoDelayText(settings.autoDelayHuman, settings.autoDelay);
+                    inp.value = autoDelayText(settings.autoDelay);
                     changed();
                 });
                 f.appendChild(inp);
                 const ad = autoDelayModel();
-                f.appendChild(el('div', 'dbg', 'Auto move delay: ' + (ad.human ? 'Human (like a human: varies, faster on easy moves and in low time; bullet pace on a low clock)' : (ad.ms ? autoDelayText(false, ad.ms) + ' (exact)' : 'none')) + '. Type Human, or seconds like 1s or 0.5s.'));
+                f.appendChild(el('div', 'dbg', 'Auto move delay: ' + (ad.ms ? autoDelayText(ad.ms) + ' (exact, the same on every website)' : 'none') + '. Type seconds like 1s, 0.5s, 0.05s or 0.01s.'));
             }
             if (shown('three')) f.appendChild(btn('Best / Mid / Worst boxes: ' + (settings.three ? 'ON' : 'OFF'), settings.three, () => { save('three', !settings.three); changed(); }));
             if (shown('block')) f.appendChild(btn('Block other squares: ' + BLOCK_NAMES[settings.block], settings.block > 0, () => { save('block', (settings.block + 1) % BLOCK_NAMES.length); changed(); }));
@@ -4515,7 +4522,6 @@
         everFound: false, expectBoard: null, expectAcc: null, mine: 'w', turn: null, guessed: false, trail: [], thinking: false, thinkMsg: '',
         rating: {me: null, opp: null}, clocks: {me: null, opp: null}, result: null, resultSig: '', tPage: 0, tRating: 0,
         game: {positions: [], moves: []}, evals: new Map(), plies: [], pre: null, predLine: '', engineLine: '', hidden: false,
-        autoHuman: null,
         posAt: 0, curFen: '', soundKey: '',
         oppTimes: [], turnAt: 0, dangerLine: '', tbLine: '', openLine: '', oppLine: '', premoveLine: '', oppStyle: '', adapterLine: '', tbFen: '', tbJob: 0
     };
@@ -4599,7 +4605,7 @@
         const bs = gambits.stats();
         out.push('Book: ' + bs.lines + ' lines · ' + GAMBIT_NAMES[settings.gambit] + (settings.gambit > 0 && settings.gambitName ? ' · opening: ' + settings.gambitName : ''));
         const ad = autoDelayModel();
-        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · delay ' + (ad.human ? 'Human' + (S.autoHuman ? ' (' + Math.round(S.autoHuman.plan) + ' ms this move' + (S.autoHuman.easy ? ', easy' : '') + ')' : '') : (ad.ms ? autoDelayText(false, ad.ms) + ' (exact)' : 'none')) + ' · device: ' + deviceKind() + ' · site: ' + siteKind());
+        out.push('Auto move: ' + (settings.automove ? 'ON' : 'OFF') + ' · delay ' + (ad.ms ? autoDelayText(ad.ms) + ' (exact)' : 'none') + ' · device: ' + deviceKind() + ' · site: ' + siteKind());
         out.push('Sound: ' + (settings.sound ? 'ON' : 'OFF') + ' · opening: ' + (settings.opening ? 'ON' : 'OFF') + ' · three boxes: ' + (settings.three ? 'ON' : 'OFF'));
         for (const l of automove.log.slice(-14)) out.push('  auto: ' + l);
         for (const t of S.trail) out.push('! ' + t);
@@ -4749,7 +4755,6 @@
         S.job++;
         stopAll();
         S.pre = null;
-        S.autoHuman = null;
         overlay.clear();
         blocker.clear();
         const w = resultWords(r);
@@ -4832,18 +4837,10 @@
         const fast = lowClock(20);
         const ad = autoDelayModel();
         const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
-        let wait;
-        if (ad.human) {
-            // Human: a natural, varying time from when the position appeared (computed in analyze; already shorter on an easy move,
-            // and bullet pace on a low clock). The search was fitted inside the first plan, what is left is what we wait here.
-            const plan = S.autoHuman && S.autoHuman.plan ? S.autoHuman.plan : humanAutoDelayMs(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, settings.thinkLevel))], clockMe(), {critical: false});
-            wait = Math.max(0, Math.round(plan - elapsed));
-        } else {
-            // A chosen number of seconds is the exact time from when the new position appeared: no extra random wait and nothing
-            // added for Human-Like or low clock. The search was fitted inside it (autoThinkBudget), so what is left is the wait.
-            const delayMs = ad.ms;
-            wait = fast ? Math.min(delayMs, 80) : autoWaitMs(delayMs, elapsed);
-        }
+        // A chosen number of seconds is the exact time from when the new position appeared: no extra random wait and nothing
+        // added for Human-Like or low clock. The search was fitted inside it (autoThinkBudget), so what is left is the wait.
+        const delayMs = ad.ms;
+        const wait = fast ? Math.min(delayMs, 80) : autoWaitMs(delayMs, elapsed);
         sayAuto(wait > 0 ? 'Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…' : 'Auto move: playing now…');
         setTimeout(async () => {
             if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
@@ -4890,7 +4887,7 @@
 
     // ---------------------------------------------------------------- my turn
     const makeCtx = (fen, board, turn, cancelled, onInfo, extraOpts) => {
-        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, three: settings.three, timeLeft: clockMe(), autoGuard: 0, autoHuman: false, safeMode: settings.safeMode, smartClock: settings.smartClock, oppProfile: settings.oppProfile, oppStyle: S.oppStyle || ''};
+        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, three: settings.three, timeLeft: clockMe(), autoGuard: 0, safeMode: settings.safeMode, smartClock: settings.smartClock, oppProfile: settings.oppProfile, oppStyle: S.oppStyle || ''};
         if (extraOpts) Object.assign(opts, extraOpts);
         return {fen, board: board.slice(), turn, seen, meter, cancelled, onInfo, opts};
     };
@@ -4954,26 +4951,12 @@
         const ad = autoDelayModel();
         const myAuto = settings.automove && obs.turn === S.mine && !obs.turnGuessed;
         let autoGuard = 0;
-        S.autoHuman = null;
-        if (myAuto) {
-            if (ad.human) {
-                // Human Auto move: choose the total think time now (Smart Clock-like rules, varied like a person); the engine
-                // search is fitted inside it and the rest is the natural wait. An easy move shortens it after the search.
-                let critical = false;
-                try { critical = dangerTags(rd.board, obs.turn, {}).danger; } catch (e) { critical = false; }
-                const plan = humanAutoDelayMs(THINK_MS[Math.max(0, Math.min(THINK_MS.length - 1, settings.thinkLevel))], clockMe(), {critical});
-                S.autoHuman = {sig, critical, easy: false, plan};
-                // the engine gets about half of the planned time, the rest is the human wait (so an easy move can be quicker than planned)
-                autoGuard = autoThinkBudget(Math.round(plan * 0.55), elapsed);
-            } else if (ad.ms > 0) {
-                autoGuard = autoThinkBudget(ad.ms, elapsed);
-            }
-        }
+        if (myAuto && ad.ms > 0) autoGuard = autoThinkBudget(ad.ms, elapsed);
         const ctx = makeCtx(obs.fen, rd.board, obs.turn, () => my !== S.job, (i) => {
             if (my !== S.job || !S.thinking) return;
             S.thinkMsg = 'Thinking… depth ' + i.depth + (i.nodes ? ' · ' + fmtNum(i.nodes) + ' nodes' : '') + (i.ms ? ' · ' + (i.ms / 1000).toFixed(1) + ' s' : '');
             panel.setStatus(S.thinkMsg);
-        }, {autoGuard, autoHuman: ad.human});
+        }, {autoGuard});
         const got = hit ? hit.promise.then((r) => r || decide(ctx)) : decide(ctx);
         got.then((res) => {
             if (my !== S.job || S.closed) return;
@@ -5021,13 +5004,6 @@
             } else S.openLine = '';
             updateOppProfile();
             refreshInfo();
-            if (S.autoHuman && S.autoHuman.sig === sig) {
-                // Human Auto move: an obvious/easy move (mate, book, clearly best) is played quicker, never slower than planned.
-                if (isEasyMove(res, res.boxLines || res.lines, ctx.board, obs.turn)) {
-                    S.autoHuman.easy = true;
-                    S.autoHuman.plan = Math.min(S.autoHuman.plan, Math.max(120, Math.round(S.autoHuman.plan * (0.35 + Math.random() * 0.3))));
-                }
-            }
             maybeAutoMove(my, sig, ctx, res, mv, obs);
         }).catch((e) => {
             if (my !== S.job || S.closed || (e && e.cancelled)) return;
@@ -5234,7 +5210,7 @@
         S.polls = (S.polls || 0) + 1;
         const pollFast = () => {
             const ad = autoDelayModel();
-            return settings.automove ? ((ad.human || (ad.ms > 0 && ad.ms <= 300)) ? 30 : 60) : 120;    // faster when Auto move is ON (the delay counts from the new position)
+            return settings.automove ? ((ad.ms > 0 && ad.ms <= 300) ? 30 : 60) : 120;    // faster when Auto move is ON (the delay counts from the new position)
         };
         let delayMs = S.everFound ? pollFast() : Math.min(8000, 1500 + S.polls * 400);
         try {

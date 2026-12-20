@@ -352,6 +352,7 @@ jobs:
             for f in chess-helper.user.js stockfish-19-lite-single.js stockfish-19-lite-single.wasm patricia-5.1.wasm; do
               unzip -l "$A" | grep -q "assets/browser/$f" || { echo "::error::$f is missing from $(basename "$A")"; exit 1; }
             done
+            unzip -p "$A" assets/browser/chess-helper.user.js | grep -q "ChessHelperNative" || { echo "::error::the userscript in $(basename "$A") does not know the built-in engines"; exit 1; }
             unzip -p "$A" 'classes*.dex' | grep -a -q "BrowserActivity" || { echo "::error::BrowserActivity is missing from $(basename "$A")"; exit 1; }
             echo "Chess Helper Browser is in $(basename "$A")"
           done
