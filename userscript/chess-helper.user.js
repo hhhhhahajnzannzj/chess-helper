@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         Chess Helper - best move on any chess website (no AI)
+// @name         Super Chess - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.9.1
+// @version      2.9.2
 // @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Traps and gambits, Human-Like (elo adapts to a higher-rated opponent), opponent prediction, block other squares, Auto move on any page with a free-text delay box (Human, 1s, 0.5s: Human plays with natural varying timing, faster on easy moves and bullet pace on a low clock; a number of seconds is exact), Turn sound, opening name, PC / Mobile layout, Smart Clock (risk), Danger check, Safe-Move mode, opening + top replies and premove hint. The engine search was upgraded (stronger narrow MultiPV search, deeper check of close moves, wider Best/Mid/Worst pass, more hash and think time). The helper window opens by itself.
-// @author       Chess Helper
+// @author       Super Chess
 // @license      GPL-3.0-or-later
 // @match        *://*/*
 // @run-at       document-start
@@ -2580,8 +2580,62 @@
                     tx.onerror = () => resolve();
                 });
             } catch (e) { /* the cache is optional */ }
+        },
+        async del(key) {
+            try {
+                const db = await this.open();
+                await new Promise((resolve) => {
+                    const tx = db.transaction('f', 'readwrite');
+                    tx.objectStore('f').delete(key);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                });
+            } catch (e) { /* the cache is optional */ }
         }
     };
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* the browser decides */ }      // keep the engine files for good: the browser may not clear them to free space
+
+    /**
+     * Engine auto-update. At most every 6 hours it asks (1) engines/manifest.json of this project for a newer Patricia / Stockfish and
+     * (2) the npm registry for a newer Stockfish. A newer engine is downloaded in the background and saved in the cache under the same keys
+     * the normal download uses, so it starts from the next engine start on. A new Stockfish that fails to start is deleted again.
+     */
+    async function updateEngines() {
+        try {
+            if (Date.now() - Number(store.get('engCheck', 0)) < 6 * 3600 * 1000) return;
+            store.set('engCheck', Date.now());
+            const have = store.get('engVer', {}) || {};
+            const jobs = [];
+            try {
+                const m = JSON.parse(await gmGet('https://raw.githubusercontent.com/' + REPO + '/main/userscript/engines/manifest.json', 'text'));
+                if (m.pat && m.pat.version && m.pat.version !== (have.pat || '5.1')) jobs.push({k: 'pat', ver: m.pat.version, files: [['patricia-5.1.wasm', m.pat.wasm]]});
+                if (m.sf && m.sf.version && m.sf.version !== (have.sf || '19.0.2')) jobs.push({k: 'sf', ver: m.sf.version, files: [['sf19.js', m.sf.js, 'text'], ['sf19.wasm', m.sf.wasm]]});
+            } catch (e) { /* no manifest: npm below */ }
+            if (!jobs.some((j) => j.k === 'sf')) {
+                try {
+                    const v = JSON.parse(await gmGet('https://registry.npmjs.org/stockfish/latest', 'text')).version;
+                    const base = 'https://unpkg.com/stockfish@' + v + '/bin/stockfish-' + String(v).split('.')[0] + '-lite-single.';
+                    if (v && v !== (have.sf || '19.0.2') && Number(String(v).split('.')[0]) >= 19) jobs.push({k: 'sf', ver: v, files: [['sf19.js', [base + 'js'], 'text'], ['sf19.wasm', [base + 'wasm']]]});
+                } catch (e) { /* offline */ }
+            }
+            for (const j of jobs) {
+                const got = [];
+                for (const [key, urls, type] of j.files) {
+                    let data = null;
+                    for (const u of urls || []) {
+                        try { data = await gmGet(u, type || 'bin'); if (data && (type === 'text' ? data.length > 1000 : data.byteLength > 100000)) break; data = null; } catch (e) { data = null; }
+                    }
+                    if (!data) break;
+                    got.push([key, data]);
+                }
+                if (got.length !== j.files.length) continue;                       // a half update is never saved
+                for (const [key, data] of got) await idbCache.put(key, data);
+                have[j.k] = j.ver;
+                store.set('engVer', have);
+                if (j.k === 'sf') store.set('engSfNew', true);
+            }
+        } catch (e) { /* updates are a bonus */ }
+    }
 
     /** Downloads one file from the first host that answers (with a cache). */
     async function fetchFile(key, urls, type, onProgress) {
@@ -2840,7 +2894,22 @@
             return null;                                                         // the WebAssembly engine takes over
         }
     }
-    const startStockfish = async (note) => (await startNativeEngine('sf', SF_NAME, note)) || startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
+    const startStockfish = async (note) => {
+        const nat = await startNativeEngine('sf', SF_NAME, note);
+        if (nat) return nat;
+        try {
+            return await startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
+        } catch (e) {
+            if (!store.get('engSfNew', false)) throw e;                              // an updated Stockfish that does not start: forget it, the pinned one downloads again
+            store.set('engSfNew', false);
+            const have = store.get('engVer', {}) || {};
+            delete have.sf;
+            store.set('engVer', have);
+            await idbCache.del('sf19.js');
+            await idbCache.del('sf19.wasm');
+            return startStockfishFiles(note, SF_NAME, SF_FILES, ['sf19.js', 'sf19.wasm'], '2 MB');
+        }
+    };
     const startStockfishFull = (note) => startStockfishFiles(note, SF_FULL_NAME, SF_FULL_FILES, ['sf19full.js', 'sf19full.wasm'], '95 MB');
 
     function patriciaWorkerSource() {
@@ -3136,7 +3205,7 @@
         let bookCands = (bookMode && !low) ? gambits.candidates(board, ctx.turn, bookMode, o.gambitName) : [];
         // The main search asks for only a few lines (book candidates / Human-Like / alternative moves), never 64: that keeps
         // the search deep. The Best / Mid / Worst boxes come from a separate short wide pass below.
-        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 4 : 3)));
+        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 6 : 3)));
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
@@ -3165,7 +3234,7 @@
         }
         // Smarter search: when the engine's top two moves are nearly equal (within 25 centipawns), search only those two moves
         // deeper and play the one that wins the deeper check. A shallow near-tie is where a weaker helper gets it wrong.
-        let verified = false;
+        let verified = false, drawNote = '';
         if (!human && lines.length >= 2 && !low && mainMs >= 80) {
             const topScore = lineScore(lines[0]), secondScore = lineScore(lines[1]);
             const gap = topScore - secondScore;
@@ -3185,6 +3254,19 @@
                 } catch (e) {
                     if (e && e.gameOver) throw e;
                     trail.push('deeper check: ' + errText(e));
+                }
+            }
+        }
+        if (o.avoidDraws && !low && lines.length > 1) {                                   // not losing, and the best move repeats a position: play the best move that does not
+            const rkey = (m) => applyUci(board, m).join('') + other(ctx.turn);
+            const rep = (l) => (ctx.seen.get(rkey(l.move)) || 0) >= 1;
+            const top = lineScore(lines[0]);
+            if (rep(lines[0]) && top > -150) {
+                const alt = lines.findIndex((l, i) => i > 0 && !rep(l) && lineScore(l) >= top - (top >= 150 ? 120 : 60));
+                if (alt > 0) {
+                    lines = [lines[alt]].concat(lines.filter((_, i) => i !== alt));
+                    cands = lines.map(toCand);
+                    drawNote = 'Draw avoided: it does not repeat the position';
                 }
             }
         }
@@ -3222,18 +3304,9 @@
                 (o.aggressive ? 'Aggressive + ' : '') + 'Human-Like' + (elo ? ' (rating ' + elo + ')' : '') + ': ' + (p.index === 0 ? 'the best move this time' : 'a small slip that does not cost the game'),
                 l, {engine: got.engine + (patMove ? ' + ' + PAT_NAME : ''), accuracy: p.accuracy});
         }
-        let pick = 0, note = 'The best move';
-        if (o.avoidDraws && lines.length > 1) {                                           // better, and the best move repeats an old position: play on
-            const key = (m) => applyUci(board, m).join('') + other(ctx.turn);
-            const top = lineScore(lines[0]);
-            if ((ctx.seen.get(key(lines[0].move)) || 0) >= 1 && top >= 80) {
-                const alt = lines.findIndex((l, i) => i > 0 && (ctx.seen.get(key(l.move)) || 0) === 0 && lineScore(l) >= top - 60);
-                if (alt > 0) {
-                    pick = alt;
-                    note = 'Draw avoided: you are better, so it plays on for the win';
-                }
-            }
-        }
+        const pick = 0;
+        let note = 'The best move';
+        if (drawNote) note = drawNote;
         if (low && o.human) note = 'Low clock: the best move, as fast as possible';
         if (verified) note += ' (the top two moves were checked deeper)';
         return done(lines[pick].move, 'best', note, lines[pick], {engine: got.engine});
@@ -3541,13 +3614,13 @@
             await sleep(200);
         }
 
-        /** The element a finger would hit at this point. null when the helper window (or nothing) is there. A "blocker" layer of this script is looked through. */
+        /** The element a finger would hit at this point, looking through the helper window. null when nothing else is there. A "blocker" layer of this script is looked through. */
         function targetAt(x, y, avoid) {
             let list;
             try { list = document.elementsFromPoint(x, y); } catch (e) { list = []; }
             for (const e of list) {
                 if (e.hasAttribute && e.hasAttribute('data-chh-block')) continue;
-                if (avoid && (e === avoid || avoid.contains(e))) return null;
+                if (avoid && (e === avoid || avoid.contains(e))) continue;                 // our own window is on top: the events go straight to the square below it
                 return e;
             }
             return null;
@@ -4497,10 +4570,15 @@
             save('features', !settings.features);
             api.refresh();
         });
+        let closeArm = 0;
         $('close').addEventListener('click', () => {
-            let ok = true;
-            try { ok = window.confirm('Close Chess Helper on this page? (It comes back when you reload the page.)'); } catch (e) { /* no dialogs here */ }
-            if (!ok) return;
+            const b = $('close');
+            if (!closeArm) {                                            // window.confirm() always answers "no" in app WebViews, so ask on the button itself
+                b.textContent = 'Close?';
+                closeArm = setTimeout(() => { closeArm = 0; b.textContent = '✕'; }, 2500);
+                return;
+            }
+            clearTimeout(closeArm);
             host.remove();
             api.onClose();
         });
@@ -5309,13 +5387,14 @@
     }, true);
 
     try {
-        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; window.__chessHelperDebug.state = S; }      // for the tests
+        if (window.__chessHelperDebug && typeof window.__chessHelperDebug === 'object') { window.__chessHelperDebug.readBoard = readBoard; window.__chessHelperDebug.automove = automove; window.__chessHelperDebug.state = S; window.__chessHelperDebug.decide = decide; window.__chessHelperDebug.makeCtx = makeCtx; window.__chessHelperDebug.seen = seen; }      // for the tests
     } catch (e) { /* not available */ }
 
     if (window.top !== window.self) {                                // inside a frame: only act when this frame holds a chess board
         setTimeout(tick, 2500);
     } else {
         setTimeout(tick, 1200);
+        setTimeout(updateEngines, 20000);                            // the engine auto-update, once the page has settled
     }
 })();
 

@@ -1,0 +1,17 @@
+{
+ "sf": {
+  "version": "19.0.2",
+  "js": [
+   "https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-lite-single.js"
+  ],
+  "wasm": [
+   "https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-lite-single.wasm"
+  ]
+ },
+ "pat": {
+  "version": "5.1",
+  "wasm": [
+   "https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/engines/patricia-5.1.wasm"
+  ]
+ }
+}
