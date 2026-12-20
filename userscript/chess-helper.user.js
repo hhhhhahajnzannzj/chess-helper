@@ -400,11 +400,11 @@
         const k = elo <= 1000 ? 1.0 : elo >= 2400 ? 0.7 : 1.0 - 0.3 * (elo - 1000) / 1400;      // a stronger rating slips a little less
         let cap, floor;
         if (bestWin >= 85) { cap = 16; floor = 72; }
-        else if (bestWin >= 75) { cap = 11; floor = 64; }
-        else if (bestWin >= 60) { cap = 7; floor = 0; }
-        else if (bestWin >= 45) { cap = 4.5; floor = 0; }
-        else { cap = 2.5; floor = 0; }
-        return {cap: cap * k, floor, cp: bestCp > 500 ? 250 : 120};
+        else if (bestWin >= 75) { cap = 14; floor = 64; }
+        else if (bestWin >= 60) { cap = 12; floor = 0; }
+        else if (bestWin >= 45) { cap = 10; floor = 0; }
+        else { cap = 4; floor = 0; }
+        return {cap: Math.min(cap * k, 16), floor, cp: bestCp > 300 ? 260 : 160};          // never a blunder: a slip costs at most 16 win-chance points (a mistake, move accuracy about 48 %), and only in a position that can take it
     }
 
     function clampElo(e) {
@@ -468,11 +468,13 @@
         reset() {
             this.sum = 0;
             this.n = 0;
-            this.target = ACC.LOW + 1 + Math.random() * 6;                            // every game has its own form (71..77 % aimed; what is reached is a little higher), so it does not always end at the same number
+            this.last = 100;
+            this.target = ACC.LOW + 2 + Math.random() * 6;                            // every game has its own form (71..77 % aimed; what is reached is a little higher), so it does not always end at the same number
         }
 
         add(a) {
             this.sum += a;
+            this.last = a;
             this.n++;
         }
 
@@ -538,8 +540,9 @@
         if (sc[0] >= MATE_SCORE - 1) return {index: 0, accuracy: 100};
         const best = winPct(sc[0]);
         const loss = [], acc = [], seen = [], prior = [], ok = [];
-        const bl = blurOf(e);
+        const bl = Math.min(4, blurOf(e));                                    // the rating changes the slips a little, it does not make the play dumber
         const safe = safeLimits(e, best, sc[0]);
+        if (meter.last < 62) safe.cap = Math.min(safe.cap, 2.5);                // after a slip the next move is near the best: slips are spread out, like a person's
         let okCount = 0;
         for (let i = 0; i < n; i++) {
             loss[i] = Math.max(0, best - winPct(sc[i]));
@@ -554,9 +557,9 @@
         const gain = Math.min(8.0, 0.15 * meter.n);
         const tgt = meter.target || ACC.TARGET;
         let steer = tgt + gain * (tgt - meter.mean());                        // behind the target: play more accurately
-        steer = Math.max(52, Math.min(99.5, steer));                         // only a short correction goes low: the target of the game itself is 74-81 %
+        steer = Math.max(60, Math.min(99.5, steer));                         // only a short correction goes low: the target of the game itself is 74-81 %
         // find the weight that gives the wanted accuracy (the accuracy grows with beta)
-        const BMIN = -0.3, BMAX = 4;
+        const BMIN = -0.8, BMAX = 4;
         let beta;
         if (steer >= expectedAcc(ok, seen, prior, acc, BMAX)) beta = BMAX;
         else if (steer <= expectedAcc(ok, seen, prior, acc, BMIN)) beta = BMIN;
@@ -790,6 +793,45 @@
         if (o.critical) return Math.min(30000, Math.round(b * 1.8));                       // critical: more time
         if (o.easy) return Math.max(60, Math.round(b * 0.5));
         return b;
+    }
+
+    /**
+     * Smart Clock for the Auto move delay: the less time is left on YOUR clock, the shorter the wait, like a premove.
+     * 15 s or more: the delay you typed. Under 15 s: 40 % (0.5 s -> 0.2 s). Under 10 s: 20 % (0.1 s). 5 s or less: 4 % (0.02 s).
+     * Unknown clock: the delay you typed. Never longer than the typed delay, never below 10 ms.
+     */
+    function smartDelayMs(baseMs, secLeft) {
+        const b = Math.max(0, Number(baseMs) || 0);
+        if (!b || secLeft === null || secLeft === undefined || !Number.isFinite(Number(secLeft)) || secLeft < 0) return b;
+        const f = secLeft <= 5 ? 0.04 : secLeft < 10 ? 0.2 : secLeft < 15 ? 0.4 : 1;
+        return f === 1 ? b : Math.max(10, Math.round(b * f));
+    }
+
+    /**
+     * Brilliant Mode: the engine's best line that is a real Brilliant move. The same test as the game review: the move gives up material
+     * (the mover is at least 2 pawns down after the opponent's answer in the engine's own line), costs at most 2 win-chance points against
+     * the best move, still leaves a 50 %+ position, and the position was not already won (under 90 %). Returns {move, line, gave} or null.
+     * @param lines [{move, cp, mate, pv}] best first (MultiPV)
+     */
+    function brilliantPick(board, turn, lines) {
+        if (!lines || lines.length < 2) return null;
+        const w0 = winPct(lineScore(lines[0]));
+        if (w0 >= 90 || w0 < 40) return null;                                                // already won, or too bad for a sacrifice
+        const opp = other(turn);
+        let best = null;
+        for (const l of lines) {
+            if (l.mate !== null && l.mate !== undefined) continue;
+            const w = winPct(lineScore(l));
+            if (w < 50 || w0 - w > 2) continue;
+            const pv = l.pv && l.pv.length >= 2 ? l.pv : null;
+            if (!pv) continue;
+            try {
+                const b2 = applyUci(applyUci(board, pv[0]), pv[1]);
+                const gave = (materialOf(board, turn) - materialOf(board, opp)) - (materialOf(b2, turn) - materialOf(b2, opp));
+                if (gave >= 2 && (!best || gave > best.gave || (gave === best.gave && w > best.w))) best = {move: l.move || pv[0], line: l, gave, w};
+            } catch (e) { /* a damaged line: skip it */ }
+        }
+        return best;
     }
 
     // 6b) Auto move delay: a free text box ("1s", "0.5s", "0.05s")
@@ -2416,7 +2458,7 @@
         gambit: 1, gambitName: '', predict: true, hideArrows: true, deviceMode: 'auto',
         sound: false, opening: false,
         // hidden features: off by default and their buttons are not shown in the window
-        tablebase: false, danger: false, safeMode: false, openingReplies: false, oppProfile: false, smartClock: false, evalBar: false, premoveHint: false,
+        tablebase: false, danger: false, safeMode: false, openingReplies: false, oppProfile: false, smartClock: false, brilliantMode: false, evalBar: false, premoveHint: false,
         siteAdapters: false, coachNotes: false,
         hideDebug: true, x: null, y: 60, collapsed: false, features: true, shown: {}
     };
@@ -3205,7 +3247,7 @@
         let bookCands = (bookMode && !low) ? gambits.candidates(board, ctx.turn, bookMode, o.gambitName) : [];
         // The main search asks for only a few lines (book candidates / Human-Like / alternative moves), never 64: that keeps
         // the search deep. The Best / Mid / Worst boxes come from a separate short wide pass below.
-        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 6 : 3)));
+        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 6 : 3)), o.brilliant && !low ? 10 : 0);
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
@@ -3283,6 +3325,10 @@
         if ((o.fastMate || o.aggressive) && mateC) {
             return done(mateC.move, 'mate', 'Fast checkmate: forced mate in ' + mateC.mate + (mateC.mate === 1 ? ' move!' : ' moves!'), lines[cands.indexOf(mateC)], {engine: got.engine});
         }
+        if (o.brilliant && !low && !mateC) {                                              // Brilliant Mode: a real Brilliant move when the position has one
+            const bm = brilliantPick(board, ctx.turn, lines);
+            if (bm) return done(bm.move, 'best', 'Brilliant move: it gives up ' + bm.gave + ' pawn' + (bm.gave === 1 ? '' : 's') + ' of material and the engine still rates it the best', bm.line, {engine: got.engine});
+        }
         if (o.safeMode && !mateC) {                                                      // Safe-Move mode: when ahead, lowest risk, never a trick
             const sp = safePick(lines, bookCands);
             if (sp) return done(sp.move, 'best', sp.note, sp.line, {engine: got.engine});
@@ -3358,7 +3404,7 @@
         winPct, moveAccuracy, lossCap, safeLimits, thinkTime, blurOf, sigmaOf, humanPick, strengthPick, Meter, lineScore, ACC, MATE_SCORE,
         humanEloFor, effectiveElo, parseAutoDelay, autoDelayText, autoDelayModel, autoWaitMs, autoThinkBudget, detectDevice, detectSiteKind,
         pieceCount, boardFromFen, tablebaseText, tablebaseLookup, attacksSquare, attackersOf, pinnedToKing, dangerTags, safePick,
-        shortMove, topReplies, openingLineText, opponentProfile, smartClockMs, evalBarModel, sameBestReply, premoveHintText,
+        shortMove, topReplies, openingLineText, opponentProfile, smartClockMs, smartDelayMs, brilliantPick, evalBarModel, sameBestReply, premoveHintText,
         runAdapters, SITE_ADAPTERS, readChessCom, readLichess, readGeneric, readBoard, coachNote, pvLineText, openingEco,
         gambits, gambitChoice, GAMBIT_DATA, classifyMove, REVIEW_CLASSES, REVIEW_LABELS, MOVE_COLORS, pieceFromText, makePatricia, UciEngine, decide, Engines, givesCheck, setSettings: (o) => Object.assign(settings, o), settings};
 
@@ -3540,7 +3586,7 @@
         /** The pauses inside one move (between the two clicks, the polls that check the board) are short on chess.com and lichess, whatever the Auto move
          *  delay is (the delay is the exact time before the move; nothing is added on top), so a move is just as fast on both. Other websites keep the
          *  normal pauses with 0.5 s or more and shrink them with a shorter delay. */
-        const nap = (ms) => sleep(Math.max(4, Math.round(ms * (siteKind() === 'other' ? Math.max(0.04, Math.min(1, autoDelayModel().ms / 500)) : 0.1))));
+        const nap = (ms) => sleep(Math.max(4, Math.round(ms * (siteKind() === 'other' ? Math.max(0.04, Math.min(1, autoDelayNow() / 500)) : 0.1))));
         const T0 = Date.now();
         const logLines = [];
         /** One line of the Auto move log (shown in the helper window when "Hide debug" is off, and in the browser console as "debug"). */
@@ -4260,7 +4306,7 @@
         ['line', 'Show best line'], ['gambit', 'Traps and gambits'], ['predict', 'Predict the opponent'], ['arrows', 'Hide the site arrows'],
         ['sound', 'Turn sound'], ['opening', 'Show opening'],
         ['danger', 'Danger check'], ['safemove', 'Safe-Move mode'], ['openingplus', 'Opening + opponent replies'],
-        ['smartclock', 'Smart Clock (risk)'], ['premove', 'Premove hint'],
+        ['smartclock', 'Smart Clock (risk)'], ['brilliant', 'Brilliant Mode'], ['premove', 'Premove hint'],
         ['device', 'Device (PC / Mobile)'], ['howto', 'How to use']
     ];
     const HOW_TO = 'The window opens by itself when a chess board is on the page. Scroll this window if it is long.\n\n' +
@@ -4278,7 +4324,8 @@
         '• Danger check: before a move is shown, a red "Danger" tag flags a hanging piece, a fork, a pin or mate in 2.\n' +
         '• Safe-Move mode: when you are ahead it picks the lowest-risk move and never a trick or a gambit.\n' +
         '• Opening + opponent replies: shows the opening name and the opponent\'s top 2 replies.\n' +
-        '• Smart Clock (risk): more time on critical moves, instant under 10 s, anti-flag mode in bullet.\n' +
+        '• Smart Clock (risk): more time on critical moves, instant under 10 s, anti-flag mode in bullet. With Auto move ON it also shortens the Auto move delay as YOUR clock runs down, like a premove: under 15 s 40 % of the delay (0.5 s -> 0.2 s), under 10 s 20 %, 5 s or less 4 % (0.02 s). The clock is read from the page.\n' +
+        '• Brilliant Mode: when the position has a real Brilliant move (a sacrifice the engine still rates the best, in a position that is not already won), it plays it. The search takes the same time. No Brilliant move: the normal move.\n' +
         '• Premove hint: when your best reply is the same against the opponent\'s top 2 moves, it says so.\n' +
         '• Device: a PC or laptop gets the PC layout, a phone gets the mobile layout (bigger buttons, touch first).\n' +
         '• Think time: Instant, Fast, Normal, Deep. With little time on your clock it thinks faster by itself.\n' +
@@ -4441,6 +4488,7 @@
             const t3 = row(shown('smartclock') && btn('Smart Clock (risk): ' + (settings.smartClock ? 'ON' : 'OFF'), settings.smartClock, () => { save('smartClock', !settings.smartClock); changed(); }),
                 shown('premove') && btn('Premove hint: ' + (settings.premoveHint ? 'ON' : 'OFF'), settings.premoveHint, () => { save('premoveHint', !settings.premoveHint); changed(); }));
             if (t3) f.appendChild(t3);
+            if (shown('brilliant')) f.appendChild(btn('Brilliant Mode: ' + (settings.brilliantMode ? 'ON' : 'OFF'), settings.brilliantMode, () => { save('brilliantMode', !settings.brilliantMode); changed(); }));
             if (shown('device')) {
                 const dv = settings.deviceMode === 'auto' ? 'Auto (' + deviceKind() + ' layout)' : settings.deviceMode === 'mobile' ? 'Mobile' : 'PC / laptop';
                 f.appendChild(btn('Device: ' + dv + ' (tap to change)', settings.deviceMode !== 'auto', () => {
@@ -4607,6 +4655,17 @@
     const keyOf = (board, turn) => board.join('') + turn;
     const clockMe = () => (S.clocks.me !== null && S.clocks.me !== undefined ? S.clocks.me : null);
     const lowClock = (n) => clockMe() !== null && clockMe() < n;
+    /** The Auto move delay now: with Smart Clock ON it shrinks as the clock runs down (smartDelayMs). */
+    const autoDelayNow = () => { const ms = autoDelayModel().ms; return settings.smartClock ? smartDelayMs(ms, clockMe()) : ms; };
+    /** Reads the clocks right now (not up to 0.7 s old), so the Smart Clock tier is the right one. */
+    function freshClocks() {
+        try {
+            const r = readBoard();
+            if (!r) return;
+            const c = readClocks(r, S.mine === r.bottom);
+            if (c.me !== null && c.me !== undefined) S.clocks = {me: c.me, opp: c.opp};
+        } catch (e) { /* the page shows no clock */ }
+    }
     /** A search that is still running for a position nobody looks at any more is stopped. */
     function stopAll() {
         for (const k of ['sf', 'pat']) {
@@ -4912,14 +4971,16 @@
         if (S.autoKey === key) return;
         if (S.autoBusy || automove.busy()) return;
         S.autoKey = key;
-        const fast = lowClock(20);
-        const ad = autoDelayModel();
+        if (settings.smartClock) freshClocks();
+        const fast = !settings.smartClock && lowClock(8);                                      // no Smart Clock: still instant when almost flagged
+        const ad = {ms: autoDelayNow()};
         const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
         // A chosen number of seconds is the exact time from when the new position appeared: no extra random wait and nothing
         // added for Human-Like or low clock. The search was fitted inside it (autoThinkBudget), so what is left is the wait.
         const delayMs = ad.ms;
         const wait = fast ? Math.min(delayMs, 80) : autoWaitMs(delayMs, elapsed);
-        sayAuto(wait > 0 ? 'Auto move: playing in ' + (wait / 1000).toFixed(1) + ' s…' : 'Auto move: playing now…');
+        const tier = settings.smartClock && ad.ms !== autoDelayModel().ms ? ' (Smart Clock, ' + clockMe().toFixed(0) + ' s left)' : '';
+        sayAuto(wait > 0 ? 'Auto move: playing in ' + (wait < 1000 ? (wait / 1000).toFixed(2) : (wait / 1000).toFixed(1)) + ' s' + tier + '…' : 'Auto move: playing now…');
         setTimeout(async () => {
             if (my !== S.job || S.closed || !settings.automove || !settings.enabled) return;
             let rd = null;
@@ -4965,7 +5026,7 @@
 
     // ---------------------------------------------------------------- my turn
     const makeCtx = (fen, board, turn, cancelled, onInfo, extraOpts) => {
-        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, three: settings.three, timeLeft: clockMe(), autoGuard: 0, safeMode: settings.safeMode, smartClock: settings.smartClock, oppProfile: settings.oppProfile, oppStyle: S.oppStyle || ''};
+        const opts = {think: settings.thinkLevel, elo: pickRating(), human: settings.human, aggressive: settings.aggressive, fastMate: settings.fastMate, avoidDraws: settings.avoidDraws, gambit: settings.gambit, gambitName: settings.gambitName, three: settings.three, timeLeft: clockMe(), autoGuard: 0, safeMode: settings.safeMode, smartClock: settings.smartClock, brilliant: settings.brilliantMode, oppProfile: settings.oppProfile, oppStyle: S.oppStyle || ''};
         if (extraOpts) Object.assign(opts, extraOpts);
         return {fen, board: board.slice(), turn, seen, meter, cancelled, onInfo, opts};
     };
@@ -5026,7 +5087,8 @@
         S.thinkMsg = hit ? 'Prediction was right: my answer is ready…' : 'Thinking…';
         panel.setStatus(S.thinkMsg);
         const elapsed = S.posAt ? Math.max(0, Date.now() - S.posAt) : 0;
-        const ad = autoDelayModel();
+        if (settings.smartClock && settings.automove) freshClocks();
+        const ad = {ms: autoDelayNow()};
         const myAuto = settings.automove && obs.turn === S.mine && !obs.turnGuessed;
         let autoGuard = 0;
         if (myAuto && ad.ms > 0) autoGuard = autoThinkBudget(ad.ms, elapsed);
@@ -5287,7 +5349,7 @@
         }
         S.polls = (S.polls || 0) + 1;
         const pollFast = () => {
-            const ad = autoDelayModel();
+            const ad = {ms: autoDelayNow()};
             return settings.automove ? ((ad.ms > 0 && ad.ms <= 300) ? 30 : 60) : 120;    // faster when Auto move is ON (the delay counts from the new position)
         };
         let delayMs = S.everFound ? pollFast() : Math.min(8000, 1500 + S.polls * 400);
