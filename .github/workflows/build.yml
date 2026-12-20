@@ -387,6 +387,8 @@ jobs:
               - **T:N Troll Gambit:** 10,000 custom Troll Gambit lines — type T:number (1-10000, blank = auto) in the box under the Troll Gambit toggle to play that line; the top box shows T:N.
             - Human-Like also works with the Aggressive engine, and there is an opt-in **Auto move** button (OFF at the start, asks first; use it only against the computer, for practice or analysis).
 
+            **New: Chess Helper Browser** (button on the app's main screen): chess.com and lichess inside the app with the website helper built in, engines included (no download). Settings are kept per site. Use it only for practice, bots and analysis.
+
             Android app: this build also fixes the "Chess Helper isn't responding" crash while the AI reads the screen.
 
             Pick the file for your phone:
