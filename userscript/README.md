@@ -22,6 +22,15 @@ Stockfish.js is GPL-3.0, (c) the Stockfish developers and Chess.com, LLC. This s
 Not tried on the live sites or in a real userscript manager.
 
 
+## What is new in 2.9.2 (Super Chess)
+
+* **Smart Clock shortens the Auto move delay** (Smart Clock ON, Auto move ON): the clock of YOUR side is read from the page. 15 s or more: your delay. Under 15 s: 40 % (0.5 s becomes 0.2 s). Under 10 s: 20 % (0.1 s). 5 s or less: 4 % (0.02 s). Like a premove.
+* **Human-Like** aims at 70-80 % accuracy with no blunders: a slip costs at most 16 win-chance points and only where the position can take it, the next move after a real mistake is near the best, and the rating no longer makes the play dumber.
+* **Brilliant Mode:** plays a real Brilliant move (a sacrifice the engine still rates the best, in a position that is not already won) when there is one; same search time.
+* **X button** works in app browsers (it asks "Close?" on the button, no pop-up). **Avoid draws** never repeats a position when another good move exists. **Auto move** works while the helper window covers the board.
+* **Engines update themselves** (at most every 6 hours it checks `engines/manifest.json` and the npm registry), are saved in the browser's storage for good, and a new Stockfish that does not start is dropped again.
+* **iOS:** works in Safari with the Userscripts app, and in the Super Chess iPhone app (see ../docs/IOS-GUIDE.md).
+
 ## What is new in 2.6
 
 * **Block Square from 2.3 (the newer blocker).** "Block other squares" is OFF / On / Black again, and while moves are shown every square except the shown move squares is covered and cannot be touched (clicks, drags and touches). A piece dropped on a covered square goes back to where it came from and the cover stays however often you try; it is gone only when you play one of the shown moves, with OFF or with Alt+H. The cover stays while a piece is held (mouse, pen or finger), even when the page redraws the board. (Lichess ignores moves that a script sends, so there the piece may not go back by itself.)
