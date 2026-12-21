@@ -331,13 +331,13 @@ jobs:
             gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
           fi
           echo "Local model runtime in the 64-bit APK: $LOCAL"
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm64.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/SuperChess-arm64.apk"
           gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=armeabi-v7a
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
-          ls -la "$GITHUB_WORKSPACE"/ChessHelper-*.apk
-          echo "---- 64-bit APK"; unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm64.apk" | grep -E "lib/" || true
-          echo "---- 32-bit APK"; unzip -l "$GITHUB_WORKSPACE/ChessHelper-arm32.apk" | grep -E "lib/" || true
-          A64="$GITHUB_WORKSPACE/ChessHelper-arm64.apk"; A32="$GITHUB_WORKSPACE/ChessHelper-arm32.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/SuperChess-arm32.apk"
+          ls -la "$GITHUB_WORKSPACE"/SuperChess-*.apk
+          echo "---- 64-bit APK"; unzip -l "$GITHUB_WORKSPACE/SuperChess-arm64.apk" | grep -E "lib/" || true
+          echo "---- 32-bit APK"; unzip -l "$GITHUB_WORKSPACE/SuperChess-arm32.apk" | grep -E "lib/" || true
+          A64="$GITHUB_WORKSPACE/SuperChess-arm64.apk"; A32="$GITHUB_WORKSPACE/SuperChess-arm32.apk"
           unzip -l "$A64" | grep -q "lib/arm64-v8a/libstockfish_dp.so" || { echo "::error::fast Stockfish is missing from the 64-bit APK"; exit 1; }
           unzip -l "$A64" | grep -q "lib/arm64-v8a/libstockfish.so" || { echo "::error::Stockfish is missing from the 64-bit APK"; exit 1; }
           unzip -l "$A64" | grep -q "lib/armeabi-v7a/" && { echo "::error::32-bit files are inside the 64-bit APK"; exit 1; }
@@ -358,7 +358,7 @@ jobs:
           done
           # a structural check of every APK with the Android SDK's own tools (printed, never fatal)
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
-          for f in "$GITHUB_WORKSPACE"/ChessHelper-*.apk; do
+          for f in "$GITHUB_WORKSPACE"/SuperChess-*.apk; do
             echo "==== $(basename "$f")  ($(du -h "$f" | cut -f1))"
             "$BT/apksigner" verify --verbose "$f" 2>&1 | head -8 || true
             "$BT/aapt2" dump badging "$f" 2>&1 | grep -E "^package|sdkVersion|native-code" | head -4 || true
@@ -366,52 +366,29 @@ jobs:
           true
 
       - name: Add the website userscript as a text file (copy and paste it into Tampermonkey / Violentmonkey)
-        run: cp userscript/chess-helper.user.js ChessHelper-userscript.txt
+        run: cp userscript/chess-helper.user.js SuperChess-userscript.txt
 
       - name: Publish the APKs to Releases (easy download on your phone)
         if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-${{ github.run_number }}
-          name: Chess Helper APK ${{ github.run_number }}
+          name: Super Chess ${{ github.run_number }}
           body: |
-            **Website script 2.6 (Tampermonkey / Violentmonkey, no AI):** works on any chess website and shows the boxes and the arrow on the page's own board.
-            - Link (open it and press Install): https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js
-            - Or download **ChessHelper-userscript.txt** from this page, copy all of it and paste it into a new script.
-            - Edge on Android cannot run userscripts as far as we know: use Firefox for Android with Tampermonkey or Violentmonkey.
-            - What is new in 2.6:
-              - **Block Square from 2.3 (the newer blocker):** "Block other squares" is OFF / On / Black; while moves are shown only the shown move squares can be touched. A piece dropped on a covered square goes back and the cover stays until you play one of the shown moves (or turn it OFF / Alt+H).
-              - **Exact Auto move delay:** the delay you pick (0 / 0.1 / 0.2 / 0.3 / 0.5 / 1 / 1.5 / 2 / 3 s) is the exact time from the new position to the move — no random extra wait, so 0.3 s feels like 0.3 s.
-              - **Game Review restarts when the engine changes:** changing the review engine, max time or variations clears the old review and starts again with the new engine; **Unlimited** runs deep (depth 20 Lite / 22 full, 1-5 variations), cached per engine.
-              - **New simple features:** Turn sound, Show opening, Copy FEN, Copy PGN (each ON/OFF, explained in "How to use").
-              - **Copy report in Game Review (from 2.3):** copies a written summary of the review (result, accuracy, move counts, key moments).
-              - **T:N Troll Gambit:** 10,000 custom Troll Gambit lines — type T:number (1-10000, blank = auto) in the box under the Troll Gambit toggle to play that line; the top box shows T:N.
-            - Human-Like also works with the Aggressive engine, and there is an opt-in **Auto move** button (OFF at the start, asks first; use it only against the computer, for practice or analysis).
+            **Super Chess** (before: Chess Helper). Two modes: **Floating Window** (a board over any app) and **Website** (chess.com / lichess with the userscript inside).
 
-            **New: Chess Helper Browser** (button on the app's main screen): chess.com and lichess inside the app with the website helper built in, engines included (no download). Settings are kept per site. Use it only for practice, bots and analysis.
+            **Android:** `SuperChess-arm64.apk` (64-bit, almost every phone; choose this if unsure) or `SuperChess-arm32.apk` (old 32-bit phones). Same signing key as before: it installs over the old app and keeps your settings.
+            **Windows:** `SuperChess-Windows-portable.zip` (unzip, run SuperChess.exe) or `SuperChess-Setup.exe` (installer, when it could be built).
+            **iPhone / iPad:** `SuperChess.ipa` (unsigned: sign it yourself, guide: https://github.com/hhhhhahajnzannzj/chess-helper/blob/main/docs/IOS-GUIDE.md). It has the Website mode and an update button only.
+            **Userscript 2.9.2** (Tampermonkey / Violentmonkey / Userscripts on iOS): https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js  or the file `SuperChess-userscript.txt` (copy it into a new script).
 
-            Android app: this build also fixes the "Chess Helper isn't responding" crash while the AI reads the screen.
+            New in this build: Auto move works while the helper window covers the board; the X button works in app browsers; Avoid draws no longer repeats a position when it can play on; Smart Clock shortens the Auto move delay as your clock runs down (with 0.5 s: under 15 s 0.2 s, under 10 s 0.1 s, 5 s or less 0.02 s); Human-Like aims at 70-80 % accuracy without blunders; Brilliant Mode; the userscript updates its engines itself and keeps them for good; new orange and black look and icon. Removed from the apps: the in-app board, AI helper, Local Model, Copy diagnostics.
 
-            Pick the file for your phone:
-            - **ChessHelper-arm64.apk** - phones with a 64-bit processor (almost every phone made since 2017). Choose this one if unsure.
-            - **ChessHelper-arm32.apk** - older or low-end phones, or phones running 32-bit Android.
-
-            For Windows PCs (64-bit):
-            - **ChessHelper-Windows-portable.zip** - unzip it and run ChessHelper.exe (nothing to install, Java is inside).
-            - **ChessHelper-Setup.exe** - the same app as a normal installer (only there when the installer could be built).
-
-            Engines in every package: the official, unmodified Stockfish 19 (Normal) and Patricia 5.1 (MIT license, by Adam Kulju; Aggressive). The 64-bit APK also carries the optional Reckless engine for the Engine Agent when it could be built.
-
-            It is a practice helper, not a promise of a win. Using an engine against people is cheating.
-
-            "App not installed as package appears to be invalid": the file is complete and signed, so the phone's installer refused it. Download it again (a cut-off download is invalid too), keep a few GB free, allow "Install unknown apps" for your browser/file manager, and uninstall an older Chess Helper first.
-            If Android says the app cannot be installed because of the processor type, take the other file.
-            If it says the app conflicts with an existing one, uninstall the old Chess Helper first.
-            Every build uses ONE signing key, so later builds install over this one and keep your settings. The app can check for a newer build itself (once a day, can be turned off; it only opens this page).
+            Engines: the official Stockfish 19 and Patricia 5.1 (MIT). A practice helper, not a promise of a win. Engine help against people is cheating and chess sites close accounts for it: use it for bots, practice and analysis.
           files: |
-            ChessHelper-arm64.apk
-            ChessHelper-arm32.apk
-            ChessHelper-userscript.txt
+            SuperChess-arm64.apk
+            SuperChess-arm32.apk
+            SuperChess-userscript.txt
 
   windows:
     needs: build
@@ -440,23 +417,23 @@ jobs:
           mkdir -p input/engines
           cp pack/engines/* input/engines/ 2>/dev/null || echo "no Windows Stockfish: the app will use its built-in engine"
           ls -la input input/engines
-          # a portable folder with its own Java inside: unzip it and run ChessHelper.exe
-          jpackage --type app-image --name ChessHelper --input input --main-jar chesshelper.jar \
+          # a portable folder with its own Java inside: unzip it and run SuperChess.exe
+          jpackage --type app-image --name SuperChess --input input --main-jar chesshelper.jar \
             --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest out --java-options "-Xmx768m"
-          ls -la out/ChessHelper out/ChessHelper/app
-          powershell -NoProfile -Command "Compress-Archive -Path out/ChessHelper -DestinationPath ChessHelper-Windows-portable.zip"
-          ls -la ChessHelper-Windows-portable.zip
+          ls -la out/SuperChess out/SuperChess/app
+          powershell -NoProfile -Command "Compress-Archive -Path out/SuperChess -DestinationPath SuperChess-Windows-portable.zip"
+          ls -la SuperChess-Windows-portable.zip
 
       - name: Build the Windows installer (optional)
         continue-on-error: true
         shell: bash
         run: |
           set -e
-          jpackage --type exe --name ChessHelper-Setup --app-version 1.0 --input input --main-jar chesshelper.jar \
+          jpackage --type exe --name SuperChess-Setup --app-version 1.0 --input input --main-jar chesshelper.jar \
             --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
             --win-menu --win-shortcut --win-dir-chooser
           ls -la installer
-          mv installer/*.exe ChessHelper-Setup.exe
+          mv installer/*.exe SuperChess-Setup.exe
 
       - name: Add the Windows files to the release
         if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
@@ -464,5 +441,46 @@ jobs:
         with:
           tag_name: apk-${{ github.run_number }}
           files: |
-            ChessHelper-Windows-portable.zip
-            ChessHelper-Setup.exe
+            SuperChess-Windows-portable.zip
+            SuperChess-Setup.exe
+
+  ios:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the unsigned IPA (WKWebView app, no Xcode project needed)
+        shell: bash
+        run: |
+          set -e
+          APP="build/SuperChess.app"
+          mkdir -p "$APP/engines"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos swiftc -O -parse-as-library -target arm64-apple-ios14.0 -sdk "$SDK" \
+            ios/Sources/*.swift -o "$APP/SuperChess"
+          sed "s/BUILD_NUMBER/${{ github.run_number }}/" ios/Info.plist > "$APP/Info.plist"
+          cp ios/icons/AppIcon60x60@2x.png ios/icons/AppIcon60x60@3x.png "$APP/"
+          cp "ios/icons/AppIcon76x76@2x~ipad.png" "$APP/"
+          cp userscript/chess-helper.user.js "$APP/"
+          cp userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm "$APP/engines/"
+          printf 'APPL????' > "$APP/PkgInfo"
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry SuperChess.ipa Payload
+          ls -la SuperChess.ipa
+          unzip -l SuperChess.ipa | grep -E "SuperChess$|Info.plist|chess-helper.user.js|stockfish" 
+          unzip -p SuperChess.ipa Payload/SuperChess.app/chess-helper.user.js | grep -q "Smart Clock" || { echo "::error::the userscript is missing in the IPA"; exit 1; }
+          cp SuperChess.ipa "$GITHUB_WORKSPACE/SuperChess.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: SuperChess.ipa
+          retention-days: 3
+
+      - name: Add the IPA to the release
+        if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          files: SuperChess.ipa
