@@ -229,7 +229,7 @@ jobs:
           mv desk-pack/src/core desk-pack/src/com/chesshelper/overlay/core
           [ -f app-start/index.html ] || echo "::error::app-start/index.html missing; workspace: $(ls | tr '\n' ' ')"
           mkdir -p desk-pack/src/com/chesshelper/desktop
-          cp app-start/index.html desk-pack/src/com/chesshelper/desktop/index.html || echo "::error::cp failed; desk-pack: $(find desk-pack -maxdepth 5 -type d | tr '\n' ' ')"
+          cp -f app-start/index.html desk-pack/src/com/chesshelper/desktop/index.html || echo "::error::cp failed; desk-pack: $(find desk-pack -maxdepth 5 -type d | tr '\n' ' ')"
           find desk-pack/src -name '*.java' | head -30
           ls -la desk-pack/engines
 
@@ -248,7 +248,7 @@ jobs:
           cp userscript/chess-helper.user.js userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm userscript/engines/patricia-5.1.wasm "$A/"
           ls -la "$A"
           mkdir -p "$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/start"
-          cp app-start/index.html "$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/start/index.html"
+          cp -f app-start/index.html "$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/start/index.html"
 
       - name: Accept Android SDK licences
         shell: bash
@@ -416,7 +416,7 @@ jobs:
           cp ios/icons/AppIcon60x60@2x.png ios/icons/AppIcon60x60@3x.png "$APP/"
           cp "ios/icons/AppIcon76x76@2x~ipad.png" "$APP/"
           cp userscript/chess-helper.user.js "$APP/"
-          mkdir -p "$APP/start" && cp app-start/index.html "$APP/start/"
+          mkdir -p "$APP/start" && cp -f app-start/index.html "$APP/start/"
           cp userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm "$APP/engines/"
           printf 'APPL????' > "$APP/PkgInfo"
           mkdir -p Payload && cp -R "$APP" Payload/
