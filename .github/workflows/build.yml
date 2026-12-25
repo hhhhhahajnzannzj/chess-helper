@@ -91,44 +91,6 @@ jobs:
           fi
           echo "Stockfish source check: unmodified official sf_19"
 
-      - name: Second engine for the Engine Agent (Reckless, optional - the APK is built without it if this fails)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -e
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
-          git clone --depth 1 https://github.com/codedeliveryservice/Reckless.git
-          cd Reckless
-          git log -1 --format='Reckless commit %h %cd'
-          # 1. a normal build for this computer, only to check that it speaks UCI the way the app expects
-          RUSTFLAGS="-C target-cpu=native" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            cargo build --release --no-default-features --bin reckless
-          ls -la networks/ target/release/reckless
-          (printf 'uci\nsetoption name Threads value 1\nsetoption name Hash value 16\nsetoption name MultiPV value 3\nisready\nposition startpos\ngo movetime 1500\n'; sleep 3; \
-           printf 'position fen r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\ngo movetime 400 searchmoves f1b5\n'; sleep 1.5; printf 'quit\n') \
-            | ./target/release/reckless > ../reckless_uci.txt || true
-          grep -E "^id name|^uciok|^readyok" ../reckless_uci.txt || true
-          echo "info lines with multipv: $(grep -c 'multipv' ../reckless_uci.txt)"
-          grep -E "^bestmove" ../reckless_uci.txt
-          grep -q "multipv 3" ../reckless_uci.txt || { echo "::error::Reckless did not report 3 lines"; exit 1; }
-          # 2. the build for 64-bit phones with the dot-product instructions
-          rustup target add aarch64-linux-android
-          export CC_aarch64_linux_android="$BIN/aarch64-linux-android26-clang"
-          export AR_aarch64_linux_android="$BIN/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
-          RUSTFLAGS="-C target-feature=+dotprod" cargo build --release --no-default-features --bin reckless --target aarch64-linux-android
-          OUT=target/aarch64-linux-android/release/reckless
-          "$BIN/llvm-strip" "$OUT"
-          file "$OUT"
-          ls -la "$OUT"
-          SIZE=$(stat -c%s "$OUT")
-          if [ "$SIZE" -gt 140000000 ]; then echo "::warning::Reckless is $SIZE bytes - too big for the APK, leaving it out"; exit 0; fi
-          mkdir -p "$PROJ/app/src/main/jniLibs/arm64-v8a"
-          cp "$OUT" "$PROJ/app/src/main/jniLibs/arm64-v8a/libengdp_reckless.so"
-          ls -la "$PROJ/app/src/main/jniLibs/arm64-v8a"
-
       - name: Patricia 5.1 for the Aggressive switch (attacking engine, MIT license, small - goes into EVERY APK; optional)
         continue-on-error: true
         shell: bash
@@ -265,6 +227,7 @@ jobs:
           cp -r "$PROJ/desktop/src/com" desk-pack/src/
           mkdir -p desk-pack/src/com/chesshelper/overlay
           mv desk-pack/src/core desk-pack/src/com/chesshelper/overlay/core
+          cp app-start/index.html desk-pack/src/com/chesshelper/desktop/index.html
           find desk-pack/src -name '*.java' | head -30
           ls -la desk-pack/engines
 
@@ -282,6 +245,8 @@ jobs:
           mkdir -p "$A"
           cp userscript/chess-helper.user.js userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm userscript/engines/patricia-5.1.wasm "$A/"
           ls -la "$A"
+          mkdir -p "$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/start"
+          cp app-start/index.html "$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}/app/src/main/assets/start/index.html"
 
       - name: Accept Android SDK licences
         shell: bash
@@ -306,27 +271,11 @@ jobs:
                 sleep 60
                 continue
               fi
+              grep -E "error:|error |FAILED|What went wrong" "$log" | head -25 | while IFS= read -r l; do echo "::error::${l:0:300}"; done
               return 1
             done
           }
-          # The on-phone vision runtime (llama.cpp, a pinned release) is optional: try it for the 64-bit APK; when its native build
-          # fails, build the same APK without it (the app then says "the local model is not in this build"). Nothing else changes.
           LOCAL=no
-          if git clone --depth 1 --branch b13156 https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp" > /dev/null 2>&1; then
-            rm -rf "$RUNNER_TEMP/llama.cpp/.git"              # a plain source copy: no git data that the build could keep touching
-            if gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a -PllamaDir="$RUNNER_TEMP/llama.cpp" > "$RUNNER_TEMP/native.log" 2>&1; then
-              LOCAL=yes
-            else
-              echo "::warning title=Local model runtime::The on-phone model runtime failed to build, so the 64-bit APK is built without it. Last lines:"
-              grep -n -E "CMake Error|error:|error |FAILED:|undefined reference|ld: |fatal" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
-              echo "---- first 70 lines before the first ninja error"; N=$(grep -n "still dirty" "$RUNNER_TEMP/native.log" | head -1 | cut -d: -f1 || true); if [ -n "$N" ]; then sed -n "$((N>70?N-70:1)),${N}p" "$RUNNER_TEMP/native.log" | cut -c1-300; fi
-              echo "---- what went wrong (gradle)"; grep -n -A8 -E "What went wrong|Execution failed|Could not |OutOfMemory|Daemon|BUILD FAILED" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -60 || true
-              echo "---- end of the native build output"; grep -n -B2 -A12 "FAILED:" "$RUNNER_TEMP/native.log" | cut -c1-400 | head -80 || true
-              echo "---- last 40 lines"; tail -40 "$RUNNER_TEMP/native.log" | cut -c1-300 || true
-            fi
-          else
-            echo "::warning title=Local model runtime::llama.cpp could not be downloaded, so the 64-bit APK is built without the on-phone model runtime."
-          fi
           if [ "$LOCAL" = no ]; then
             gw assembleDebug --no-daemon --stacktrace -PbuildNumber=${{ github.run_number }} -PabiTarget=arm64-v8a
           fi
@@ -382,7 +331,7 @@ jobs:
             **iPhone / iPad:** `SuperChess.ipa` (unsigned: sign it yourself, guide: https://github.com/hhhhhahajnzannzj/chess-helper/blob/main/docs/IOS-GUIDE.md). It has the Website mode and an update button only.
             **Userscript 2.9.2** (Tampermonkey / Violentmonkey / Userscripts on iOS): https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js  or the file `SuperChess-userscript.txt` (copy it into a new script).
 
-            New in this build: Auto move works while the helper window covers the board; the X button works in app browsers; Avoid draws no longer repeats a position when it can play on; Smart Clock shortens the Auto move delay as your clock runs down (with 0.5 s: under 15 s 0.2 s, under 10 s 0.1 s, 5 s or less 0.02 s); Human-Like aims at 70-80 % accuracy without blunders; Brilliant Mode; the userscript updates its engines itself and keeps them for good; new orange and black look and icon. Removed from the apps: the in-app board, AI helper, Local Model, Copy diagnostics.
+            New in this build: a start page (the same HTML in the APK, the IPA and the EXE), a Streamer switch (you see the window, screen recordings do not), and in the Android app the Floating Window is now the userscript itself in a floating window (the tap-the-moves board is gone). Earlier: Auto move works while the helper window covers the board; the X button works in app browsers; Avoid draws no longer repeats a position when it can play on; Smart Clock shortens the Auto move delay as your clock runs down (with 0.5 s: under 15 s 0.2 s, under 10 s 0.1 s, 5 s or less 0.02 s); Human-Like aims at 70-80 % accuracy without blunders; Brilliant Mode; the userscript updates its engines itself and keeps them for good; new orange and black look and icon. Removed from the apps: the in-app board, AI helper, Local Model, Copy diagnostics, the tutorial.
 
             Engines: the official Stockfish 19 and Patricia 5.1 (MIT). A practice helper, not a promise of a win. Engine help against people is cheating and chess sites close accounts for it: use it for bots, practice and analysis.
           files: |
@@ -409,10 +358,12 @@ jobs:
         run: |
           set -e
           mkdir -p classes input
-          javac -encoding UTF-8 -d classes $(find pack/src -name '*.java')
+          # JNA (one jar) lets the PC app call SetWindowDisplayAffinity for Streamer mode
+          curl -fL --retry 3 -o input/jna.jar https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.14.0/jna-5.14.0.jar
+          javac -encoding UTF-8 -cp input/jna.jar -d classes $(find pack/src -name '*.java')
           # pictures of the app (logo, tutorial) go into the jar too
-          (cd pack/src && find com -type f \( -name '*.png' -o -name '*.ico' \) -exec cp --parents {} ../../classes/ \;)
-          printf 'Main-Class: com.chesshelper.desktop.DesktopApp\n' > manifest.txt
+          (cd pack/src && find com -type f \( -name '*.png' -o -name '*.ico' -o -name '*.html' \) -exec cp --parents {} ../../classes/ \;)
+          printf 'Main-Class: com.chesshelper.desktop.DesktopApp\nClass-Path: jna.jar\n' > manifest.txt
           jar cfm input/chesshelper.jar manifest.txt -C classes .
           mkdir -p input/engines
           cp pack/engines/* input/engines/ 2>/dev/null || echo "no Windows Stockfish: the app will use its built-in engine"
@@ -463,12 +414,14 @@ jobs:
           cp ios/icons/AppIcon60x60@2x.png ios/icons/AppIcon60x60@3x.png "$APP/"
           cp "ios/icons/AppIcon76x76@2x~ipad.png" "$APP/"
           cp userscript/chess-helper.user.js "$APP/"
+          mkdir -p "$APP/start" && cp app-start/index.html "$APP/start/"
           cp userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm "$APP/engines/"
           printf 'APPL????' > "$APP/PkgInfo"
           mkdir -p Payload && cp -R "$APP" Payload/
           zip -qry SuperChess.ipa Payload
           ls -la SuperChess.ipa
           unzip -l SuperChess.ipa | grep -E "SuperChess$|Info.plist|chess-helper.user.js|stockfish" 
+          unzip -l SuperChess.ipa | grep -q "SuperChess.app/start/index.html" || { echo "::error::the start page is missing in the IPA"; exit 1; }
           unzip -p SuperChess.ipa Payload/SuperChess.app/chess-helper.user.js | grep -q "Smart Clock" || { echo "::error::the userscript is missing in the IPA"; exit 1; }
 
       - uses: actions/upload-artifact@v4

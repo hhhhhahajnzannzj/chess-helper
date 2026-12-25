@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>SuperChess</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;background:#000;color:#fff;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    user-select:none;-webkit-user-select:none;touch-action:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  main{position:fixed;inset:0;display:grid;place-content:center;text-align:center;pointer-events:none;transition:opacity .5s,transform .9s}
+  main.go{opacity:0;transform:scale(1.6)}
+  .knight{font:clamp(56px,17vmin,170px)/1 serif;animation:float 3s ease-in-out infinite;
+    text-shadow:0 0 .1em #fff,0 0 .35em #fff,0 0 .8em rgba(255,255,255,.6)}
+  h1{font-size:clamp(20px,6.5vmin,68px);font-weight:800;letter-spacing:.05em;padding:0 .2em;
+    background:linear-gradient(110deg,#fff 40%,#666 50%,#fff 60%) 0 0/250% 100%;
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+    filter:drop-shadow(0 0 6px #fff) drop-shadow(0 0 18px rgba(255,255,255,.6));
+    animation:shine 3s linear infinite}
+  button{position:fixed;left:50%;transform:translateX(-50%);
+    bottom:calc(env(safe-area-inset-bottom,0px) + 4vmin);
+    min-height:44px;padding:0 3em;border-radius:99px;cursor:pointer;
+    border:2px solid #fff;background:#000;color:#fff;letter-spacing:.12em;
+    font:700 clamp(15px,2.8vmin,22px) system-ui,sans-serif;animation:pulse 1.8s ease-in-out infinite;
+    box-shadow:0 0 12px rgba(255,255,255,.6),inset 0 0 10px rgba(255,255,255,.25)}
+  button:active{background:#fff;color:#000}
+  @keyframes float{50%{transform:translateY(-.08em)}}
+  @keyframes shine{from{background-position:167% 0}to{background-position:0 0}}
+  @keyframes pulse{50%{box-shadow:0 0 34px #fff,inset 0 0 18px rgba(255,255,255,.5)}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<canvas id="fx"></canvas>
+<main>
+  <div class="knight">♞</div>
+  <h1>SuperChess</h1>
+</main>
+<button id="start">Start</button>
+<script>
+const GAME_URL = 'superchess://start'; // the app opens its main screen when it sees this address
+
+const c = document.getElementById('fx');
+const x = c.getContext('2d');
+const home = document.querySelector('main');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const TAU = Math.PI * 2;
+const white = a => `rgba(255,255,255,${a})`;
+
+const dot = document.createElement('canvas');
+dot.width = dot.height = 64;
+const d = dot.getContext('2d');
+const g = d.createRadialGradient(32, 32, 0, 32, 32, 32);
+g.addColorStop(0, white(1));
+g.addColorStop(.15, white(.8));
+g.addColorStop(.4, white(.15));
+g.addColorStop(1, white(0));
+d.fillStyle = g;
+d.fillRect(0, 0, 64, 64);
+
+let W, H, M, stars = [], ripples = [], meteor = null;
+let last = 0, t = 0, launch = -1;
+
+function glow(cx, cy, size, alpha) {
+  x.globalAlpha = alpha;
+  x.drawImage(dot, cx - size / 2, cy - size / 2, size, size);
+  x.globalAlpha = 1;
+}
+function line(width, alpha) {
+  x.lineWidth = width;
+  x.strokeStyle = white(alpha);
+  x.stroke();
+}
+function arc(cx, cy, r, from, len, width) {
+  x.beginPath();
+  x.arc(cx, cy, r, from, from + len);
+  line(width * 9, .04);
+  line(width * 4, .12);
+  line(width, .9);
+  glow(cx + Math.cos(from + len) * r, cy + Math.sin(from + len) * r, width * 16, 1);
+}
+
+// Moving 3D chessboard floor
+function floor() {
+  const hor = H * .64, fh = H - hor, tile = M * .25, off = (t * .7) % 2;
+  for (let k = 0; k < 14; k++) {
+    const near = Math.max(1, k + 1 - off), far = k + 2 - off;
+    if (far <= 1) continue;
+    const n = Math.ceil(W / 2 * far / tile) + 1;
+    const y1 = hor + fh / near, y2 = hor + fh / far;
+    x.beginPath();
+    for (let i = -n; i < n; i++) {
+      if ((i + k) & 1) continue;
+      x.moveTo(W / 2 + i * tile / near, y1);
+      x.lineTo(W / 2 + (i + 1) * tile / near, y1);
+      x.lineTo(W / 2 + (i + 1) * tile / far, y2);
+      x.lineTo(W / 2 + i * tile / far, y2);
+    }
+    x.fillStyle = white(Math.max(0, .22 * (1 - near / 15)));
+    x.fill();
+  }
+  x.globalAlpha = .4;
+  x.drawImage(dot, -W * .25, hor + fh / 15 - M * .05, W * 1.5, M * .1);
+  x.globalAlpha = 1;
+}
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; M = Math.min(W, H);
+  c.width = W * dpr; c.height = H * dpr;
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  stars = Array.from({ length: Math.min(160, Math.round(W * H / 7000)) }, () => ({
+    x: Math.random() * W, y: Math.random() * H,
+    z: Math.random() * .8 + .2, p: Math.random() * TAU
+  }));
+}
+
+function frame(now) {
+  const real = Math.min((now - last) / 1000, .05);
+  const dt = calm ? real * .2 : real;
+  last = now; t += dt;
+
+  x.globalCompositeOperation = 'source-over';
+  x.fillStyle = '#000';
+  x.fillRect(0, 0, W, H);
+  x.globalCompositeOperation = 'lighter';
+
+  const cx = W / 2, cy = H / 2;
+  const R = M * .27 * (1 + Math.sin(t * 1.6) * .03);
+
+  floor();
+  for (const s of stars) {
+    s.y -= s.z * 16 * dt;
+    if (s.y < -10) { s.y = H + 10; s.x = Math.random() * W; }
+    const a = .35 + .65 * Math.abs(Math.sin(t * s.z * 2 + s.p));
+    glow(s.x, s.y, 3 + s.z * 9, a * s.z);
+  }
+
+  glow(cx, cy, R * 4.6, .13 + Math.sin(t * 1.6) * .03);
+  for (const side of [0, Math.PI]) {
+    arc(cx, cy, R, t * .7 + side, 2.2, 2);
+    arc(cx, cy, R * 1.18, -t * .45 + side, 1.2, 1);
+  }
+
+  // Orbiting chess pieces with light trails
+  x.font = `${M * .075}px serif`;
+  x.textAlign = 'center';
+  x.textBaseline = 'middle';
+  ['♜', '♝', '♛', '♚'].forEach((piece, i) => {
+    const a = t * .5 + i * TAU / 4, r = R * 1.38;
+    for (let k = 3; k < 12; k++)
+      glow(cx + Math.cos(a - k * .04) * r, cy + Math.sin(a - k * .04) * r, M * .025, 1 - k / 12);
+    const ox = cx + Math.cos(a) * r, oy = cy + Math.sin(a) * r;
+    glow(ox, oy, M * .16, .35);
+    x.fillStyle = white(.95);
+    x.fillText(piece, ox, oy);
+  });
+
+  ripples = ripples.filter(r => (r.age += real) < 1.2);
+  for (const r of ripples) {
+    const k = r.age / 1.2;
+    x.beginPath();
+    x.arc(r.x, r.y, k * M * .45, 0, TAU);
+    line(6 * (1 - k) + .5, 1 - k);
+    glow(r.x, r.y, M * .35 * (1 - k), 1 - k);
+  }
+
+  if (!meteor && !calm && Math.random() < dt * .4)
+    meteor = { x: Math.random() * W * .7, y: Math.random() * H * .3, age: 0 };
+  if (meteor) {
+    meteor.age += dt;
+    const k = Math.min(meteor.age / .9, 1);
+    const hx = meteor.x + k * M * .7, hy = meteor.y + k * M * .3;
+    x.beginPath();
+    x.moveTo(hx, hy);
+    x.lineTo(hx - M * .18, hy - M * .077);
+    line(2, (1 - k) * .7);
+    glow(hx, hy, 20, 1 - k);
+    if (k === 1) meteor = null;
+  }
+
+  // Launch: warp speed, flash, then open the game
+  if (launch >= 0) {
+    launch += real / (calm ? .3 : 1.3);
+    const k = Math.min(launch, 1);
+    if (!calm) {
+      x.beginPath();
+      for (let i = 0; i < 120; i++) {
+        const a = i * 2.4, r1 = ((i * .137 + k * k * 2.5) % 1) * Math.hypot(W, H) * .6;
+        const r2 = r1 * (1 + k * .6);
+        x.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+        x.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+      }
+      line(1 + k * 2, k);
+      glow(cx, cy, M * k * k * 5, k);
+    }
+    if (k > .8) {
+      const v = calm ? 0 : Math.round(255 * (1 - k) * 5);
+      x.globalCompositeOperation = 'source-over';
+      x.fillStyle = `rgb(${v},${v},${v})`;
+      x.fillRect(0, 0, W, H);
+    }
+    if (k === 1) { location.href = GAME_URL; return; }
+  }
+  requestAnimationFrame(frame);
+}
+
+addEventListener('resize', resize);
+addEventListener('pointerdown', e => ripples.push({ x: e.clientX, y: e.clientY, age: 0 }));
+addEventListener('pageshow', e => { if (e.persisted) location.reload(); }); // after Back
+document.getElementById('start').onclick = e => {
+  if (launch >= 0) return;
+  launch = 0;
+  home.classList.add('go');
+  e.currentTarget.style.display = 'none';
+};
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

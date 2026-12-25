@@ -142,3 +142,9 @@ cannot make you blunder; the price is that you play a little less than the most 
 * "Copy diagnostics" copies a plain-text report to the clipboard for support (phone model, Android version, the CPU types it can run, whether "Display over other apps" is on, which engine files are in the app and which engines started, the cooling state and the saved switches/window position). It holds no account, no location and no game moves (`saved_moves` is left out). When a fan says "the board is gone", ask for this text: it shows at once if the permission is off, the engine files are missing or the window position is off-screen.
 * The window can no longer be dragged out of reach, it follows the phone when it is turned, and the "–" button shows ▢ while the board is hidden.
 * Every build uses one fixed signing key (`app/chesshelper.keystore`, the password is in `app/build.gradle`). Anyone can read it, which is fine for a sideloaded practice app but it means these builds are not protected against a look-alike update: only install updates from your own GitHub release page. Builds from before this one used a different key and must be uninstalled once.
+
+---
+## What changed (Super Chess 3)
+- **Start page:** the APK, the IPA and the EXE open `app-start/index.html` first; its Start button opens the app.
+- **Streamer mode:** one switch in each app. You see the window; screen recordings and screenshots do not (Android: secure window, Windows: display affinity, iPhone: secure layer).
+- **Android Floating Window:** now the Super Chess userscript itself in a floating window (Auto move, analysis, auto settings, openings, Human-Like...). The tap-the-moves board and the AI reader are removed.
