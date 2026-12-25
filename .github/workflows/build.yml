@@ -221,14 +221,15 @@ jobs:
         shell: bash
         run: |
           set -e
-          trap 'echo "::error::collect step: line $LINENO failed: $BASH_COMMAND (cwd $PWD)"; ls -la . app-start desk-pack/src/com/chesshelper 2>&1 | head -40 | while IFS= read -r l; do echo "::error::$l"; done' ERR
           PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
           mkdir -p desk-pack/src desk-pack/engines
           cp -r "$PROJ/app/src/main/java/com/chesshelper/overlay/core" desk-pack/src/core
           cp -r "$PROJ/desktop/src/com" desk-pack/src/
           mkdir -p desk-pack/src/com/chesshelper/overlay
           mv desk-pack/src/core desk-pack/src/com/chesshelper/overlay/core
-          cp app-start/index.html desk-pack/src/com/chesshelper/desktop/index.html
+          [ -f app-start/index.html ] || echo "::error::app-start/index.html missing; workspace: $(ls | tr '\n' ' ')"
+          mkdir -p desk-pack/src/com/chesshelper/desktop
+          cp app-start/index.html desk-pack/src/com/chesshelper/desktop/index.html || echo "::error::cp failed; desk-pack: $(find desk-pack -maxdepth 5 -type d | tr '\n' ' ')"
           find desk-pack/src -name '*.java' | head -30
           ls -la desk-pack/engines
 
