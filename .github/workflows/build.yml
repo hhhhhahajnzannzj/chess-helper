@@ -221,6 +221,7 @@ jobs:
         shell: bash
         run: |
           set -e
+          trap 'echo "::error::collect step: line $LINENO failed: $BASH_COMMAND (cwd $PWD)"; ls -la . app-start desk-pack/src/com/chesshelper 2>&1 | head -40 | while IFS= read -r l; do echo "::error::$l"; done' ERR
           PROJ="$GITHUB_WORKSPACE/${{ steps.proj.outputs.dir }}"
           mkdir -p desk-pack/src desk-pack/engines
           cp -r "$PROJ/app/src/main/java/com/chesshelper/overlay/core" desk-pack/src/core
