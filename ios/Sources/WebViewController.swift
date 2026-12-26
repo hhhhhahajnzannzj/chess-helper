@@ -13,10 +13,6 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
     private var engine: EngineHost!
     private let status = UILabel()
     private var bar: UIStackView!
-    private var streamButton: UIButton!
-    private let secureField = UITextField()
-    private var streamerOn = UserDefaults.standard.bool(forKey: "streamer")
-    private weak var webOriginalSuper: CALayer?
 
     /// The window.ChessHelperNative interface of the Android app, here backed by the hidden engine page.
     private static let prelude = """
@@ -70,13 +66,11 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         engine = EngineHost(container: view)
         engine.onLines = { [weak self] batch in self?.deliver(batch) }
 
-        streamButton = makeButton("", #selector(toggleStreamer))
         bar = UIStackView(arrangedSubviews: [
             makeButton("chess.com", #selector(openChessCom)),
             makeButton("lichess", #selector(openLichess)),
             makeButton("Reload", #selector(reload)),
-            makeButton("Update", #selector(update)),
-            streamButton
+            makeButton("Update", #selector(update))
         ])
         bar.axis = .horizontal
         bar.distribution = .fillEqually
@@ -106,7 +100,6 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             web.trailingAnchor.constraint(equalTo: g.trailingAnchor),
             web.bottomAnchor.constraint(equalTo: g.bottomAnchor)
         ])
-        paintStreamer()
         showStart()
     }
 
@@ -137,33 +130,6 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             return
         }
         decisionHandler(.allow)
-    }
-
-    // MARK: streamer mode (you see the web view, screen recordings and screenshots do not)
-
-    @objc private func toggleStreamer() {
-        streamerOn.toggle()
-        UserDefaults.standard.set(streamerOn, forKey: "streamer")
-        paintStreamer()
-    }
-
-    /// Puts the web view's layer inside a secure text field's layer: iOS leaves such layers out of recordings, AirPlay mirroring and screenshots.
-    private func paintStreamer() {
-        streamButton.setTitle(streamerOn ? "Stream ON" : "Stream OFF", for: .normal)
-        if streamerOn {
-            guard secureField.superview == nil else { return }
-            secureField.isSecureTextEntry = true
-            secureField.isUserInteractionEnabled = false
-            secureField.frame = view.bounds
-            secureField.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.addSubview(secureField)
-            webOriginalSuper = web.layer.superlayer
-            secureField.layer.sublayers?.first?.addSublayer(web.layer)
-        } else if secureField.superview != nil {
-            web.layer.removeFromSuperlayer()
-            webOriginalSuper?.addSublayer(web.layer)
-            secureField.removeFromSuperview()
-        }
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { return .lightContent }

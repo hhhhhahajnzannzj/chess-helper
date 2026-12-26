@@ -333,7 +333,7 @@ jobs:
             **iPhone / iPad:** `SuperChess.ipa` (unsigned: sign it yourself, guide: https://github.com/hhhhhahajnzannzj/chess-helper/blob/main/docs/IOS-GUIDE.md). It has the Website mode and an update button only.
             **Userscript 2.9.2** (Tampermonkey / Violentmonkey / Userscripts on iOS): https://raw.githubusercontent.com/hhhhhahajnzannzj/chess-helper/main/userscript/chess-helper.user.js  or the file `SuperChess-userscript.txt` (copy it into a new script).
 
-            New in this build: a start page (the same HTML in the APK, the IPA and the EXE), a Streamer switch (you see the window, screen recordings do not), and in the Android app the Floating Window is now the userscript itself in a floating window (the tap-the-moves board is gone). Earlier: Auto move works while the helper window covers the board; the X button works in app browsers; Avoid draws no longer repeats a position when it can play on; Smart Clock shortens the Auto move delay as your clock runs down (with 0.5 s: under 15 s 0.2 s, under 10 s 0.1 s, 5 s or less 0.02 s); Human-Like aims at 70-80 % accuracy without blunders; Brilliant Mode; the userscript updates its engines itself and keeps them for good; new orange and black look and icon. Removed from the apps: the in-app board, AI helper, Local Model, Copy diagnostics, the tutorial.
+            New in this build: a start page (the same HTML in the APK, the IPA and the EXE), and in the Android app the Floating Window is now the userscript itself in a floating window (the tap-the-moves board is gone). Earlier: Auto move works while the helper window covers the board; the X button works in app browsers; Avoid draws no longer repeats a position when it can play on; Smart Clock shortens the Auto move delay as your clock runs down (with 0.5 s: under 15 s 0.2 s, under 10 s 0.1 s, 5 s or less 0.02 s); Human-Like aims at 70-80 % accuracy without blunders; Brilliant Mode; the userscript updates its engines itself and keeps them for good; new orange and black look and icon. Removed from the apps: the in-app board, AI helper, Local Model, Copy diagnostics, the tutorial.
 
             Engines: the official Stockfish 19 and Patricia 5.1 (MIT). A practice helper, not a promise of a win. Engine help against people is cheating and chess sites close accounts for it: use it for bots, practice and analysis.
           files: |
@@ -360,12 +360,10 @@ jobs:
         run: |
           set -e
           mkdir -p classes input
-          # JNA (one jar) lets the PC app call SetWindowDisplayAffinity for Streamer mode
-          curl -fL --retry 3 -o input/jna.jar https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.14.0/jna-5.14.0.jar
-          javac -encoding UTF-8 -cp input/jna.jar -d classes $(find pack/src -name '*.java')
+          javac -encoding UTF-8 -d classes $(find pack/src -name '*.java')
           # pictures of the app (logo, tutorial) go into the jar too
           (cd pack/src && find com -type f \( -name '*.png' -o -name '*.ico' -o -name '*.html' \) -exec cp --parents {} ../../classes/ \;)
-          printf 'Main-Class: com.chesshelper.desktop.DesktopApp\nClass-Path: jna.jar\n' > manifest.txt
+          printf 'Main-Class: com.chesshelper.desktop.DesktopApp\n' > manifest.txt
           jar cfm input/chesshelper.jar manifest.txt -C classes .
           mkdir -p input/engines
           cp pack/engines/* input/engines/ 2>/dev/null || echo "no Windows Stockfish: the app will use its built-in engine"
@@ -382,11 +380,14 @@ jobs:
         shell: bash
         run: |
           set -e
-          jpackage --type exe --name SuperChess-Setup --app-version 1.0 --input input --main-jar chesshelper.jar \
+          # Same product name and upgrade id every time, a new version number every build: Windows upgrades the installed copy instead of
+          # failing with "another version is installed". Per-user install: no administrator prompt (that prompt could hide behind other windows).
+          jpackage --type exe --name SuperChess --app-version "1.0.${{ github.run_number }}" --input input --main-jar chesshelper.jar \
             --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
-            --win-menu --win-shortcut --win-dir-chooser
+            --vendor "SuperChess" --description "SuperChess chess helper for Windows 10 and 11" --copyright "SuperChess" \
+            --win-upgrade-uuid 6f0b1c6e-3d1a-4f4e-9d7a-5c3c2b1a9e11 --win-per-user-install --win-menu --win-shortcut --win-dir-chooser
           ls -la installer
-          mv installer/*.exe SuperChess-Setup.exe
+          mv installer/SuperChess-*.exe SuperChess-Setup.exe
 
       - name: Add the Windows files to the release
         if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main

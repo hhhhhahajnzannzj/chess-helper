@@ -146,5 +146,5 @@ cannot make you blunder; the price is that you play a little less than the most 
 ---
 ## What changed (Super Chess 3)
 - **Start page:** the APK, the IPA and the EXE open `app-start/index.html` first; its Start button opens the app.
-- **Streamer mode:** one switch in each app. You see the window; screen recordings and screenshots do not (Android: secure window, Windows: display affinity, iPhone: secure layer).
-- **Android Floating Window:** now the Super Chess userscript itself in a floating window (Auto move, analysis, auto settings, openings, Human-Like...). The tap-the-moves board and the AI reader are removed.
+- **Android floating window:** native orange-and-black window. It reads the board of any chess app from the screen (put a frame on the board, show the starting position once, tap Learn; or through accessibility labels when the app has them), shows eval and best move with the built-in Stockfish, and has a smart Auto move.
+- **Windows:** the installer and the portable zip are for Windows 10 and 11.
