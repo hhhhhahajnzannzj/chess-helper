@@ -75,20 +75,7 @@ body{margin:0;background:#000;width:304px;font:13px system-ui,sans-serif;color:#
             const name = o.url.split('/').pop();
             fetch('/engines/' + name).then(async (r) => o.onload({status: r.status, response: o.responseType === 'arraybuffer' ? await r.arrayBuffer() : await r.text()}), () => o.onerror());
         };
-        const bar = document.getElementById('app');
-        const add = (label, fn) => { const b = document.createElement('button'); b.textContent = label; b.addEventListener('click', fn); bar.insertBefore(b, document.getElementById('msg')); return b; };
-        add('Website mode', () => send('website'));
-        if (window.documentPictureInPicture) {
-            add('Keep on top', async () => {
-                const w = await window.documentPictureInPicture.requestWindow({width: 320, height: 660});
-                const style = w.document.createElement('style');
-                style.textContent = document.querySelector('style').textContent;
-                w.document.head.appendChild(style);
-                const moved = Array.from(document.body.children).filter((e) => e.tagName !== 'SCRIPT');
-                for (const e of moved) w.document.body.appendChild(e);
-                w.addEventListener('pagehide', () => { for (const e of moved) document.body.appendChild(e); });
-            });
-        }
+        document.title = 'SuperChess Float';                             // the program finds this window by its title
         const s = document.createElement('script');
         s.src = '/chess-helper.user.js';
         addEventListener('load', () => document.body.appendChild(s));

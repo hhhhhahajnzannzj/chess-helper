@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SuperChess</title>
+<style>
+body{margin:0;background:#0b0b0d;color:#eee;font:15px "Segoe UI",system-ui,sans-serif;text-align:center}
+main{max-width:360px;margin:0 auto;padding:28px 16px}
+.logo{font-size:64px;line-height:1;color:#ff7a00}
+h1{margin:6px 0 20px;color:#ff7a00;letter-spacing:.1em;font-size:24px}
+nav{display:flex;gap:8px;margin-bottom:12px}
+button{width:100%;padding:12px;border-radius:12px;border:1px solid #ff7a00;background:transparent;color:#ff7a00;font:600 15px inherit;cursor:pointer}
+button.on,button.go{background:#ff7a00;color:#000}
+section{background:#17171b;border-radius:16px;padding:16px;text-align:left}
+section button{margin-top:10px}
+p{margin:0 0 6px;color:#bbb}
+#status{font-weight:600;color:#eee}
+[hidden]{display:none}
+</style></head><body>
+<main>
+  <div class="logo">&#9822;</div>
+  <h1>SUPER CHESS</h1>
+  <nav><button id="tabFloat" class="on">Floating Window</button><button id="tabWeb">Website</button></nav>
+  <section id="float">
+    <p id="status">Floating window: off</p>
+    <p>Stays on top of other apps and reads the chess board on your main screen by itself. Windows needs no permission for this.</p>
+    <button class="go" data-cmd="float">Start floating window</button>
+    <button data-cmd="close">Stop</button>
+  </section>
+  <section id="web" hidden>
+    <p>Play on a chess website with the helper drawn on the page. In your browser this needs the free Tampermonkey extension.</p>
+    <button data-open="tampermonkey">1. Get Tampermonkey</button>
+    <button data-open="script">2. Install SuperChess script</button>
+    <button class="go" data-open="chesscom">3. Open chess.com</button>
+    <button data-open="lichess">Open lichess</button>
+  </section>
+</main>
+<script>
+const token = new URLSearchParams(location.search).get('t') || '', $ = (id) => document.getElementById(id);
+const call = (path) => fetch(path, {method: path.startsWith('/api/cmd') ? 'POST' : 'GET', headers: {'X-SC-Token': token}});
+const tab = (web) => { $('web').hidden = !web; $('float').hidden = web; $('tabWeb').className = web ? 'on' : ''; $('tabFloat').className = web ? '' : 'on'; };
+$('tabFloat').onclick = () => tab(false);
+$('tabWeb').onclick = () => tab(true);
+for (const b of document.querySelectorAll('[data-cmd],[data-open]')) {
+    b.onclick = () => call(b.dataset.cmd ? '/api/cmd?c=' + b.dataset.cmd : '/api/cmd?c=open&a=' + b.dataset.open).catch(() => {});
+}
+(async function poll() {
+    try {
+        $('status').textContent = 'Floating window: ' + ((await (await call('/api/home')).json()).floating ? 'on' : 'off');
+    } catch (e) { $('status').textContent = 'SuperChess is not running. Open it again.'; }
+    setTimeout(poll, 1000);
+})();
+</script>
+</body></html>

@@ -233,7 +233,7 @@ jobs:
           cp -f "$PROJ/app/src/main/java/com/chesshelper/overlay/BoardVision.java" desk-pack/src/com/chesshelper/overlay/
           W=desk-pack/src/com/chesshelper/desktop/web
           mkdir -p "$W"
-          cp -f app-start/float.html userscript/chess-helper.user.js userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm userscript/engines/patricia-5.1.wasm "$W/"
+          cp -f app-start/float.html app-start/mode.html userscript/chess-helper.user.js userscript/engines/stockfish-19-lite-single.js userscript/engines/stockfish-19-lite-single.wasm userscript/engines/patricia-5.1.wasm "$W/"
           find desk-pack/src -name '*.java' | head -30
           ls -la desk-pack/engines
 
@@ -350,6 +350,10 @@ jobs:
     needs: build
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/windows
       - uses: actions/download-artifact@v4
         with:
           name: desktop-pack
@@ -382,19 +386,25 @@ jobs:
           powershell -NoProfile -Command "Compress-Archive -Path out/SuperChess -DestinationPath SuperChess-Windows-portable.zip"
           ls -la SuperChess-Windows-portable.zip
 
-      - name: Build the Windows installer (optional)
-        continue-on-error: true
-        shell: bash
+      - name: Build the Windows installer
+        shell: pwsh
         run: |
-          set -e
-          # Same product name and upgrade id every time, a new version number every build: Windows upgrades the installed copy instead of
-          # failing with "another version is installed". Per-user install: no administrator prompt (that prompt could hide behind other windows).
-          jpackage --type exe --name SuperChess --app-version "1.0.${{ github.run_number }}" --input input --main-jar chesshelper.jar \
-            --icon pack/src/com/chesshelper/desktop/logo.ico --main-class com.chesshelper.desktop.DesktopApp --dest installer --java-options "-Xmx768m" \
-            --vendor "SuperChess" --description "SuperChess chess helper for Windows 10 and 11" --copyright "SuperChess" \
-            --win-upgrade-uuid 6f0b1c6e-3d1a-4f4e-9d7a-5c3c2b1a9e11 --win-per-user-install --win-menu --win-shortcut --win-dir-chooser
-          ls -la installer
-          mv installer/SuperChess-*.exe SuperChess-Setup.exe
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          Copy-Item LICENSE, NOTICE.md out/SuperChess/
+          & $iscc "/DApp=$pwd\out\SuperChess" "/DVersion=1.0.${{ github.run_number }}" "/O$pwd" .github\windows\SuperChess.iss
+          if ($LASTEXITCODE) { throw "Inno Setup failed: $LASTEXITCODE" }
+
+      - name: Install it and try the app on Windows
+        shell: pwsh
+        run: .github\windows\test.ps1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-test
+          path: shots
+          retention-days: 3
 
       - name: Add the Windows files to the release
         if: github.ref == 'refs/heads/main'      # branches only test-build; a release is made from main

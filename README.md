@@ -150,4 +150,6 @@ cannot make you blunder; the price is that you play a little less than the most 
 - **SuperHuman-like (userscript 2.11):** 20-45 % of the moves are blunders (20+ win-chance points lost) with 70-80 % average accuracy, against an opponent who also makes mistakes. A strong opponent wins after the first blunders, and a lost position has nothing left to blunder.
 - **Brilliant Mode:** checks every legal move for a sacrifice that still holds, then verifies it by searching the position after it. Works with Stockfish or Patricia selected.
 - **Tricky Mode:** a sound move where the natural reply is a mistake; it records which bait the opponent takes. Only one of Brilliant and Tricky can be on. Tests: `node userscript/test/modes_test.js`.
-- **Windows:** the installer and the portable zip are for Windows 10 and 11.
+- **Windows:** the installer and the portable zip are for Windows 10 and 11. The app opens the start page, then a mode page (Floating Window / Website; Website needs Tampermonkey). The installer (Inno Setup, per user, no administrator prompt) is installed and driven on a Windows machine by CI before a release (`.github/windows/test.ps1`). Uninstall an older SuperChess first.
+- **Under other windows:** squares hidden behind a floating window are remembered and followed. A tap or click goes to whatever is on top, so keep other apps' windows off the board when using Auto move (SuperChess's own window steps aside).
+- **License:** GPL-3.0-or-later, see `LICENSE` and `NOTICE.md`.
