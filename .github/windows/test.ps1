@@ -20,6 +20,8 @@ function WaitFor($what, $seconds, [scriptblock]$test) {
     Start-Sleep -Milliseconds 500
   }
   Shot 'failed'
+  Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host "window: $($_.ProcessName) '$($_.MainWindowTitle)'" }
+  try { Write-Host "state: $(State | ConvertTo-Json -Compress)" } catch { }
   throw "FAIL $what"
 }
 New-Item -ItemType Directory -Force shots | Out-Null
@@ -43,8 +45,8 @@ Shot '1-start-page'
 
 Cmd 'c=float'
 WaitFor 'the floating window opens' 60 { (HomeState).floating }
-WaitFor 'its window is found by title' 30 { [Win]::FindWindowW($null, 'SuperChess Float') -ne [IntPtr]::Zero }
-$float = [Win]::FindWindowW($null, 'SuperChess Float')
+WaitFor 'its window is found by title' 30 { [Win]::FindWindowW([NullString]::Value, 'SuperChess Float') -ne [IntPtr]::Zero }
+$float = [Win]::FindWindowW([NullString]::Value, 'SuperChess Float')
 [Win]::SetWindowPos($float, [IntPtr](-1), 720, 0, 300, 400, 0x10) | Out-Null
 
 Start-Process java -ArgumentList '.github\windows\Board.java', '.github\windows\board.png'
