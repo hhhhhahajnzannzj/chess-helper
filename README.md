@@ -15,44 +15,7 @@ Two modes: **Floating Window** (a board over any app, Android and Windows) and *
 3. Download again if the file size is smaller than the size on the release page; keep a few GB free; allow "Install unknown apps" for your browser / file manager.
 4. Use the newest release (the number after `apk-` is the version).
 
-A floating chess board. You tap the moves (yours and the opponent's) on it, and on your turn it shows the best
-move on its own board with a BLUE box on the piece, a BLUE box on the target square and an ARROW.
-It does not capture the screen and has no accounts. By default the only internet use is the optional daily
-"is there a newer build?" check against this GitHub repository (can be turned off); nothing about your games is ever sent.
-**Optional AI helper (Android):** if you paste your own Google Gemini API key on the start screen, an "AI helper" switch unlocks. With it on,
-the floating window has a button "AI: read the screen". Tap it with your chess game on the screen (Android asks once to share the screen; the helper
-window hides for a moment): ONE picture of the screen is sent to Google Gemini (only then), the AI reads where the pieces are, and the engine shows
-the move with the box and the arrow. Long-press the button to read a gallery screenshot instead.
-**AI auto-read** (a second button, off by default) watches the board area of the screen for free and asks the AI only when a piece moved,
-so the move appears by itself; it needs the screen-sharing permission and the helper window must not cover the game board. The AI only reads the board: it does not play and does
-not make the engine stronger. Screen sharing ends when the helper is closed, with Stop in its notification, or after 10 minutes without use. The key is
-kept on the phone in its own settings file (it is not part of "Copy diagnostics").
-
-Window controls: Done (plays the shown move for you), Undo move, New game, Think (Instant or 1-30 s, 3 s at the start, no cap), Automatic Done (Off, 1-5 s), Auto Save (the game
-survives closing), a risk check that is always on (every shown move is checked
-against the best move; there is no switch), Aggressive (plays a check whenever one is rated near the best move, then the mate; off by default), Alien Gambit (the line from the "5 Alien Gambit traps" video, 3.Nd2 ... 6.Nxf7 Kxf7 7.Nf3; when on it always comes first: as White it plays the Caro-Kann knight sacrifice on f7, and when the opponent leaves that line it plays another real gambit; as Black it meets it with 4...Bf5; off by default),
-Use best Gambit/Trap (~420 book lines incl. 38 extra traps/gambits/tricks, move-checked), Counter Gambit/Trap (recognises a gambit/trap from the
-opponent's moves), Fast Checkmate 100% (complete mate search; shown mates are always real; deep quiet mates can be
-missed within the time limit), SuperChess (the one engine: Stockfish 19 plus companion engines, always on), Brilliant ideas (a Brilliant move is a REAL sacrifice of a piece or more, not forced, that stays lost after the opponent's best reply and your best follow-up (or leads to a mate), that the engine still rates within 25 cp of its best move, in a position that was not already clearly won (+2 pawns); forks and skewers are shown as "Tactic"), Brilliant Rain (asks "This will make longer think, because is calculate many Briliant move. Are you sure to enable this?" Yes/No first; looks at every legal move and shows every real Brilliant one; most positions have none and it says so), Any move (any piece to any square after a Yes/No question; a king is never captured; the Review is not available afterwards), Type your elo (a pop-up over the board with a number pad: the engine plays like that elo, 400 = first-week beginner, it can still win; an approximation; all other features keep working), Hide debug (hides ALL status text except "Checkmate in N moves!" and the checkmate / game-over alert and real errors; the box and the arrow always stay), Edit board (spawn/delete/change/move pieces with no limit on how many, choose who moves, Apply starts the game from that position), Review browser (Previous/Next through every mistake, red arrow = played, blue arrow = better; the same game always gives the same review, and moves the helper showed as Brilliant are Brilliant there too), opponent-mistake alert, Request (Bug/Feature/Idea/Other: write it, press Done, the app asks "Send to GitHub?" and opens a ready-filled GitHub issue page; nothing is saved on the device), in-app tutorial (English + Bahasa Indonesia, with pictures you can tap to zoom), "Use the board inside this app" for phones that block Display over other apps, My pieces, Board size.
-The gear in the title bar hides/shows all feature buttons (long-press: choose which); the X asks "Are you sure to close?".
-
-Pondering: while you wait, the engine predicts the opponent's likely replies (shown as "Likely reply") and prepares its
-answers, so the next hint can be instant.
-
-Engine: the real Stockfish 19 (built from the official source in the GitHub workflow, shipped as libstockfish.so,
-run through UCI). Fallback when it cannot start: a built-in Java engine, iterative deepening with transposition table, null-move and late-move reductions, killer/history ordering,
-repetition awareness and an evaluation with pawn structure, king shelter, mobility and endgame mop-up.
-
-SuperChess: the one engine of the app. Its core is the official, unmodified Stockfish 19 (the workflow checks that no source file
-was changed and prints the commit). The optional companion engine Reckless (64-bit phones, when its build worked) runs next to it at low priority. There is no switch:
-it is always on. How many run at once depends on the phone's memory. The engines' own source code is not patched; the improvements
-are in the app's own layer (repetition rule, tolerances, mate preference, time use).
-New game and My pieces ask before they clear the game.
-The agents take a faster forced mate when one finds it and break near-ties; none overrules a clearly better move. The workflow builds Reckless for it (64-bit phones with the
-dot-product instructions only; if that build fails the APK is simply made without it). To add your own engine: put an
-Android build of it (a UCI program built for Android, not a .so library) in `engines/arm64/` or `engines/arm32/` in the
-repository; the workflow packs it as `libeng_<name>.so` and the app uses it as the second engine. Programs that were
-not built for Android will not start, and the app then goes on without them.
+The floating window is the userscript itself over any chess app: the board is found and read from the screen, the best move is drawn on the real board, and Auto move taps it. There is no manual board. Android asks for "Display over other apps", screen capture, and (for Auto move) the accessibility service.
 
 APKs: `SuperChess-arm64.apk` (almost every phone since 2017, choose this if unsure) and `ChessHelper-arm32.apk` (older/low-end phones or 32-bit Android). If an APK says "App not installed as package appears to be invalid" (reported on a Redmi 14C), download the file again (a cut-off download is invalid), uninstall the old Chess Helper first and keep a few GB free. Android only: **Android 5.0 and newer** (the app also works on Android 5, 6 and 7; the engines are built for Android 5 first, and if an engine cannot start on an old phone the built-in engine plays instead; Android 4 is not possible because the engines need Android 5). There is no iPhone version. The start screen says which one is installed. Both packages contain the official Stockfish 19 (Normal) and Patricia 5.1 (Aggressive). An optional engine is simply left out when its build fails.
 
@@ -150,6 +113,7 @@ cannot make you blunder; the price is that you play a little less than the most 
 - **SuperHuman-like (userscript 2.11):** 20-45 % of the moves are blunders (20+ win-chance points lost) with 70-80 % average accuracy, against an opponent who also makes mistakes. A strong opponent wins after the first blunders, and a lost position has nothing left to blunder.
 - **Brilliant Mode:** checks every legal move for a sacrifice that still holds, then verifies it by searching the position after it. Works with Stockfish or Patricia selected.
 - **Tricky Mode:** a sound move where the natural reply is a mistake; it records which bait the opponent takes. Only one of Brilliant and Tricky can be on. Tests: `node userscript/test/modes_test.js`.
+- **Floating window (2.12):** the userscript's card is the window itself (no extra bar or browser title); drag it by its title. Turning Human-Like or SuperHuman-like off also switches the trap book off, so the move shown is the engine's own, searched at full strength.
 - **Windows:** the installer and the portable zip are for Windows 10 and 11. The app opens the start page, then a mode page (Floating Window / Website; Website needs Tampermonkey). The installer (Inno Setup, per user, no administrator prompt) is installed and driven on a Windows machine by CI before a release (`.github/windows/test.ps1`). Uninstall an older SuperChess first.
 - **Under other windows:** squares hidden behind a floating window are remembered and followed. A tap or click goes to whatever is on top, so keep other apps' windows off the board when using Auto move (SuperChess's own window steps aside).
 - **License:** GPL-3.0-or-later, see `LICENSE` and `NOTICE.md`.

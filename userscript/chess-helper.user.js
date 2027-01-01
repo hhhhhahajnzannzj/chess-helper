@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Super Chess - best move on any chess website (no AI)
 // @namespace    https://github.com/hhhhhahajnzannzj/chess-helper
-// @version      2.11.0
+// @version      2.12.0
 // @description  Reads the board of the page (any chess website), finds the move with Stockfish 19 or Patricia 5.1 (Aggressive) in your browser and draws the boxes and the arrow on the board. Traps and gambits, Human-Like (elo adapts to a higher-rated opponent), block other squares, Auto move on any page with a free-text delay box (Human, 1s, 0.5s: Human plays with natural varying timing, faster on easy moves and bullet pace on a low clock; a number of seconds is exact), Turn sound, opening name, PC / Mobile layout, Smart Clock (risk), Danger check, Safe-Move mode, opening + top replies. The engine search was upgraded (stronger narrow MultiPV search, deeper check of close moves, wider Best/Mid/Worst pass, more hash and think time). The helper window opens by itself.
 // @author       Super Chess
 // @license      GPL-3.0-or-later
@@ -3448,7 +3448,8 @@
         let bookCands = (bookMode && !low) ? gambits.candidates(board, ctx.turn, bookMode, o.gambitName) : [];
         // The main search asks for only a few lines (book candidates / Human-Like / alternative moves), never 64: that keeps
         // the search deep. The Best / Mid / Worst boxes come from a separate short wide pass below.
-        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 6 : 3)));
+        // with nothing that wants other moves, the engine searches for one move only: its own, at full strength
+        const multipv = Math.max(bookCands.length ? 12 : 0, human ? 8 : (low ? 1 : (o.avoidDraws ? 6 : (o.safeMode || o.aggressive ? 3 : 1))));
         let patMove = null;
         if (o.aggressive && !low) {                                                      // Aggressive + Human-Like: Patricia's attacking idea gets a bigger chance
             try {
@@ -4562,7 +4563,7 @@
             '.opening{font-size:11.5px;color:#9fd2ff;background:#161a24;border-radius:6px;padding:5px 7px}' +
             '.card.mobile{width:min(300px,96vw)}.card.mobile button.b,.card.mobile input{padding:10px 8px;font-size:13.5px}.card.mobile .status{font-size:14px}' +
             '</style>' +
-            '<div class="card" id="card"><div class="bar" id="drag"><b id="title">♞  Chess Helper</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
+            '<div class="card" id="card"><div class="bar" id="drag"><b id="title">♞ SuperChess</b><button id="gear" title="Tap: hide / show the buttons. Long-press: choose the buttons">⚙</button><button id="min" title="Collapse">–</button><button id="close" title="Close">✕</button></div>' +
             '<div class="body" id="body"><div class="opening" id="opening" style="display:none"></div><div class="opening" id="info" style="display:none"></div><div id="ask"></div><div class="status" id="status">Looking for a chess board…</div><div class="rate" id="rate" style="display:none"></div><div class="dbg" id="dbg"></div><div id="feat"></div></div></div>';
         const $ = (id) => root.getElementById(id);
         const el = (tag, cls, text) => {
@@ -4637,12 +4638,12 @@
             const r1 = row(shown('mate') && btn('Fast Checkmate 100%', settings.fastMate, () => { save('fastMate', !settings.fastMate); changed(); }),
                 shown('draws') && btn('Avoid draws', settings.avoidDraws, () => { save('avoidDraws', !settings.avoidDraws); changed(); }));
             if (r1) f.appendChild(r1);
-            const r2 = row(shown('human') && btn('Human-Like', settings.human, () => { save('human', !settings.human); if (settings.human) save('superHuman', false); changed(); }),
+            const r2 = row(shown('human') && btn('Human-Like', settings.human, () => { save('human', !settings.human); if (settings.human) save('superHuman', false); else save('gambit', 0); changed(); }),
                 shown('hidedebug') && btn('Hide debug', settings.hideDebug, () => { save('hideDebug', !settings.hideDebug); changed(); }));
             if (r2) f.appendChild(r2);
             if (shown('superhuman')) f.appendChild(btn('SuperHuman-like: ' + (settings.superHuman ? 'ON (blunders on purpose)' : 'OFF'), settings.superHuman, () => {
                 save('superHuman', !settings.superHuman);
-                if (settings.superHuman) save('human', false);
+                if (settings.superHuman) save('human', false); else save('gambit', 0);
                 changed();
             }));
             const sideName = {auto: 'Auto', w: 'White', b: 'Black'};
@@ -4808,7 +4809,8 @@
         let drag = null;
         const bar = $('drag');
         bar.addEventListener('pointerdown', (e) => {
-            if (window.__chApp || e.target.tagName === 'BUTTON') return;          // app mode: the app window is what moves
+            if (e.target.tagName === 'BUTTON') return;
+            if (window.__chApp) { if (window.__chApp.drag) window.__chApp.drag(); return; }   // app mode: the app window is what moves
             drag = {dx: e.clientX - host.offsetLeft, dy: e.clientY - host.offsetTop};
             bar.setPointerCapture(e.pointerId);
         });
@@ -4859,7 +4861,7 @@
                 if (!host.isConnected) document.body.appendChild(host);
                 host.style.position = 'static';
                 const st = document.createElement('style');
-                st.textContent = '.card{width:300px;background:#000;border:2px solid #ff7a00}.bar{background:#000}.bar b{color:#ff7a00}button.b{background:#000;border:1px solid #ff7a00;color:#ff7a00}' +
+                st.textContent = '.card,.card.mobile{width:300px;box-shadow:none;background:#000;border:2px solid #ff7a00}.bar{background:#000}.bar b{color:#ff7a00}button.b{background:#000;border:1px solid #ff7a00;color:#ff7a00}' +
                     'button.b.on{background:#ff7a00;color:#000}.move{color:#ff7a00}.body>*{flex-shrink:0}.body{max-height:' + window.__chApp.maxHeight() + 'px}';
                 if (!root.querySelector('style[data-app]')) { st.setAttribute('data-app', '1'); root.appendChild(st); }
                 api.refresh();
@@ -5548,17 +5550,22 @@
             } else {
                 const rd = readBoard();
                 if (!rd) {
+                    if (window.__chApp) {                                   // look again soon, and say what the screen reader says
+                        delayMs = Math.min(delayMs, 300);
+                        if (!S.everFound) panel.setStatus(window.__chApp.message() || window.__chApp.hint);
+                    }
                     if (S.everFound) {
                         if (!S.lostSince) S.lostSince = Date.now();
                         if (Date.now() - S.lostSince > 1500) {
                             if (overlay.shown()) overlay.clear();
+                            if (window.__chApp) { S.actedSig = ''; S.forceAgain = true; }       // show the move again when the board is back
                             if (blocker.active() || blocker.released()) blocker.clear();
                         }
                         if (Date.now() - S.lostSince > 6000) {
                             if (!S.notFoundShown) {
                                 S.notFoundShown = true;
                                 S.job++;
-                                say('The board is not visible on this page right now.');
+                                say((window.__chApp && window.__chApp.message()) || 'The board is not visible on this page right now.');
                             }
                             delayMs = 600;
                         }

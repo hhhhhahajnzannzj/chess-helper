@@ -1,12 +1,8 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SuperChess</title>
 <style>
-body{margin:0;background:#000;width:304px;font:13px system-ui,sans-serif;color:#ff7a00}
-#app{display:flex;flex-wrap:wrap;gap:4px;padding:4px;width:296px}
-#app button{flex:1;background:#000;color:#ff7a00;border:1px solid #ff7a00;border-radius:8px;padding:7px 4px}
-#msg{width:100%;font-size:11px;color:#bbb}
+body{margin:0;background:#000;width:max-content;font:13px system-ui,sans-serif}
 </style></head><body>
-<div id="app"><div id="msg"></div></div>
 <script>
 // The floating window of the APK and the EXE: the userscript itself, fed by the app's screen reader. window.__chApp is all it needs.
 (function () {
@@ -17,17 +13,32 @@ body{margin:0;background:#000;width:304px;font:13px system-ui,sans-serif;color:#
         if (android) android.cmd(name, String(arg === undefined ? '' : arg));
         else fetch('/api/cmd?c=' + name + '&a=' + encodeURIComponent(arg === undefined ? '' : arg), {method: 'POST', headers: {'X-SC-Token': token}}).catch(() => {});
     };
-    const apply = (next) => { st = next; document.getElementById('msg').textContent = st.msg || ''; };
+    const apply = (next) => { st = next; };
     async function poll() {
         try {
             apply(JSON.parse(android ? android.state() : await (await fetch('/api/state', {headers: {'X-SC-Token': token}})).text()));
         } catch (e) { apply(Object.assign({}, st, {board: null, msg: 'SuperChess is not running.'})); }
+        measure();
         setTimeout(poll, 100);
     }
     // screen index 0..63 (top left first) <-> board index (a8 = 0): the same number, turned around when Black is at the bottom
     const turned = (i) => (st.flip ? 63 - i : i);
     let lastMarks = '', lastBlock = '';
+    /** The window is exactly the userscript's card: its size, and where its title bar can be dragged (left of the buttons). */
+    let size = '';
+    function measure() {
+        const host = Array.from(document.body.children).find((e) => e.shadowRoot);
+        const card = host && host.shadowRoot.getElementById('card');
+        if (!card) return;
+        const c = card.getBoundingClientRect(), bar = host.shadowRoot.getElementById('drag');
+        const button = bar.querySelector('button').getBoundingClientRect();
+        const k = android ? 1 : window.devicePixelRatio;                     // Android counts in dp, Windows in real pixels
+        const next = [c.width, c.height, bar.getBoundingClientRect().bottom, button.left].map((v) => Math.ceil(v * k)).join(',');
+        if (next !== size) { size = next; send('size', next); }
+    }
     window.__chApp = {
+        message: () => st.msg || '',
+        drag() { if (!android) send('drag'); },                              // Android drags the window natively
         hint: 'Show your chess game on the screen. The board is read by itself.',
         read() {
             if (!st.board || st.board.length !== 64) return null;
@@ -64,8 +75,7 @@ body{margin:0;background:#000;width:304px;font:13px system-ui,sans-serif;color:#
         maxHeight: () => (android ? android.maxHeight() : 640)
     };
     if (android) {
-        let height = 0;                                                  // moving the window is slow: only for a real change
-        new ResizeObserver(() => { const h = document.body.scrollHeight; if (Math.abs(h - height) > 6) { height = h; send('size', h); } }).observe(document.body);
+        document.body.style.background = 'transparent';
         // typing in the delay box needs the window to take the keyboard
         document.addEventListener('focusin', (e) => { if (e.composedPath()[0].tagName === 'INPUT') send('focus', 1); });
         document.addEventListener('focusout', () => send('focus', 0));

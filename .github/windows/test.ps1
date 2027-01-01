@@ -7,6 +7,11 @@ using System; using System.Runtime.InteropServices;
 public static class Win {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 }
 '@
 function Shot($name) {
@@ -47,13 +52,35 @@ Cmd 'c=float'
 WaitFor 'the floating window opens' 60 { (HomeState).floating }
 WaitFor 'its window is found by title' 30 { [Win]::FindWindowW([NullString]::Value, 'SuperChess Float') -ne [IntPtr]::Zero }
 $float = [Win]::FindWindowW([NullString]::Value, 'SuperChess Float')
+[Win]::SetWindowPos($float, [IntPtr](-1), 600, 60, 360, 640, 0x10) | Out-Null
+$box = New-Object Win+RECT
+WaitFor 'only the userscript card is shown (no title bar, about 304 wide)' 30 {
+  [Win]::GetWindowRgnBox($float, [ref]$box) -gt 1 -and $box.Top -gt 10 -and ($box.Right - $box.Left) -ge 295 -and ($box.Right - $box.Left) -le 315
+}
+Shot '1b-floating-window'
+$before = New-Object Win+RECT
+$after = New-Object Win+RECT
+[Win]::GetWindowRect($float, [ref]$before) | Out-Null
+$x = $before.Left + $box.Left + 60
+$y = $before.Top + $box.Top + 14
+[Win]::SetCursorPos($x, $y) | Out-Null
+[Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep 1
+foreach ($i in 1..10) { [Win]::SetCursorPos($x - 20 * $i, $y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
+Start-Sleep 1
+[Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+[Win]::GetWindowRect($float, [ref]$after) | Out-Null
+$dx = $after.Left - $before.Left
+$dy = $after.Top - $before.Top
+if ([Math]::Abs($dx + 200) -gt 30 -or [Math]::Abs($dy - 50) -gt 30) { Shot 'failed'; throw "FAIL dragging the card moved the window by $dx,$dy instead of -200,50" }
+Write-Host "ok   dragging the card's title moves the window ($dx,$dy)"
 [Win]::SetWindowPos($float, [IntPtr](-1), 720, 0, 300, 400, 0x10) | Out-Null
 
 Start-Process java -ArgumentList '.github\windows\Board.java', '.github\windows\board.png'
 $start = 'rnbqkbnrpppppppp................................PPPPPPPPRNBQKBNR'
 WaitFor 'the board on the screen is read' 60 { (State).board -ceq $start }
 
-[Win]::SetWindowPos($float, [IntPtr](-1), 500, 420, 300, 300, 0x10) | Out-Null        # over e2..h1
+[Win]::SetWindowPos($float, [IntPtr](-1), 500, 390, 360, 640, 0x10) | Out-Null        # the card lies over e2..h1
 Start-Sleep 4
 if ((State).board -cne $start) { Shot 'failed'; throw "FAIL board lost under the floating window: $((State).board) $((State).msg)" }
 Write-Host 'ok   still read under the floating window'
